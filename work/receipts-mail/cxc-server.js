@@ -88,6 +88,7 @@ async function manageCxcReceipts(request,env,email,claims){
  else writes.push(db.prepare('UPDATE cxc_receipts SET version=version+1,payload=?,last_operation=? WHERE id=? AND version=? AND EXISTS(SELECT 1 FROM cxc_receipt_gate WHERE id=1 AND operation=?)').bind(payload,op,old.id,old.version,op));
  writes.push(db.prepare('INSERT INTO cxc_receipt_history(id,version,payload) SELECT id,version,payload FROM cxc_receipts WHERE last_operation=? ON CONFLICT(id,version) DO NOTHING').bind(op));
  writes.push(db.prepare("INSERT INTO cxc_receipt_operations(id,author,request,response) SELECT ?,?,?,json_object('ok',json('true'),'record',json_set(payload,'$.id',id,'$.number',id,'$.version',version)) FROM cxc_receipts WHERE last_operation=? ON CONFLICT(id) DO NOTHING").bind(op,email,encoded,op));
+ writes.push(...await whatsappSqlDocumentWrites(db,'cxc-receipt','cxc_receipts',op,d,context.snapshot,email));
  await db.batch(writes);
  const result=await db.prepare('SELECT response FROM cxc_receipt_operations WHERE id=?').bind(op).first();
  return result?json(JSON.parse(result.response)):json({error:'Otro usuario cambió los saldos mientras procesaba. El recibo no se aplicó; revise y reintente.'},409);

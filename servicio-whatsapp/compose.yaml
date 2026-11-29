@@ -1,0 +1,33 @@
+services:
+  whatsapp:
+    build: .
+    image: pos365-whatsapp:${POS365_WHATSAPP_RELEASE:-1.0.0}
+    restart: unless-stopped
+    stop_grace_period: 90s
+    environment:
+      POS365_URL: ${POS365_URL:?Configure the HTTPS origin of POS 365}
+      POS365_WHATSAPP_TOKEN_FILE: /run/secrets/pos365_whatsapp_token
+      POS365_WHATSAPP_STORAGE: persistent
+    secrets:
+      - pos365_whatsapp_token
+    volumes:
+      - whatsapp_data:/data
+    # Chromium keeps its browser sandbox. No host ports or Docker socket exposed.
+    cap_add:
+      - SYS_ADMIN
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,size=512m
+    shm_size: 256mb
+    pids_limit: 256
+    mem_limit: 1536m
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+secrets:
+  pos365_whatsapp_token:
+    file: ./secrets/connection-token
+volumes:
+  whatsapp_data:

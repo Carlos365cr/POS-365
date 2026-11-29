@@ -1,0 +1,8 @@
+node_modules
+tests
+secrets
+.env*
+*.sqlite*
+sesion
+.git
+README.md

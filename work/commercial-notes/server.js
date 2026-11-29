@@ -18,7 +18,7 @@ async function commercialNoteCatalog(db){
  const exists=await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='internal_invoices'").first();
  if(exists){const rows=await db.prepare('SELECT payload FROM internal_invoices').all();for(const r of rows.results){const b=JSON.parse(r.payload);if(b.header?.clientId)invoices.push({id:'internal:'+b.number,number:b.number,party:String(b.header.clientId),type:'cliente',currency:(b.header.moneda||b.header.currency)==='USD'?'USD':'CRC',date:(b.header.fecha||b.header.date||'').slice(0,10),total:b.gross-b.discount,source:'Facturación interna'});}}
  for(const b of snapshot.sales||[]){const party=b.clientId||b.customer?.id||b.header?.clientId;if(party&&b.status!=='annulled')invoices.push({id:'pos:'+b.id,number:b.invoiceNumber||b.number||b.id,party:String(party),type:'cliente',currency:b.currency==='USD'?'USD':'CRC',date:(b.date||'').slice(0,10),total:b.totalCents||0,source:'Facturación POS'});}
- return {parties,invoices,revision};
+ return {parties,invoices,revision,snapshot};
 }
 function commercialNoteValidation(d){
  const text=(x,n)=>typeof x==='string'&&x.length<=n;
@@ -28,7 +28,7 @@ function commercialNoteValidation(d){
 async function manageCommercialNotes(request,env,email,claims){
  const db=env.DB,url=new URL(request.url);await commercialNoteTables(db);
  if(request.method==='GET'){
-  if(url.searchParams.get('catalog')==='1')return json({...await commercialNoteCatalog(db),user:claims.name||email});
+  if(url.searchParams.get('catalog')==='1'){const {snapshot,...catalog}=await commercialNoteCatalog(db);return json({...catalog,user:claims.name||email});}
   if(url.searchParams.get('history')==='1'){const rows=await db.prepare('SELECT rowid AS cursor,note,version,payload FROM commercial_note_history WHERE rowid>? ORDER BY rowid LIMIT 201').bind(Number(url.searchParams.get('after'))||0).all();return json({history:rows.results.slice(0,200),next:rows.results.length>200?String(rows.results[199].cursor):null});}
   if(url.searchParams.get('ledger')==='1'){
    const rows=await db.prepare('SELECT l.*,n.payload FROM commercial_note_ledger l JOIN commercial_notes n ON n.id=l.note ORDER BY l.note').all();
@@ -72,6 +72,7 @@ async function manageCommercialNotes(request,env,email,claims){
  writes.push(db.prepare(`INSERT INTO commercial_note_ledger(note,account,party,currency,invoice,amount,version) SELECT id,?,?,?,?,?,version FROM commercial_notes WHERE last_operation=? ON CONFLICT(note) DO UPDATE SET account=excluded.account,party=excluded.party,currency=excluded.currency,invoice=excluded.invoice,amount=excluded.amount,version=excluded.version`).bind(d.type==='cliente'?'CXC':'CXP',d.party,d.currency,d.invoice,d.state==='Anulado'?0:d.subtotal+d.tax+d.other,body.operation));
  writes.push(db.prepare('INSERT INTO commercial_note_history(note,version,payload) SELECT id,version,payload FROM commercial_notes WHERE last_operation=? ON CONFLICT(note,version) DO NOTHING').bind(body.operation));
  writes.push(db.prepare(`INSERT INTO commercial_note_operations(id,author,request,response) SELECT ?,?,?,json_object('ok',json('true'),'record',json_set(payload,'$.id',id,'$.version',version)) FROM commercial_notes WHERE last_operation=? ON CONFLICT(id) DO NOTHING`).bind(body.operation,email,payload,body.operation));
+ writes.push(...await whatsappSqlDocumentWrites(db,whatsappNoteKind(d),'commercial_notes',body.operation,d,catalog.snapshot,email));
  await db.batch(writes);
  const result=await db.prepare('SELECT response FROM commercial_note_operations WHERE id=?').bind(body.operation).first();
  return result?json(JSON.parse(result.response)):json({error:'La nota cambió en otra sesión. Vuelva a consultarla.'},409);
