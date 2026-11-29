@@ -35,7 +35,7 @@ export async function checkHostedConnector(transport, {
       if (signal?.aborted) result = {ok: false, reason: 'cancelled'};
       else if (connection.state === 'ready') result = {ok: false, reason: 'unexpected_authenticated_session'};
       else if (connection.state === 'qr' && connection.qr && connection.qrTtl > 0) {
-        // A real QR event proves browser startup, library initialization, and connectivity.
+        // A real QR event proves library initialization and connectivity.
         // Its image is deliberately never logged or exposed by this probe.
         result = {ok: true, reason: 'qr_generated_without_login'};
       } else if (startupFailure) result = {ok: false, reason: startupFailure};
@@ -46,7 +46,7 @@ export async function checkHostedConnector(transport, {
     result = {ok: false, reason: 'connector_check_failed'};
   } finally {
     const closed = await bounded(Promise.resolve().then(() => transport.stop()), cleanupMs);
-    if (!closed) result = {ok: false, reason: 'browser_did_not_close'};
+    if (!closed) result = {ok: false, reason: 'connector_did_not_close'};
   }
   onPhase(result.ok ? 'passed' : 'failed');
   return result;
@@ -76,16 +76,14 @@ async function runProbe() {
   process.once('SIGINT', stop);
   try {
     const {WhatsAppTransport} = await import('./transport.mjs');
-    const transport = new WhatsAppTransport(directory, () => {}, {
-      executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || '/usr/bin/chromium'
-    });
+    const transport = new WhatsAppTransport(directory);
     result = await checkHostedConnector(transport, {signal: controller.signal, onPhase: phase => log({phase})});
   } catch {
     result = {ok: false, reason: 'dependencies_unavailable'};
   } finally {
     finished = true;
     // Only the fresh, unauthenticated probe directory is removed.
-    if (result.reason !== 'browser_did_not_close') fs.rmSync(directory, {recursive: true, force: true});
+    if (result.reason !== 'connector_did_not_close') fs.rmSync(directory, {recursive: true, force: true});
   }
   log({...result, messagesSent: 0, documentsLoaded: 0, authenticated: false});
   if (controller.signal.aborted) server.close(() => process.exit(0));

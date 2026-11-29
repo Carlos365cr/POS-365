@@ -12,15 +12,16 @@ services:
       - pos365_whatsapp_token
     volumes:
       - whatsapp_data:/data
-    # Chromium keeps its browser sandbox. No host ports or Docker socket exposed.
-    cap_add:
-      - SYS_ADMIN
+    # Direct WebSocket connection; no browser or elevated capabilities.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     read_only: true
     tmpfs:
       - /tmp:mode=1777,size=512m
-    shm_size: 256mb
     pids_limit: 256
-    mem_limit: 1536m
+    mem_limit: 1024m
     logging:
       driver: json-file
       options:

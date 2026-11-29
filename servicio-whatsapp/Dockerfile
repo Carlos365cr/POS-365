@@ -1,22 +1,17 @@
 FROM node:24-bookworm-slim
 
-ENV NODE_ENV=production \
-    PUPPETEER_SKIP_DOWNLOAD=true \
-    PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
-    POS365_WHATSAPP_DATA=/data \
-    HOME=/tmp/pos365
+ENV NODE_ENV=production POS365_WHATSAPP_DATA=/data
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    chromium chromium-sandbox ca-certificates fonts-liberation tini util-linux \
-    && test -x /usr/lib/chromium/chrome-sandbox \
-    && test -u /usr/lib/chromium/chrome-sandbox \
+    ca-certificates tini util-linux \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /data /app && chown node:node /data /app
 WORKDIR /app
 COPY --chown=node:node package.json ./
 USER node
 # Top-level versions are pinned. A deployment build needs registry access.
-RUN npm install --omit=dev --no-audit --no-fund
+RUN npm install --omit=dev --omit=peer --ignore-scripts --no-audit --no-fund \
+    && node --input-type=module -e "await import('baileys'); await import('qrcode');"
 COPY --chown=node:node *.mjs ./
 
 # One process owns the persistent session. A restart releases the OS lock.

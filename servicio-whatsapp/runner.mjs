@@ -9,7 +9,7 @@ let config;
 try { config = serverConfig(); }
 catch (error) { console.error(error.message); process.exit(1); }
 let sender;
-const transport = new WhatsAppTransport(path.join(config.directory, 'sesion'), (id, ack) => sender?.ack(id, ack), {executablePath: config.executablePath});
+const transport = new WhatsAppTransport(path.join(config.directory, 'sesion'), (id, ack) => sender?.ack(id, ack));
 sender = new DocumentSender({directory: config.directory, remote: remoteClient(config), transport, persistentJobs: config.persistentJobs, installation: config.installation});
 const messages = {
   connected: 'WhatsApp conectado. Servicio web de documentos activo.',

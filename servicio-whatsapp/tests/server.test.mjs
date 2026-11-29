@@ -8,7 +8,7 @@ test('hosted configuration reads a mounted secret and preserves an HTTPS origin'
   const config = serverConfig({POS365_URL: 'https://pos.example', POS365_WHATSAPP_TOKEN_FILE: '/run/secrets/wa'}, filename => {
     assert.equal(filename, '/run/secrets/wa'); return token + '\n';
   });
-  assert.deepEqual({...config, installation: undefined}, {server: 'https://pos.example', token, directory: '/data', executablePath: '/usr/bin/chromium', persistentJobs: false, installation: undefined});
+  assert.deepEqual({...config, installation: undefined}, {server: 'https://pos.example', token, directory: '/data', persistentJobs: false, installation: undefined});
   assert.match(config.installation, /^[a-f0-9-]{36}$/);
   assert.equal(serverConfig({POS365_URL: 'https://pos.example', POS365_WHATSAPP_TOKEN: token}).installation, config.installation);
   assert.notEqual(serverConfig({POS365_URL: 'https://pos.example', POS365_WHATSAPP_TOKEN: 'b'.repeat(64)}).installation, config.installation);

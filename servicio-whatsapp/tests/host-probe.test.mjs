@@ -57,5 +57,5 @@ test('the probe refuses an authenticated session and requires browser cleanup', 
   const transport = {start: async () => {}, connection: () => ({state: 'ready'}), stop: async () => {}};
   assert.deepEqual(await checkHostedConnector(transport), {ok: false, reason: 'unexpected_authenticated_session'});
   transport.stop = () => new Promise(() => {});
-  assert.deepEqual(await checkHostedConnector(transport, {cleanupMs: 5}), {ok: false, reason: 'browser_did_not_close'});
+  assert.deepEqual(await checkHostedConnector(transport, {cleanupMs: 5}), {ok: false, reason: 'connector_did_not_close'});
 });

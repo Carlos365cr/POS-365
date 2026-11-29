@@ -25,10 +25,10 @@ export function startSenderLoop({sender, transport, onStatus = () => {}, interva
     stop() {
       return stoppingTask ||= (async () => {
         stopping = true; clearInterval(timer);
-        // Destroying the browser resolves in-flight sends as uncertain; never close SQLite mid-write.
-        const browserStopped = await bounded(transport.stop());
+        // Closing the connection leaves in-flight sends uncertain; never close SQLite mid-write.
+        const connectionStopped = await bounded(transport.stop());
         const workStopped = await bounded(Promise.all([startup, active]));
-        if (!browserStopped || !workStopped) return {closed: false};
+        if (!connectionStopped || !workStopped) return {closed: false};
         const flushed = await bounded(sender.flush());
         if (!flushed) return {closed: false};
         sender.close();
