@@ -166,14 +166,27 @@ async function sendSaveStep(body){
       ({response,payload}=await fetchSaveResponse(storePrefix+'/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}));
       if(response.ok)return payload;
     }catch{
-      if(attempt===2)throw Error('Se perdió la conexión al guardar. Verificá el último registro guardado antes de reintentar.');
+      if(attempt===2){
+        const confirmed=await confirmBoxSave(body);if(confirmed)return confirmed;
+        throw Error('Se perdió la conexión al guardar. Verificá el último registro guardado antes de reintentar.');
+      }
     }
     if(response && (attempt===2 || ![429,500,502,503,504].includes(response.status))){
+      if([429,500,502,503,504].includes(response.status)){const confirmed=await confirmBoxSave(body);if(confirmed)return confirmed;}
       const details=payload||{};
-      throw Error(details.error || 'El servidor no confirmó el guardado. Verificá el último registro guardado antes de reintentar.');
+      throw Error(details.error || 'El servidor no confirmó '+(body.finish?'el guardado':'el envío de los datos')+' (HTTP '+response.status+'). Verificá el último registro guardado antes de reintentar.');
     }
     await new Promise(resolve=>setTimeout(resolve,500*(attempt+1)));
   }
+}
+async function confirmBoxSave(body){
+  if(!body.finish||!body.boxSizeOp)return null;
+  try{
+    const {response,payload}=await fetchSaveResponse(storePrefix+'/state',{cache:'no-store'});
+    // The head switch is atomic with the write. Only this exact operation is proof.
+    if(response.ok&&payload.revision==='save:'+body.id)return {revision:payload.revision};
+  }catch{}
+  return null;
 }
 window.addEventListener('message',event=>{
   if(event.source!==frame.contentWindow||event.data?.type!=='cedi-trial-state-save')return;
