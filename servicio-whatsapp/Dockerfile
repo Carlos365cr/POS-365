@@ -7,7 +7,9 @@ ENV NODE_ENV=production \
     HOME=/tmp/pos365
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    chromium ca-certificates fonts-liberation tini util-linux \
+    chromium chromium-sandbox ca-certificates fonts-liberation tini util-linux \
+    && test -x /usr/lib/chromium/chrome-sandbox \
+    && test -u /usr/lib/chromium/chrome-sandbox \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /data /app && chown node:node /data /app
 WORKDIR /app

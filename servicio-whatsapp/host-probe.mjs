@@ -13,14 +13,22 @@ function bounded(promise, milliseconds) {
   ]).finally(() => clearTimeout(timer));
 }
 
+function startupFailureReason(error) {
+  const message = String(error?.message || '');
+  // Return known categories only; browser errors may contain connection details.
+  if (/no usable sandbox|suid sandbox helper binary/i.test(message)) return 'browser_sandbox_unavailable';
+  if (/failed to move to new namespace|sandbox.*operation not permitted|operation not permitted.*sandbox/is.test(message)) return 'browser_sandbox_restricted';
+  return 'connector_start_failed';
+}
+
 export async function checkHostedConnector(transport, {
   timeoutMs = 150000, pollMs = 250, cleanupMs = 10000,
   signal, onPhase = () => {}
 } = {}) {
   const started = performance.now();
-  let startupFailed = false, result;
+  let startupFailure = null, result;
   onPhase('starting');
-  Promise.resolve().then(() => transport.start()).catch(() => { startupFailed = true; });
+  Promise.resolve().then(() => transport.start()).catch(error => { startupFailure = startupFailureReason(error); });
   try {
     while (!result) {
       const connection = transport.connection();
@@ -30,7 +38,7 @@ export async function checkHostedConnector(transport, {
         // A real QR event proves browser startup, library initialization, and connectivity.
         // Its image is deliberately never logged or exposed by this probe.
         result = {ok: true, reason: 'qr_generated_without_login'};
-      } else if (startupFailed) result = {ok: false, reason: 'connector_start_failed'};
+      } else if (startupFailure) result = {ok: false, reason: startupFailure};
       else if (performance.now() - started >= timeoutMs) result = {ok: false, reason: 'qr_timeout'};
       else await new Promise(resolve => setTimeout(resolve, pollMs));
     }

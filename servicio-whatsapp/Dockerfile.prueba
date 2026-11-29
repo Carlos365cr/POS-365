@@ -4,7 +4,9 @@ ENV NODE_ENV=production \
     PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium \
     HOME=/tmp/pos365
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    chromium ca-certificates fonts-liberation tini \
+    chromium chromium-sandbox ca-certificates fonts-liberation tini \
+    && test -x /usr/lib/chromium/chrome-sandbox \
+    && test -u /usr/lib/chromium/chrome-sandbox \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /app && chown node:node /app
 WORKDIR /app

@@ -29,6 +29,23 @@ test('failed startup is reported without raw errors or secrets', async () => {
   assert.equal(stopped, true);
 });
 
+test('a missing browser sandbox is reported without leaking launch details', async () => {
+  const result = await checkHostedConnector({
+    start: async () => { throw Error('No usable sandbox! private-token-and-path'); },
+    connection: () => ({state: 'connecting'}), stop: async () => {}
+  }, {pollMs: 1});
+  assert.deepEqual(result, {ok: false, reason: 'browser_sandbox_unavailable'});
+});
+
+test('host namespace restrictions remain a failed qualification with no sends', async () => {
+  const result = await checkHostedConnector({
+    start: async () => { throw Error('Failed to move to new namespace: Operation not permitted; private-data'); },
+    connection: () => ({state: 'connecting'}), stop: async () => {},
+    send: async () => assert.fail('A blocked browser must never send')
+  }, {pollMs: 1});
+  assert.deepEqual(result, {ok: false, reason: 'browser_sandbox_restricted'});
+});
+
 test('an expired QR and a timeout do not count as a successful test', async () => {
   const result = await checkHostedConnector({
     start: async () => {}, connection: () => ({state: 'qr', qr: 'expired', qrTtl: 0}), stop: async () => {}
