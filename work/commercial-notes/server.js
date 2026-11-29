@@ -34,6 +34,7 @@ async function manageCommercialNotes(request,env,email,claims){
    const rows=await db.prepare('SELECT l.*,n.payload FROM commercial_note_ledger l JOIN commercial_notes n ON n.id=l.note ORDER BY l.note').all();
    const entries=rows.results.map(({payload,...entry})=>{const note=JSON.parse(payload);return {...entry,reference:[note.reference?.trim(),note.invoice?note.invoiceNumber:''].filter(Boolean).join(' - '),partyName:note.partyName||entry.party,state:note.state,originalAmount:note.subtotal+note.tax+note.other};});
    for(const bill of await internalDocumentRecords(db))if(bill.inventoryPostingVersion===1&&bill.header.credito==='Crédito')entries.push({note:bill.number,account:'CXC',party:String(bill.header.clientId),partyName:bill.header.clienteNombre,currency:bill.header.moneda==='Dólar'?'USD':'CRC',reference:bill.number,amount:bill.gross-bill.discount,originalAmount:bill.gross-bill.discount,state:'Activa',source:bill.documentKind==='return'?'Devolución interna':'Factura interna',date:bill.header.fecha,user:bill.user});
+   entries.push(...await cxcReceiptLedger(db));
    return json({entries});
   }
   if(url.searchParams.get('designs')==='1')return json({designs:(await db.prepare('SELECT * FROM commercial_note_designs').all()).results});

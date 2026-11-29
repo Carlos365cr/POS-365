@@ -3590,6 +3590,252 @@ async function accountBlock(db,email){
 function mayBlock(env,email){
   return email===masterEmail||(env.USER_ADMIN_EMAILS||'').split(',').some(value=>value.trim().toLowerCase()===email);
 }
+// receipts-mail-server-start
+// Receipts are independent CXC documents. Original invoices are never rewritten.
+async function cxcReceiptTables(db){
+ await db.batch([
+  db.prepare('CREATE TABLE IF NOT EXISTS cxc_receipts(seq INTEGER PRIMARY KEY CHECK(seq BETWEEN 1 AND 9999999),id TEXT NOT NULL UNIQUE,version INTEGER NOT NULL,payload TEXT NOT NULL,last_operation TEXT NOT NULL UNIQUE)'),
+  db.prepare('CREATE TABLE IF NOT EXISTS cxc_receipt_history(id TEXT NOT NULL,version INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(id,version))'),
+  db.prepare('CREATE TABLE IF NOT EXISTS cxc_receipt_operations(id TEXT PRIMARY KEY,author TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL)'),
+  db.prepare('CREATE TABLE IF NOT EXISTS cxc_receipt_gate(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL,operation TEXT)'),
+  db.prepare('INSERT OR IGNORE INTO cxc_receipt_gate(id,revision) VALUES(1,0)')
+ ]);
+}
+const cxcCurrency=value=>['USD','Dólar'].includes(value)?'USD':'CRC';
+const cxcField=(c,name)=>c.fields?.find(f=>f[0]===name)?.[1]||'';
+const cxcReceiptRow=row=>({...JSON.parse(row.payload),id:row.id,number:row.id,version:row.version});
+async function cxcReceiptRecords(db){await cxcReceiptTables(db);return (await db.prepare('SELECT * FROM cxc_receipts ORDER BY seq DESC').all()).results.map(cxcReceiptRow);}
+async function cxcReceiptLedger(db){return (await cxcReceiptRecords(db)).map(r=>({note:r.id,account:'CXC',party:r.clientId,partyName:r.clientName,currency:r.currency,reference:r.reference||r.id,amount:r.state==='Anulado'?0:-r.amount,originalAmount:-r.amount,state:r.state,source:'Recibo CXC',date:r.date,user:r.user}));}
+async function cxcReceiptContext(db,exclude=''){
+ await cxcReceiptTables(db);await commercialNoteTables(db);
+ const gate=await db.prepare('SELECT revision FROM cxc_receipt_gate WHERE id=1').first();
+ const {snapshot,revision}=await readBoxSnapshot(db),receipts=await cxcReceiptRecords(db);
+ const contacts=(snapshot.contactsState?.records||[]).filter(c=>commercialNoteContact(c,'cliente'));
+ const clients=contacts.map(c=>({id:String(c.id),code:c.code||'',name:c.name||c.code||'',cedula:c.cedula||'',phone:cxcField(c,'telefono'),email:cxcField(c,'correo'),collector:cxcField(c,'cobrador')}));
+ const invoices=[],internal=await internalDocumentRecords(db);
+ for(const bill of internal){
+  if(bill.inventoryPostingVersion!==1||bill.header?.credito!=='Crédito'||bill.documentKind==='return'||bill.status==='annulled')continue;
+  const amount=bill.gross-bill.discount;if(!Number.isSafeInteger(amount)||amount<=0)continue;
+  const date=(bill.header.fecha||bill.recordedAt||'').slice(0,10),term=parseInt(bill.header.plazo||bill.header.diasCredito||'0',10)||0;
+  invoices.push({id:'internal:'+bill.number,number:bill.number,clientId:String(bill.header.clientId),currency:cxcCurrency(bill.header.moneda),date,due:cxcReceiptDate(date)?new Date(Date.parse(date)+term*86400000).toISOString().slice(0,10):'',warehouse:bill.header.bodega,original:amount,opening:amount,source:'Facturación interna'});
+ }
+ // Explicit imported balances are kept separate from newly posted internal invoices.
+ for(const contact of contacts){const seen=new Set();for(const b of contact.pendingInvoices||[]){
+  const key=String(b.id||b.account||'');if(!key||seen.has(key)||!Number.isSafeInteger(b.original)||!Number.isSafeInteger(b.balance)||b.balance<0)continue;seen.add(key);
+  if(invoices.some(i=>i.clientId===String(contact.id)&&i.number===String(b.account)))continue;
+  invoices.push({id:'legacy:'+contact.id+':'+key,number:String(b.account||key),clientId:String(contact.id),currency:cxcCurrency(b.currency),date:b.date||'',due:b.due||'',warehouse:b.warehouse||'',original:b.original,opening:b.balance,source:'Saldo registrado'});
+ }}
+ for(const bill of invoices){bill.paid=receipts.filter(r=>r.id!==exclude&&r.state==='Activa').reduce((sum,r)=>sum+(r.allocations||[]).filter(a=>a.invoice===bill.id).reduce((s,a)=>s+a.amount,0),0);bill.balance=bill.opening-bill.paid;}
+ const notes=(await db.prepare("SELECT party,currency,SUM(amount) amount FROM commercial_note_ledger WHERE account='CXC' GROUP BY party,currency").all()).results;
+ const balances=[];
+ for(const contact of contacts)for(const currency of ['CRC','USD']){
+  const legacy=invoices.filter(i=>i.clientId===String(contact.id)&&i.currency===currency&&i.source==='Saldo registrado');
+  const raw=currency==='CRC'?cxcField(contact,'saldoCliente'):cxcField(contact,'saldoClienteUSD');
+  const explicit=raw!==''&&Number.isFinite(Number(raw))?Math.round(Number(raw)*100):null;
+  const opening=explicit??legacy.reduce((s,i)=>s+i.opening,0);
+  const documents=internal.filter(b=>b.inventoryPostingVersion===1&&b.status!=='annulled'&&b.header?.credito==='Crédito'&&String(b.header.clientId)===String(contact.id)&&cxcCurrency(b.header.moneda)===currency).reduce((s,b)=>s+b.gross-b.discount,0);
+  const adjustment=notes.find(n=>n.party===String(contact.id)&&n.currency===currency)?.amount||0;
+  const paid=receipts.filter(r=>r.state==='Activa'&&r.clientId===String(contact.id)&&r.currency===currency).reduce((s,r)=>s+r.amount,0);
+  balances.push({clientId:String(contact.id),currency,openingKnown:explicit!==null||legacy.length>0,opening,documents,notes:adjustment,paid,balance:opening+documents+adjustment-paid});
+ }
+ return {snapshot,revision,gate:gate.revision,clients,invoices,receipts,balances};
+}
+function cxcReceiptDate(value){return typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(Date.parse(value))&&new Date(value).toISOString().slice(0,10)===value;}
+function cxcReceiptValidate(d){
+ const str=(v,max)=>typeof v==='string'&&v.length<=max;
+ if(!d||!str(d.clientId,200)||!d.clientId||!str(d.warehouse,200)||!d.warehouse||!cxcReceiptDate(d.date)||!['CRC','USD'].includes(d.currency)||!Number.isFinite(d.rate)||d.rate<=0||!['Abono','Adelanto'].includes(d.kind)||!['Efectivo','Cheque','Depósito','Transferencia','SINPE','Tarjeta'].includes(d.method)||!Number.isSafeInteger(d.amount)||d.amount<=0||d.amount>1000000000000||!str(d.reference,300)||!str(d.comment,4000)||!str(d.email,254)||!str(d.collector,200)||!Array.isArray(d.allocations)||d.allocations.length>200||d.allocations.some(a=>!str(a.invoice,450)||!Number.isSafeInteger(a.amount)||a.amount<=0)||new Set(d.allocations.map(a=>a.invoice)).size!==d.allocations.length)return 'Revise el cliente, la fecha, la moneda, el monto y las facturas.';
+ if(d.kind==='Abono'&&d.allocations.reduce((s,a)=>s+a.amount,0)!==d.amount)return 'El monto del abono debe coincidir con el total aplicado a las facturas.';
+ if(d.kind==='Adelanto'&&d.allocations.length)return 'Un adelanto se registra a favor del cliente, sin aplicar a facturas.';
+ if(d.email&&!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(d.email))return 'Revise el correo del cliente.';
+ return '';
+}
+async function manageCxcReceipts(request,env,email,claims){
+ const db=env.DB,url=new URL(request.url);await cxcReceiptTables(db);
+ if(request.method==='GET'){
+  if(url.searchParams.has('history'))return json({history:(await db.prepare('SELECT version,payload FROM cxc_receipt_history WHERE id=? ORDER BY version').bind(url.searchParams.get('history')).all()).results.map(r=>({...JSON.parse(r.payload),version:r.version}))});
+  const c=await cxcReceiptContext(db,url.searchParams.get('exclude')||'');
+  return json({clients:c.clients,invoices:c.invoices,balances:c.balances,records:c.receipts,user:claims.name||email,nextNumber:'R-'+String(c.receipts.reduce((n,r)=>Math.max(n,Number(r.id.slice(2))),0)+1).padStart(7,'0')});
+ }
+ if(request.method!=='POST'||request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
+ const body=await request.json().catch(()=>null);
+ if(!body||! /^[a-f0-9-]{36}$/i.test(body.operation||'')||!['inclusion','modificacion','exclusion'].includes(body.action))return json({error:'Operación de recibo inválida.'},400);
+ const encoded=JSON.stringify(body),seen=await db.prepare('SELECT * FROM cxc_receipt_operations WHERE id=?').bind(body.operation).first();
+ if(seen)return seen.author===email&&seen.request===encoded?json(JSON.parse(seen.response)):json({error:'Este intento ya corresponde a otro recibo. Consulte antes de repetir.'},409);
+ const old=body.action==='inclusion'?null:await db.prepare('SELECT * FROM cxc_receipts WHERE id=?').bind(body.id||'').first(),previous=old?cxcReceiptRow(old):null;
+ if(body.action!=='inclusion'&&(!previous||previous.version!==body.version||previous.state!=='Activa'))return json({error:'El recibo cambió o ya está anulado. Vuelva a consultarlo.'},409);
+ const source=body.action==='exclusion'?previous:body.receipt,error=cxcReceiptValidate(source);if(error)return json({error},400);
+ if(previous&&['clientId','currency'].some(k=>previous[k]!==source[k]))return json({error:'Para cambiar cliente o moneda, anule el recibo y registre uno nuevo.'},400);
+ const context=await cxcReceiptContext(db,previous?.id),client=context.clients.find(c=>c.id===source.clientId);
+ if(body.action!=='exclusion'&&!client)return json({error:'El cliente no existe o está inactivo.'},409);
+ const allocations=[];
+ if(body.action!=='exclusion')for(const item of source.allocations){
+  const bill=context.invoices.find(b=>b.id===item.invoice&&b.clientId===source.clientId&&b.currency===source.currency);
+  if(!bill||item.amount>bill.balance)return json({error:'Una factura cambió de saldo o no corresponde al cliente y moneda. Vuelva a revisar Facturas.'},409);
+  allocations.push({invoice:bill.id,number:bill.number,amount:item.amount,original:bill.original,balanceBefore:bill.balance,balanceAfter:bill.balance-item.amount});
+ }
+ const d=Object.fromEntries(['clientId','currency','warehouse','date','rate','kind','method','amount','reference','comment','email','collector'].map(k=>[k,source[k]])),now=new Date().toISOString();
+ Object.assign(d,{allocations:body.action==='exclusion'?previous.allocations:allocations,clientName:client?.name||previous.clientName,identification:client?.cedula||previous?.identification||'',state:body.action==='exclusion'?'Anulado':'Activa',createdAt:previous?.createdAt||now,createdBy:previous?.createdBy||email,updatedAt:now,user:claims.name||email,userId:email,action:body.action});
+ const payload=JSON.stringify(d),op=body.operation;
+ const writes=[db.prepare('UPDATE cxc_receipt_gate SET revision=revision+1,operation=? WHERE id=1 AND revision=? AND (SELECT revision FROM cedi_head WHERE id=1) IS ? AND NOT EXISTS(SELECT 1 FROM cxc_receipt_operations WHERE id=?)').bind(op,context.gate,context.revision,op)];
+ if(!old)writes.push(db.prepare("INSERT INTO cxc_receipts(seq,id,version,payload,last_operation) SELECT COALESCE(MAX(seq),0)+1,'R-'||printf('%07d',COALESCE(MAX(seq),0)+1),1,?,? FROM cxc_receipts HAVING COALESCE(MAX(seq),0)<9999999 AND EXISTS(SELECT 1 FROM cxc_receipt_gate WHERE id=1 AND operation=?)").bind(payload,op,op));
+ else writes.push(db.prepare('UPDATE cxc_receipts SET version=version+1,payload=?,last_operation=? WHERE id=? AND version=? AND EXISTS(SELECT 1 FROM cxc_receipt_gate WHERE id=1 AND operation=?)').bind(payload,op,old.id,old.version,op));
+ writes.push(db.prepare('INSERT INTO cxc_receipt_history(id,version,payload) SELECT id,version,payload FROM cxc_receipts WHERE last_operation=? ON CONFLICT(id,version) DO NOTHING').bind(op));
+ writes.push(db.prepare("INSERT INTO cxc_receipt_operations(id,author,request,response) SELECT ?,?,?,json_object('ok',json('true'),'record',json_set(payload,'$.id',id,'$.number',id,'$.version',version)) FROM cxc_receipts WHERE last_operation=? ON CONFLICT(id) DO NOTHING").bind(op,email,encoded,op));
+ await db.batch(writes);
+ const result=await db.prepare('SELECT response FROM cxc_receipt_operations WHERE id=?').bind(op).first();
+ return result?json(JSON.parse(result.response)):json({error:'Otro usuario cambió los saldos mientras procesaba. El recibo no se aplicó; revise y reintente.'},409);
+}
+
+function documentMailBase64(value){const bytes=typeof value==='string'?new TextEncoder().encode(value):value;let raw='';for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(raw);}
+function documentMailMime(message){
+ const boundary='pos365_'+message.key;
+ const wrap=value=>value.match(/.{1,76}/g)?.join('\r\n')||'';
+ return ['From: '+message.from,'To: '+message.to.join(', '),'Subject: =?UTF-8?B?'+documentMailBase64(message.subject)+'?=','Date: '+new Date().toUTCString(),'Message-ID: <'+message.key+'@pos365.document>','MIME-Version: 1.0','Content-Type: multipart/mixed; boundary="'+boundary+'"','',
+ '--'+boundary,'Content-Type: text/plain; charset=UTF-8','Content-Transfer-Encoding: base64','',wrap(documentMailBase64(message.text)),'',
+ '--'+boundary,'Content-Type: application/pdf','Content-Disposition: attachment; filename="'+message.filename+'"','Content-Transfer-Encoding: base64','',wrap(documentMailBase64(message.pdf)),'','--'+boundary+'--',''].join('\r\n');
+}
+async function sendGmailDocument(login,message){
+ const socket=connect({hostname:'smtp.gmail.com',port:465},{secureTransport:'on'});
+ const reader=socket.readable.getReader(),writer=socket.writable.getWriter(),decoder=new TextDecoder(),encoder=new TextEncoder();
+ let buffer='',submitted=false,accepted=false,closed=false;
+ const failure=(text,uncertain=false)=>Object.assign(new Error(text),{uncertain});
+ const close=()=>{if(closed)return;closed=true;try{socket.close();}catch{}};
+ async function bounded(promise){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>{close();reject(failure('Gmail no respondió a tiempo.',submitted&&!accepted));},20000);})]);}finally{clearTimeout(timer);}}
+ async function line(){for(;;){const end=buffer.indexOf('\r\n');if(end>=0){const value=buffer.slice(0,end);buffer=buffer.slice(end+2);return value;}const item=await bounded(reader.read());if(item.done)throw failure('Se interrumpió la conexión con Gmail.',submitted&&!accepted);buffer+=decoder.decode(item.value,{stream:true});if(buffer.length>65536)throw failure('Respuesta de Gmail no válida.',submitted&&!accepted);}}
+ async function reply(expected){let first=null;for(let i=0;i<100;i++){const response=await line(),match=/^(\d{3})([ -])/.exec(response);if(!match||first&&first!==match[1])throw failure('Respuesta de Gmail no válida.',submitted&&!accepted);first=match[1];if(match[2]===' '){const code=Number(first);if(!expected.includes(code))throw failure(code===535?'Gmail rechazó la contraseña de aplicación. Revise la cuenta en Cargas XML.':code===550||code===553?'Gmail rechazó una dirección de destino. Revise el correo.':'Gmail rechazó el envío. Revise la cuenta y vuelva a intentar.',false);return code;}}throw failure('Respuesta de Gmail demasiado larga.',submitted&&!accepted);}
+ const write=text=>bounded(writer.write(encoder.encode(text)));
+ async function command(text,codes){await write(text+'\r\n');await reply(codes);}
+ try{
+  await bounded(socket.opened);await reply([220]);await command('EHLO pos365.document',[250]);
+  await command('AUTH PLAIN '+documentMailBase64('\0'+login.email+'\0'+login.password),[235]);
+  await command('MAIL FROM:<'+login.email+'>',[250]);
+  for(const recipient of message.to)await command('RCPT TO:<'+recipient+'>',[250,251]);
+  await command('DATA',[354]);
+  const mime=documentMailMime({...message,from:login.email}).replace(/(^|\r\n)\./g,'$1..');
+  // After the final DATA write a disconnect has an unknown delivery outcome. Never auto-resend it.
+  submitted=true;await write(mime+'\r\n.\r\n');await reply([250]);accepted=true;
+  return {accepted:true};
+ }catch(error){if(error.uncertain===undefined)throw failure('No se pudo completar la conexión segura con Gmail.',submitted&&!accepted);throw error;}
+ finally{close();try{reader.releaseLock();writer.releaseLock();}catch{}}
+}
+
+async function documentMailTables(db){
+ await db.batch([
+  db.prepare('CREATE TABLE IF NOT EXISTS document_mail_settings(id INTEGER PRIMARY KEY,account TEXT,enabled INTEGER NOT NULL,updated_by TEXT NOT NULL)'),
+  db.prepare('CREATE TABLE IF NOT EXISTS document_mail_outbox(id TEXT PRIMARY KEY,kind TEXT NOT NULL,document TEXT NOT NULL,version TEXT NOT NULL,recipients TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL,attempt TEXT,attempts INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,error TEXT,author TEXT NOT NULL)')
+ ]);
+}
+function documentMailAddresses(value){
+ const list=Array.isArray(value)?value:String(value||'').split(/[,;]/);
+ const result=[...new Set(list.map(v=>String(v).trim().toLowerCase()).filter(Boolean))].sort();
+ if(!result.length||result.length>10||result.some(v=>v.length>254||! /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$/i.test(v)))throw Error('Ingrese de uno a diez correos válidos, separados por coma.');
+ return result;
+}
+async function documentMailConfiguration(db){
+ await documentMailTables(db);
+ const exists=await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pos_gmail_accounts'").first();
+ const accounts=exists?(await db.prepare('SELECT id,email FROM pos_gmail_accounts ORDER BY email').all()).results:[];
+ const saved=await db.prepare('SELECT account,enabled FROM document_mail_settings WHERE id=1').first();
+ const account=saved?accounts.find(a=>a.id===saved.account):accounts.length===1?accounts[0]:null;
+ return {accounts,account:account?.id||'',email:account?.email||'',enabled:saved?Boolean(saved.enabled):accounts.length===1};
+}
+async function documentMailSource(db,kind,id){
+ const {snapshot}=await readBoxSnapshot(db);let document,version;
+ if(kind==='purchase'){
+  document=(snapshot.purchases||[]).find(p=>p.id===id);version=document?.modifiedAt||document?.date;
+ }else if(kind==='internal-invoice'||kind==='internal-return'){
+  document=(await internalDocumentRecords(db)).find(b=>b.number===id&&b.documentKind===(kind==='internal-return'?'return':'invoice'));version=document?.requestDigest||document?.recordedAt;
+ }else if(kind==='cxc-receipt'){
+  await cxcReceiptTables(db);const row=await db.prepare('SELECT * FROM cxc_receipts WHERE id=?').bind(id).first();document=row?cxcReceiptRow(row):null;version=document?.version;
+ }
+ if(!document)throw Error('El documento aún no está confirmado en el servidor. No se envió el correo.');
+ return {document,version:String(version||'1'),snapshot};
+}
+function documentMailPresentation(kind,d,snapshot){
+ const company=snapshot.companyHeader||{},currency=cxcCurrency(d.currency||d.header?.moneda),money=cents=>new Intl.NumberFormat('es-CR',{style:'currency',currency}).format(cents/100).replace(/₡/g,'CRC ');
+ const title=kind==='purchase'?(d.documentKind==='return'?'Devolución de compra':'Compra'):kind==='cxc-receipt'?'Recibo de Cuentas por cobrar':kind==='internal-return'?'Devolución interna':'Factura interna';
+ const number=d.number||d.sequence||d.id,lines=[];
+ const put=(label,value)=>{if(value!==undefined&&value!==null&&value!=='')lines.push(label+': '+String(value));};
+ lines.push(company.tradeName||company.legalName||'POS 365');
+ for(const [label,key]of [['Razón social','legalName'],['Cédula','legalId'],['Teléfono','phone'],['Correo','email'],['Dirección','address']])put(label,company[key]);
+ lines.push('',title+' '+number);put('Estado',d.state||d.status||'Procesado');
+ if(kind==='purchase'){
+  put('Proveedor',d.supplier?.name);put('Cédula',d.supplier?.cedula);put('Factura',d.invoice);put('Fecha de factura',d.invoiceDate);put('Fecha de registro',d.systemDate||d.date);put('Bodega',d.warehouse);put('Moneda',currency);put('Condición',d.credit);put('Comentario',d.comment);lines.push('','Detalle de productos');
+  for(const [i,l]of (d.lines||[]).entries()){lines.push((i+1)+'. '+(l.code||l.barcode||'')+' · '+(l.name||''));for(const [label,key]of [['Cantidad','quantity'],['Cajas','boxes'],['Cant. por caja','unitsPerBox'],['Lote','lot'],['Costo sin IVA','cost'],['Desc. 1 (%)','discount1'],['Desc. 2 (%)','discount2'],['Tarifa IVA (fracción)','vatRate']])put(label,l[key]);put('Descuento de la línea',money(l.discountCents||0));put('Otros cargos de la línea',money(l.otherChargesCents||0));put('Subtotal neto',money(l.netSubtotalCents??l.subtotalCents??0));put('Impuesto de la línea',money(l.vatCents||0));put('Total de la línea',money(l.totalCents||0));}
+  put('Subtotal',money(d.subtotalCents||0));put('Descuento',money(d.discountCents||0));put('Impuesto',money(d.vatCents||0));put('Otros cargos',money(d.otherChargesCents||d.chargesCents||0));put('Total',money(d.totalCents));
+ }else if(kind==='cxc-receipt'){
+  put('Cliente',d.clientName);put('Cédula',d.identification);put('Fecha',d.date);put('Bodega',d.warehouse);put('Moneda',currency);put('Tipo de cambio',d.rate);put('Referencia',d.reference);put('Tipo de recibo',d.kind);put('Método de pago',d.method);put('Cobrador',d.collector);put('Comentario',d.comment);lines.push('','Aplicación a documentos');
+  for(const a of d.allocations||[])lines.push(a.number+' | Original: '+money(a.original)+' | Abono: '+money(a.amount)+' | Saldo después: '+money(a.balanceAfter));
+  put('Monto del recibo',money(d.amount));
+ }else{
+  const h=d.header||{};put('Cliente',h.clienteNombre);put('Cédula',h.cedula);put('Fecha',h.fecha);put('Despacho',h.despacho);put('Bodega',h.bodega);put('Moneda',currency);put('Condición',h.credito);put('Plazo',h.plazo||h.diasCredito);put('Lista de precios',h.listaPrecios||h.lista);put('Marchamo',h.marchamo||h.fob);put('Tipo de cambio',h.cambio);put('Teléfono',h.telefono);put('Correo',h.correo);put('Vendedor',h.vendedor);put('Zona',h.zona);put('Transporte',h.transporte);put('Dirección',h.direccion);put('Comentario',h.comentario);lines.push('','Detalle de productos');
+  for(const [i,l]of(d.lines||[]).entries())lines.push((i+1)+'. '+l.code+' · '+l.name+' | Unidades: '+l.units+' | Cajas: '+l.boxes+' | Precio: '+money(Math.round(l.price*100))+' | IVA: '+(l.rate*100)+'%'+(l.includesVAT?' incluido':' adicional')+(l.lot?' | Lote: '+l.lot:''));
+  put('Subtotal con impuestos',money(d.gross));put('Descuento adicional',money(d.discount));put('Total',money(d.gross-d.discount));
+  for(const t of d.tenders||[])put(t.method,money(t.cents));
+ }
+ put('Usuario',d.user||d.userName);put('Actualizado',d.updatedAt||d.modifiedAt||d.recordedAt||d.date);
+ return {title,number,lines,subject:title+' '+number,filename:'POS365-'+kind+'-'+String(number).replace(/[^A-Za-z0-9_-]/g,'_')+'.pdf'};
+}
+// Multi-page letter PDF, Spanish WinAnsi text. No browser/CDN is needed for email attachments.
+function documentMailPdf(lines){
+ const width=value=>[...value].reduce((n,c)=>n+(" ilI.,:;!|'".includes(c)?2.8:'WM@%'.includes(c)?9.6:'ABCDEFGHKNOPQRSTUVXYZ0123456789'.includes(c)?7:5.8),0);
+ const flattened=lines.flatMap(value=>String(value).replace(/\r/g,'').split('\n').flatMap(line=>{const out=[];while(width(line)>520){let at=1;while(at<line.length&&width(line.slice(0,at+1))<=520)at++;const space=line.lastIndexOf(' ',at);if(space>0)at=space;out.push(line.slice(0,at));line=line.slice(at).trimStart();}out.push(line);return out;}));
+ const hex=value=>Array.from(String(value),c=>(c.charCodeAt(0)<=255?c.charCodeAt(0):c==='–'||c==='—'?45:c==='’'?39:63).toString(16).padStart(2,'0')).join('');
+ const pages=[];for(let i=0;i<flattened.length;i+=47)pages.push(flattened.slice(i,i+47));if(!pages.length)pages.push([]);
+ const objects=['','<< /Type /Catalog /Pages 2 0 R >>','','<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'];
+ const pageRefs=[];
+ for(const [index,page]of pages.entries()){
+  const id=objects.length,content=id+1;pageRefs.push(id+' 0 R');
+  const stream='0.13 0.27 0.21 rg\nBT /F1 10 Tf 14 TL 40 750 Td\n'+page.map((line,i)=>(i?'T* ':'')+'<'+hex(line)+'> Tj').join('\n')+'\nET\nBT /F1 9 Tf 40 30 Td <'+hex('POS 365 · Página '+(index+1)+' de '+pages.length)+'> Tj ET';
+  objects.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents '+content+' 0 R >>','<< /Length '+stream.length+' >>\nstream\n'+stream+'\nendstream');
+ }
+ objects[2]='<< /Type /Pages /Count '+pages.length+' /Kids ['+pageRefs.join(' ')+'] >>';
+ let pdf='%PDF-1.4\n',offsets=[0];for(let i=1;i<objects.length;i++){offsets.push(pdf.length);pdf+=i+' 0 obj\n'+objects[i]+'\nendobj\n';}
+ const start=pdf.length;pdf+='xref\n0 '+objects.length+'\n0000000000 65535 f \n'+offsets.slice(1).map(n=>String(n).padStart(10,'0')+' 00000 n \n').join('')+'trailer\n<< /Size '+objects.length+' /Root 1 0 R >>\nstartxref\n'+start+'\n%%EOF';return new TextEncoder().encode(pdf);
+}
+async function manageDocumentMail(request,env,email,claims){
+ const db=env.DB,url=new URL(request.url);await documentMailTables(db);
+ if(request.method==='GET'){
+  if(url.searchParams.has('history'))return json({history:(await db.prepare('SELECT id,kind,document,version,recipients,state,attempts,updated_at,error FROM document_mail_outbox ORDER BY updated_at DESC LIMIT 200').all()).results});
+  return json(await documentMailConfiguration(db));
+ }
+ if(request.method!=='POST'||request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
+ const body=await request.json().catch(()=>null);if(!body)return json({error:'Solicitud inválida.'},400);
+ const config=await documentMailConfiguration(db);
+ if(body.action==='settings'){
+  if(typeof body.enabled!=='boolean'||body.enabled&&!config.accounts.some(a=>a.id===body.account))return json({error:'Seleccione una cuenta Gmail guardada en Cargas XML.'},400);
+  await db.prepare('INSERT INTO document_mail_settings(id,account,enabled,updated_by) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET account=excluded.account,enabled=excluded.enabled,updated_by=excluded.updated_by').bind(body.account||null,Number(body.enabled),email).run();return json(await documentMailConfiguration(db));
+ }
+ if(!['send','pdf'].includes(body.action)||!['purchase','internal-invoice','internal-return','cxc-receipt'].includes(body.kind)||typeof body.id!=='string'||body.id.length>200)return json({error:'Documento inválido.'},400);
+ const source=await documentMailSource(db,body.kind,body.id);
+ if(body.version!=null&&String(body.version)!==source.version)return json({error:'El documento se modificó. Vuelva a consultarlo antes de enviarlo.'},409);
+ const doc=documentMailPresentation(body.kind,source.document,source.snapshot),pdf=documentMailPdf(doc.lines);
+ if(body.action==='pdf')return json({filename:doc.filename,pdf:documentMailBase64(pdf)});
+ if(!config.enabled||!config.account)return json({state:'not-configured',message:'Documento guardado. Seleccione la cuenta de envío en Cargas XML → Cuentas.'});
+ const to=documentMailAddresses(body.to),base=await authDigest(JSON.stringify([body.kind,body.id,source.version,to]));
+ if(body.resend&&!/^[a-f0-9-]{36}$/i.test(body.resend))return json({error:'Reenvío inválido.'},400);
+ const key=body.resend?await authDigest(base+body.resend):base,now=new Date().toISOString();
+ await db.prepare("INSERT OR IGNORE INTO document_mail_outbox(id,kind,document,version,recipients,account,state,created_at,updated_at,author) VALUES(?,?,?,?,?,?,'pending',?,?,?)").bind(key,body.kind,body.id,source.version,JSON.stringify(to),config.account,now,now,email).run();
+ let row=await db.prepare('SELECT * FROM document_mail_outbox WHERE id=?').bind(key).first();
+ if(row.state==='sent')return json({state:'sent',message:'Gmail ya aceptó este documento para esos destinatarios.'});
+ if(row.state==='sending'&&Date.now()-Date.parse(row.updated_at)>180000){await db.prepare("UPDATE document_mail_outbox SET state='uncertain',error=? WHERE id=? AND state='sending' AND updated_at=?").bind('No se pudo confirmar la entrega. Revise Enviados en Gmail antes de reenviar.',key,row.updated_at).run();row=await db.prepare('SELECT * FROM document_mail_outbox WHERE id=?').bind(key).first();}
+ if(row.state==='sending'||row.state==='uncertain')return json({state:row.state,message:row.state==='sending'?'El envío sigue en curso. Consulte el estado sin volver a procesar el documento.':'No se pudo confirmar la entrega. Revise Enviados en Gmail antes de reenviar.'});
+ const attempt=crypto.randomUUID();await db.prepare("UPDATE document_mail_outbox SET state='sending',attempt=?,attempts=attempts+1,account=?,updated_at=?,error=NULL WHERE id=? AND state IN ('pending','failed')").bind(attempt,config.account,now,key).run();
+ row=await db.prepare('SELECT * FROM document_mail_outbox WHERE id=?').bind(key).first();if(row.attempt!==attempt)return json({state:row.state,message:'Otro envío del mismo documento está en curso.'});
+ let accepted=false;
+ try{
+  const login=await savedLogin(config.account,env);
+  await sendGmailDocument(login,{key,to,subject:doc.subject,text:'Adjuntamos '+doc.title.toLowerCase()+' '+doc.number+'.\n\n'+doc.lines.filter(Boolean).slice(0,12).join('\n'),filename:doc.filename,pdf});accepted=true;
+  await db.prepare("UPDATE document_mail_outbox SET state='sent',updated_at=?,error=NULL WHERE id=? AND attempt=?").bind(new Date().toISOString(),key,attempt).run();
+  return json({state:'sent',message:'Documento guardado. Gmail aceptó el correo para su entrega.'});
+ }catch(error){
+  const unknown=error.uncertain||accepted;const state=unknown?'uncertain':'failed',message=unknown?'No se pudo confirmar la entrega. Revise Enviados en Gmail antes de reenviar.':error.message||'No se pudo enviar el correo.';
+  await db.prepare('UPDATE document_mail_outbox SET state=?,updated_at=?,error=? WHERE id=? AND attempt=?').bind(state,new Date().toISOString(),message,key,attempt).run();
+  return json({state,message:'Documento guardado. '+message});
+ }
+}
+
+// receipts-mail-server-end
 // Internal commercial notes. Amounts are integer minor currency units.
 async function commercialNoteTables(db){
  await db.batch([
@@ -3626,6 +3872,7 @@ async function manageCommercialNotes(request,env,email,claims){
    const rows=await db.prepare('SELECT l.*,n.payload FROM commercial_note_ledger l JOIN commercial_notes n ON n.id=l.note ORDER BY l.note').all();
    const entries=rows.results.map(({payload,...entry})=>{const note=JSON.parse(payload);return {...entry,reference:[note.reference?.trim(),note.invoice?note.invoiceNumber:''].filter(Boolean).join(' - '),partyName:note.partyName||entry.party,state:note.state,originalAmount:note.subtotal+note.tax+note.other};});
    for(const bill of await internalDocumentRecords(db))if(bill.inventoryPostingVersion===1&&bill.header.credito==='Crédito')entries.push({note:bill.number,account:'CXC',party:String(bill.header.clientId),partyName:bill.header.clienteNombre,currency:bill.header.moneda==='Dólar'?'USD':'CRC',reference:bill.number,amount:bill.gross-bill.discount,originalAmount:bill.gross-bill.discount,state:'Activa',source:bill.documentKind==='return'?'Devolución interna':'Factura interna',date:bill.header.fecha,user:bill.user});
+   entries.push(...await cxcReceiptLedger(db));
    return json({entries});
   }
   if(url.searchParams.get('designs')==='1')return json({designs:(await db.prepare('SELECT * FROM commercial_note_designs').all()).results});
@@ -3753,6 +4000,8 @@ export default { async fetch(request, env) {
     ]);
     return json({number:(isReturn?'D':'')+String(read.results[0].number).padStart(8,'0')});
   }
+  if(url.pathname==='/api/cxc-receipts'){try{return await manageCxcReceipts(request,env,email,claims);}catch{return json({error:'No se confirmó el recibo. Reintente con los mismos datos; no cree otro recibo.'},503);}}
+  if(url.pathname==='/api/document-mail'){try{return await manageDocumentMail(request,env,email,claims);}catch{return json({error:'No se completó la solicitud de correo. El documento guardado se conserva.'},503);}}
   if(url.pathname==='/api/gmail-xml')return gmailRequest(request,env);
   if(url.pathname==='/api/user-credential'){try{return await saveCredential(request,env,email);}catch{return json({error:'No se confirmó el cambio de clave. Intente de nuevo.'},503);}}
   if(url.pathname==='/api/cashiers'){try{return await manageCashiers(request,env,email);}catch{return json({error:'No se confirmó el cambio de cajero. Recargue y verifique antes de repetirlo.'},503);}}
