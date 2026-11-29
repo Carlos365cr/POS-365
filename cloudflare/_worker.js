@@ -3128,8 +3128,8 @@ async function manageProductRestrictions(request,env,email){
  const saved=await db.prepare('SELECT request FROM product_restriction_operations WHERE id=?').bind(body.operation).first();
  return saved?.request===payload?json(await restrictionState(db,body.client)):json({error:'Otro usuario cambió las restricciones o el catálogo. Recargue y revise antes de guardar.'},409);
 }
-async function validateInternalClient(db,bill){
- const {snapshot,revision}=await readClosingSnapshot(db),client=String(bill.header.clientId||'');
+async function validateInternalClient(db,bill,store){
+ const {snapshot,revision}=store||await readBoxSnapshot(db),client=String(bill.header.clientId||'');
  if(!restrictionClient(snapshot,client))return {error:'Seleccione un cliente interno existente y activo.'};
  const catalog=new Map([...(snapshot.xmlPendingArticles||[]),...(snapshot.products||[])].map(p=>[String(p.xmlOriginId||p.id||p.barcode||p.code),p]));
  for(const line of bill.lines){const product=catalog.get(line.productKey);const codes=product?[product.code,product.barcode,...(product.codes||[]),...(product.details?.general||[]).filter(f=>['codigo','referencia'].includes(f[0])||/^(barras|sku)\d*$/.test(f[0])||f[0].startsWith('extra')).map(f=>f[1])]:[];if(!product||!codes.includes(line.code))return {error:'Un artículo ya no coincide con el catálogo. Revise la factura.'};}
@@ -3137,6 +3137,59 @@ async function validateInternalClient(db,bill){
  const products=bill.lines.map(l=>String(catalog.get(l.productKey).restrictionKey||l.productKey));
  const conflicts=bill.lines.flatMap((l,i)=>blocked.has(products[i])?[{item:i+1,code:l.code,name:l.name}]:[]);
  return conflicts.length?{error:'Hay productos restringidos para este cliente. Elimine las líneas indicadas.',conflicts}:{revision,products};
+}
+
+// The document and its warehouse delta are published by the same /save transaction.
+async function internalDocumentTables(db){
+ for(const name of ['internal_invoices','internal_returns'])await db.prepare('CREATE TABLE IF NOT EXISTS '+name+' (number INTEGER PRIMARY KEY, draft TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)').run();
+}
+function internalDocumentSeries(bill){return bill.documentKind==='return'?{table:'internal_returns',numbers:'internal_return_numbers',prefix:'D',sign:-1}:{table:'internal_invoices',numbers:'internal_invoice_numbers',prefix:'',sign:1};}
+function internalDocumentError(bill){
+ if(!bill||!['invoice','return'].includes(bill.documentKind)||typeof bill.draft!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(bill.draft)||!bill.header||!Array.isArray(bill.lines)||!bill.lines.length||bill.lines.length>15000||!Array.isArray(bill.tenders))return 'Revise el documento y sus artículos.';
+ const {prefix,sign}=internalDocumentSeries(bill);
+ if(!new RegExp('^'+prefix+'[0-9]{8}$').test(bill.number)||Number(bill.number.slice(prefix.length))<1||!validLotText(bill.header.bodega)||!['Contado','Crédito'].includes(bill.header.credito)||!['Colón','Dólar'].includes(bill.header.moneda)||!validateInvoiceLots(bill))return 'Revise el número, la bodega, la condición y los lotes.';
+ let gross=0;
+ for(const line of bill.lines){
+  if(!validLotText(line.code,200)||!validLotText(line.productKey,200)||![line.units,line.price,line.rate].every(Number.isFinite)||line.units*sign<=0||line.price<0||line.rate<0||typeof line.includesVAT!=='boolean')return 'Una cantidad o precio del documento no es válido.';
+  const cents=Math.round((Math.abs(line.units)*line.price+Number.EPSILON)*100);
+  gross+=sign*(line.includesVAT?cents:cents+Math.round(cents*line.rate));
+ }
+ if(!Number.isSafeInteger(gross)||gross*sign<=0||bill.gross!==gross||!Number.isSafeInteger(bill.discount)||bill.discount*sign<0||Math.abs(bill.discount)>Math.abs(gross)||!bill.tenders.every(t=>Number.isSafeInteger(t?.cents)&&t.cents*sign>=0)||![bill.rate,bill.dollars].every(Number.isFinite)||bill.rate<0||bill.dollars*sign<0||(bill.dollars!==0&&!bill.rate))return 'Revise los importes y los medios de pago.';
+ const paid=bill.tenders.reduce((sum,t)=>sum+t.cents,sign*Math.round(Math.abs(bill.dollars)*bill.rate*100));
+ if(!Number.isSafeInteger(paid)||(bill.header.credito==='Crédito'?paid!==0:Math.abs(paid)<Math.abs(gross-bill.discount)))return 'Revise la condición y el monto del pago o reintegro.';
+ return '';
+}
+async function guardInternalDocumentSave(db,base,key,count,bill,email){
+ const error=internalDocumentError(bill);if(error)throw Error(error);
+ await internalDocumentTables(db);
+ const series=internalDocumentSeries(bill),number=Number(bill.number.slice(series.prefix.length)),draft=email+'/'+bill.draft;
+ if(await db.prepare('SELECT number FROM '+series.table+' WHERE number=? OR draft=?').bind(number,draft).first())throw Error('Este documento ya se registró. Consulte los movimientos antes de volver a incluirlo.');
+ const reserved=await db.prepare('SELECT number FROM '+series.numbers+' WHERE number=? AND draft=?').bind(number,draft).first();if(!reserved)throw Error('El consecutivo no está reservado para este documento.');
+ const store=await readBoxSnapshot(db);if(store.revision!==base)throw Error('La existencia cambió en otra sesión. Actualice antes de procesar.');
+ const validation=await validateInternalClient(db,bill,store);if(validation.error)throw Object.assign(Error(validation.error),{conflicts:validation.conflicts});
+ const next=await stagedBoxSnapshot(db,base,key,count),catalog=new Map([...(store.snapshot.xmlPendingArticles||[]),...(store.snapshot.products||[])].map(p=>[boxArticleKey(p),p])),after=new Map([...(next.xmlPendingArticles||[]),...(next.products||[])].map(p=>[boxArticleKey(p),p]));
+ const deltas=new Map();for(const line of bill.lines)deltas.set(line.productKey,(deltas.get(line.productKey)||0)-line.units);
+ const close=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<0.0000005;
+ const fields=p=>(p.details?.general||[]).filter(f=>f[0]==='disponible').map(f=>f[1]);
+ for(const [id,delta]of deltas){
+  const product=catalog.get(id),updated=after.get(id);if(!product||!updated)throw Error('No se encontró el artículo del movimiento.');
+  const stock={...(product.stockByWarehouse||{})};if(Object.values(stock).some(v=>typeof v!=='number'||!Number.isFinite(v)))throw Error('Revise la existencia por bodega de '+product.name+'.');
+  const sum=Object.values(stock).reduce((n,v)=>n+v,0),totals=[product.availableStock,...fields(product)].filter(v=>v!=null&&String(v).trim()!=='');
+  if(totals.some(v=>!close(Number(v),sum)))throw Error('El saldo general de '+product.name+' no coincide con sus bodegas. Concilie la existencia antes de procesar.');
+  stock[bill.header.bodega]=Math.round(((stock[bill.header.bodega]||0)+delta)*1e6)/1e6;
+  const total=Math.round(Object.values(stock).reduce((n,v)=>n+v,0)*1e6)/1e6;
+  if(!Number.isSafeInteger(Math.round(total*1e6))||!Number.isSafeInteger(Math.round(stock[bill.header.bodega]*1e6)))throw Error('La existencia supera el límite permitido.');
+  const saved=updated.stockByWarehouse||{};
+  if(Object.keys(stock).length!==Object.keys(saved).length||Object.entries(stock).some(([warehouse,qty])=>typeof saved[warehouse]!=='number'||!close(saved[warehouse],qty))||!close(Number(updated.availableStock),total)||!fields(updated).length||fields(updated).some(v=>!close(Number(v),total)))throw Error('El movimiento no coincide con la existencia propuesta. No se guardó el documento.');
+ }
+ const party=restrictionClient(store.snapshot,String(bill.header.clientId));
+ const record={...bill,header:{...bill.header,clienteNombre:party.name},inventoryPostingVersion:1,requestDigest:await authDigest(JSON.stringify(bill)),user:email,recordedAt:new Date().toISOString()};
+ return {...series,number,draft,payload:JSON.stringify(record),products:validation.products};
+}
+async function internalDocumentRecords(db){
+ await internalDocumentTables(db);const records=[];
+ for(const table of ['internal_invoices','internal_returns']){const {results}=await db.prepare('SELECT payload,created_at FROM '+table+' ORDER BY number').all();for(const row of results){const bill=JSON.parse(row.payload);records.push({...bill,recordedAt:bill.recordedAt||row.created_at.replace(' ','T')+'Z',documentKind:table==='internal_returns'?'return':'invoice'});}}
+ return records;
 }
 
 async function voucherTable(db){await db.prepare('CREATE TABLE IF NOT EXISTS pos_vouchers (code TEXT PRIMARY KEY, return_id TEXT NOT NULL UNIQUE, cents INTEGER NOT NULL, issued INTEGER NOT NULL, expires INTEGER NOT NULL, redeemed_sale TEXT, redeemed_at INTEGER)').run();}
@@ -3359,13 +3412,13 @@ function validLotText(value,max=100){return typeof value==='string'&&value.trim(
 function validateInvoiceLots(bill){
  for(const line of bill.lines){
   if(line.lot!==undefined&&(typeof line.lot!=='string'||line.lot.length>100))return false;
-  if(line.lot&&(!validLotText(line.lot)||!validLotText(line.productKey,200)||!validLotText(bill.header.bodega)||!(line.units>0)))return false;
+  if(line.lot&&(!validLotText(line.lot)||!validLotText(line.productKey,200)||!validLotText(bill.header.bodega)||!(bill.documentKind==='return'?line.units<0:line.units>0)))return false;
  }
  return true;
 }
 async function lotRecords(db){
- await lotTables(db);
- const sales=await db.prepare("SELECT json_extract(j.value,'$.productKey') AS productKey, json_extract(i.payload,'$.header.bodega') AS warehouse, json_extract(j.value,'$.lot') AS lot, MAX(json_extract(j.value,'$.code')) AS code, MAX(json_extract(j.value,'$.name')) AS name, SUM(json_extract(j.value,'$.units')) AS quantity FROM internal_invoices i, json_each(i.payload,'$.lines') j WHERE COALESCE(json_extract(j.value,'$.lot'),'')<>'' GROUP BY productKey,warehouse,lot").all();
+ await lotTables(db);await internalDocumentTables(db);
+ const sales=await db.prepare("SELECT json_extract(j.value,'$.productKey') AS productKey, json_extract(i.payload,'$.header.bodega') AS warehouse, json_extract(j.value,'$.lot') AS lot, MAX(json_extract(j.value,'$.code')) AS code, MAX(json_extract(j.value,'$.name')) AS name, SUM(json_extract(j.value,'$.units')) AS quantity FROM (SELECT payload FROM internal_invoices UNION ALL SELECT payload FROM internal_returns) i, json_each(i.payload,'$.lines') j WHERE COALESCE(json_extract(j.value,'$.lot'),'')<>'' GROUP BY productKey,warehouse,lot").all();
  const adjustments=await db.prepare("SELECT json_extract(j.value,'$.productKey') AS productKey,json_extract(j.value,'$.warehouse') AS warehouse,json_extract(j.value,'$.lot') AS lot,MAX(json_extract(j.value,'$.code')) AS code,MAX(json_extract(j.value,'$.name')) AS name,SUM(json_extract(j.value,'$.delta')) AS quantity FROM lot_movements m,json_each(m.payload,'$.entries') j GROUP BY productKey,warehouse,lot").all();
  const history=await db.prepare('SELECT id,payload,author,created_at FROM lot_movements ORDER BY created_at DESC,rowid DESC LIMIT 200').all();
  return {sales:sales.results,adjustments:adjustments.results,history:history.results.map(row=>({...JSON.parse(row.payload),author:row.author,date:row.created_at}))};
@@ -3571,7 +3624,9 @@ async function manageCommercialNotes(request,env,email,claims){
   if(url.searchParams.get('history')==='1'){const rows=await db.prepare('SELECT rowid AS cursor,note,version,payload FROM commercial_note_history WHERE rowid>? ORDER BY rowid LIMIT 201').bind(Number(url.searchParams.get('after'))||0).all();return json({history:rows.results.slice(0,200),next:rows.results.length>200?String(rows.results[199].cursor):null});}
   if(url.searchParams.get('ledger')==='1'){
    const rows=await db.prepare('SELECT l.*,n.payload FROM commercial_note_ledger l JOIN commercial_notes n ON n.id=l.note ORDER BY l.note').all();
-   return json({entries:rows.results.map(({payload,...entry})=>{const note=JSON.parse(payload);return {...entry,reference:[note.reference?.trim(),note.invoice?note.invoiceNumber:''].filter(Boolean).join(' - '),partyName:note.partyName||entry.party,state:note.state,originalAmount:note.subtotal+note.tax+note.other};})});
+   const entries=rows.results.map(({payload,...entry})=>{const note=JSON.parse(payload);return {...entry,reference:[note.reference?.trim(),note.invoice?note.invoiceNumber:''].filter(Boolean).join(' - '),partyName:note.partyName||entry.party,state:note.state,originalAmount:note.subtotal+note.tax+note.other};});
+   for(const bill of await internalDocumentRecords(db))if(bill.inventoryPostingVersion===1&&bill.header.credito==='Crédito')entries.push({note:bill.number,account:'CXC',party:String(bill.header.clientId),partyName:bill.header.clienteNombre,currency:bill.header.moneda==='Dólar'?'USD':'CRC',reference:bill.number,amount:bill.gross-bill.discount,originalAmount:bill.gross-bill.discount,state:'Activa',source:bill.documentKind==='return'?'Devolución interna':'Factura interna',date:bill.header.fecha,user:bill.user});
+   return json({entries});
   }
   if(url.searchParams.get('designs')==='1')return json({designs:(await db.prepare('SELECT * FROM commercial_note_designs').all()).results});
   const after=url.searchParams.get('after')||'',rows=await db.prepare('SELECT * FROM commercial_notes WHERE id>? ORDER BY id LIMIT 201').bind(after).all();
@@ -3679,45 +3734,24 @@ export default { async fetch(request, env) {
    if(request.method!=='POST'||request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({},403);
    try{const body=await request.json();if(!body||typeof body.key!=='string'||body.key.length>200)return json({},400);const {snapshot}=await readBoxSnapshot(env.DB);const product=boxArticle(snapshot,body.key)||body.identity;if(!product||boxArticleKey(product)!==body.key)return json({error:'Artículo no identificado.'},409);const pending=!(snapshot.products||[]).some(p=>boxArticleKey(p)===body.key)&&((snapshot.xmlPendingArticles||[]).some(p=>boxArticleKey(p)===body.key)||!boxArticle(snapshot,body.key));const error=boxStockError(product,pending);if(error)return json({error},409);return json({ok:true});}catch(error){return json({error:error.message||'No se pudo verificar la existencia.'},409);}
   }
-  if(url.pathname==='/api/internal-invoice'){
-    if(request.method!=='POST')return json({error:'Se requiere POST.'},405);
-    if(request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
-    const bill=await request.json().catch(()=>null);
-    if(!bill||!/^\d{8}$/.test(bill.number)||typeof bill.draft!=='string'||bill.draft.length!==36||!bill.header||!Array.isArray(bill.lines)||!bill.lines.length||!Array.isArray(bill.tenders))return json({error:'Revise el número y los artículos de la factura.'},400);
-    if(!validateInvoiceLots(bill))return json({error:'Revise el lote, producto y bodega de la factura.'},400);
-    let gross=0;
-    for(const line of bill.lines){
-      if(!line?.code||![line.units,line.price,line.rate].every(Number.isFinite)||line.price<0||line.rate<0)return json({error:'La factura contiene una línea inválida.'},400);
-      const cents=Math.round((line.units*line.price+Number.EPSILON)*100);
-      gross+=line.includesVAT?cents:cents+Math.round(cents*line.rate);
-    }
-    if(!Number.isSafeInteger(gross)||gross<=0||bill.gross!==gross||!Number.isSafeInteger(bill.discount)||bill.discount<0||bill.discount>gross||!bill.tenders.every(t=>Number.isSafeInteger(t?.cents)&&t.cents>=0)||![bill.rate,bill.dollars].every(n=>Number.isFinite(n)&&n>=0)||(bill.dollars>0&&!bill.rate))return json({error:'Revise el total y los medios de pago.'},400);
-    const paid=bill.tenders.reduce((n,t)=>n+t.cents,Math.round(bill.rate*bill.dollars*100));
-    if(!Number.isSafeInteger(paid)||paid<gross-bill.discount)return json({error:'El pago no cubre el total.'},400);
-    const key=email+'/'+bill.draft,payload=JSON.stringify(bill);
-    await env.DB.prepare('CREATE TABLE IF NOT EXISTS internal_invoices (number INTEGER PRIMARY KEY, draft TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)').run();
-    const existing=await env.DB.prepare('SELECT payload FROM internal_invoices WHERE number=? AND draft=?').bind(Number(bill.number),key).first();
-    if(existing)return existing.payload===payload?json({number:bill.number}):json({error:'La factura ya fue procesada con otros datos.'},409);
-    const validation=await validateInternalClient(env.DB,bill);if(validation.error)return json(validation,409);
-    const [,saved]=await env.DB.batch([
-      env.DB.prepare('INSERT INTO internal_invoices(number,draft,payload) SELECT number,draft,? FROM internal_invoice_numbers WHERE number=? AND draft=? AND EXISTS(SELECT 1 FROM cedi_head WHERE id=1 AND revision=?) AND NOT EXISTS(SELECT 1 FROM product_restrictions r JOIN json_each(?) l ON r.product=l.value WHERE r.client=? AND r.blocked=1) ON CONFLICT(number) DO NOTHING').bind(payload,Number(bill.number),key,validation.revision,JSON.stringify(validation.products),bill.header.clientId),
-      env.DB.prepare('SELECT payload FROM internal_invoices WHERE number=? AND draft=?').bind(Number(bill.number),key)
-    ]);
-    if(saved.results[0]?.payload!==payload)return json({error:'Verifique el número reservado y los datos de la factura.'},409);
-    return json({number:bill.number});
+  if(url.pathname==='/api/internal-documents'){
+    if(request.method!=='GET')return json({error:'Método no permitido.'},405);
+    try{return json({records:await internalDocumentRecords(env.DB)});}catch{return json({error:'No se pudieron consultar los documentos internos.'},503);}
   }
+  if(url.pathname==='/api/internal-invoice')return json({error:'Actualice POS 365 para guardar el documento junto con su movimiento de inventario. No se registró esta factura.'},409);
   if(url.pathname==='/api/internal-invoice-number'){
     if(request.method!=='POST')return json({error:'Se requiere POST.'},405);
     if(request.headers.get('Origin')!==url.origin || request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
     const body=await request.json().catch(()=>null);
     if(typeof body?.draft!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.draft))return json({error:'Borrador inválido.'},400);
+    const isReturn=body.documentKind==='return',table=isReturn?'internal_return_numbers':'internal_invoice_numbers';
     const key=email+'/'+body.draft;
-    await env.DB.prepare('CREATE TABLE IF NOT EXISTS internal_invoice_numbers (number INTEGER PRIMARY KEY CHECK(number BETWEEN 1 AND 99999999), draft TEXT NOT NULL UNIQUE)').run();
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS '+table+' (number INTEGER PRIMARY KEY CHECK(number BETWEEN 1 AND 99999999), draft TEXT NOT NULL UNIQUE)').run();
     const [,read]=await env.DB.batch([
-      env.DB.prepare('INSERT INTO internal_invoice_numbers(draft) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM internal_invoice_numbers WHERE draft=?)').bind(key,key),
-      env.DB.prepare('SELECT number FROM internal_invoice_numbers WHERE draft=?').bind(key)
+      env.DB.prepare('INSERT INTO '+table+'(draft) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM '+table+' WHERE draft=?)').bind(key,key),
+      env.DB.prepare('SELECT number FROM '+table+' WHERE draft=?').bind(key)
     ]);
-    return json({number:String(read.results[0].number).padStart(8,'0')});
+    return json({number:(isReturn?'D':'')+String(read.results[0].number).padStart(8,'0')});
   }
   if(url.pathname==='/api/gmail-xml')return gmailRequest(request,env);
   if(url.pathname==='/api/user-credential'){try{return await saveCredential(request,env,email);}catch{return json({error:'No se confirmó el cambio de clave. Intente de nuevo.'},503);}}
@@ -3777,7 +3811,8 @@ export default { async fetch(request, env) {
   // Upload bounded batches first. Only the final transaction publishes a revision.
   if(url.pathname==='/api/save' && request.method==='POST'){
     if(request.headers.get('Origin')!==url.origin || request.headers.get('Content-Type')!=='application/json')return json({},403);
-    const {base,id,count,changes,finish,blockEmail,authUsers,voucherOp,boxSizeOp}=await request.json();
+    const {base,id,count,changes,finish,blockEmail,authUsers,voucherOp,boxSizeOp,internalBillOp}=await request.json();
+    if(internalBillOp!==undefined&&(legacy||block||finish!==true||voucherOp||boxSizeOp||internalDocumentError(internalBillOp)))return json({error:'Documento interno inválido.'},400);
     if(boxSizeOp!==undefined&&(legacy||block||finish!==true||voucherOp||!boxSizeOp||typeof boxSizeOp.key!=='string'||!boxSizeOp.key||boxSizeOp.key.length>200||!Number.isSafeInteger(boxSizeOp.value)||boxSizeOp.value<1||!Number.isFinite(boxSizeOp.before)||boxSizeOp.before<1))return json({error:'Cambio de cantidad por caja inválido.'},400);
     if(voucherOp!==undefined&&(legacy||block||finish!==true||!validVoucherOperation(voucherOp)))return json({error:'Operación de nota de crédito comercial inválida.'},400);
     if(authUsers!==undefined&&(email!==masterEmail||legacy||finish!==true||block))return json({error:"Solo la cuenta máster puede sincronizar accesos."},403);
@@ -3787,7 +3822,7 @@ export default { async fetch(request, env) {
     try{
       const rev='save:'+id;
       const head=await db.prepare('SELECT revision,parts FROM cedi_head WHERE id=1').first();
-      if(head?.revision===rev)return json({revision:rev,...(voucherOp?{voucher:voucherInfo(await readVoucher(db,voucherOp.code))}:{})});
+      if(head?.revision===rev){if(internalBillOp){await internalDocumentTables(db);const series=internalDocumentSeries(internalBillOp),row=await db.prepare('SELECT payload FROM '+series.table+' WHERE draft=?').bind(email+'/'+internalBillOp.draft).first();if(!row||JSON.parse(row.payload).requestDigest!==await authDigest(JSON.stringify(internalBillOp)))return json({error:'El documento del reintento no coincide con el ya registrado.'},409);}return json({revision:rev,...(voucherOp?{voucher:voucherInfo(await readVoucher(db,voucherOp.code))}:{})});}
       const conflict=()=>json({error:'La base cambió en otra sesión. Revisá la compra antes de repetirla.'},409);
       if(head?.revision!==base)return conflict();
       // Keep staging separate from live parts so retries cannot modify a published revision.
@@ -3801,6 +3836,13 @@ export default { async fetch(request, env) {
       if(!Number.isInteger(changes)||changes<0||changes>count)return json({},400);
       const accessWrites=[];let voucherGuard='',voucherBindings=[];
       if(boxSizeOp){try{await guardBoxSave(db,base,key,count,boxSizeOp);}catch(error){return json({error:error.message},409);}}
+      if(internalBillOp){
+        let operation;try{operation=await guardInternalDocumentSave(db,base,key,count,internalBillOp,email);}catch(error){return json({error:error.message,conflicts:error.conflicts},409);}
+        const {table,numbers,number,draft,payload,products}=operation;
+        voucherGuard+=' AND EXISTS(SELECT 1 FROM '+numbers+' WHERE number=? AND draft=?) AND NOT EXISTS(SELECT 1 FROM '+table+' WHERE number=? OR draft=?) AND NOT EXISTS(SELECT 1 FROM product_restrictions r JOIN json_each(?) l ON r.product=l.value WHERE r.client=? AND r.blocked=1)';
+        voucherBindings.push(number,draft,number,draft,JSON.stringify(products),internalBillOp.header.clientId);
+        accessWrites.push(db.prepare('INSERT INTO '+table+'(number,draft,payload) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM cedi_head WHERE id=1 AND revision=?)').bind(number,draft,payload,rev));
+      }
       if(voucherOp){
         await voucherTable(db);const now=Date.now(),old=await readVoucher(db,voucherOp.code);
         if(voucherOp.kind==='issue'){

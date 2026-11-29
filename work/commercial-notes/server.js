@@ -32,7 +32,9 @@ async function manageCommercialNotes(request,env,email,claims){
   if(url.searchParams.get('history')==='1'){const rows=await db.prepare('SELECT rowid AS cursor,note,version,payload FROM commercial_note_history WHERE rowid>? ORDER BY rowid LIMIT 201').bind(Number(url.searchParams.get('after'))||0).all();return json({history:rows.results.slice(0,200),next:rows.results.length>200?String(rows.results[199].cursor):null});}
   if(url.searchParams.get('ledger')==='1'){
    const rows=await db.prepare('SELECT l.*,n.payload FROM commercial_note_ledger l JOIN commercial_notes n ON n.id=l.note ORDER BY l.note').all();
-   return json({entries:rows.results.map(({payload,...entry})=>{const note=JSON.parse(payload);return {...entry,reference:[note.reference?.trim(),note.invoice?note.invoiceNumber:''].filter(Boolean).join(' - '),partyName:note.partyName||entry.party,state:note.state,originalAmount:note.subtotal+note.tax+note.other};})});
+   const entries=rows.results.map(({payload,...entry})=>{const note=JSON.parse(payload);return {...entry,reference:[note.reference?.trim(),note.invoice?note.invoiceNumber:''].filter(Boolean).join(' - '),partyName:note.partyName||entry.party,state:note.state,originalAmount:note.subtotal+note.tax+note.other};});
+   for(const bill of await internalDocumentRecords(db))if(bill.inventoryPostingVersion===1&&bill.header.credito==='Crédito')entries.push({note:bill.number,account:'CXC',party:String(bill.header.clientId),partyName:bill.header.clienteNombre,currency:bill.header.moneda==='Dólar'?'USD':'CRC',reference:bill.number,amount:bill.gross-bill.discount,originalAmount:bill.gross-bill.discount,state:'Activa',source:bill.documentKind==='return'?'Devolución interna':'Factura interna',date:bill.header.fecha,user:bill.user});
+   return json({entries});
   }
   if(url.searchParams.get('designs')==='1')return json({designs:(await db.prepare('SELECT * FROM commercial_note_designs').all()).results});
   const after=url.searchParams.get('after')||'',rows=await db.prepare('SELECT * FROM commercial_notes WHERE id>? ORDER BY id LIMIT 201').bind(after).all();

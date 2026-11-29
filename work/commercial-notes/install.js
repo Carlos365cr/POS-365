@@ -3,7 +3,7 @@ let commercialLedger=[];
 async function refreshCommercialLedger(){const result=await commercialRequest({ledger:'1'});if(result.error)throw Error(result.error);commercialLedger=result.entries;return commercialLedger;}
 function commercialAdjustment(account,party,currency='CRC'){return commercialLedger.filter(e=>e.account===account&&e.party===String(party)&&e.currency===currency).reduce((sum,e)=>sum+e.amount,0);}
 function appendCommercialLedger(view,account){
- const section=document.createElement('section');section.style.cssText='padding:12px;overflow:auto';const h=document.createElement('h3');h.textContent='Notas comerciales · '+account;section.append(h);
+ const section=document.createElement('section');section.style.cssText='padding:12px;overflow:auto';const h=document.createElement('h3');h.textContent=(account==='CXC'?'Documentos comerciales · ':'Notas comerciales · ')+account;section.append(h);
  const table=document.createElement('table'),head=table.createTHead().insertRow();for(const label of ['Documento','Cliente / proveedor','Moneda','Referencia','Importe del documento','Estado','Efecto en saldo']){const th=document.createElement('th');th.textContent=label;head.append(th);}
  const label=document.createElement('label');label.textContent='Buscar documento o referencia de factura ';const search=document.createElement('input');search.type='search';search.placeholder='Referencia, factura, consecutivo o cliente / proveedor';search.dataset.commercialReferenceSearch='';label.append(search);section.append(label);
  const tbody=table.createTBody(),norm=v=>String(v||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
