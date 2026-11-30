@@ -50,10 +50,13 @@ export class WhatsAppTransport {
       this.library ||= await this.load();
       if (this.stopped) return;
       this.auth ||= openAuthStore(this.directory, this.library);
+      // WhatsApp refuses to link a device that reports an outdated web version.
+      this.version ||= await this.latestVersion();
+      if (this.stopped) return;
       const generation = ++this.generation;
       const isCurrent = () => !this.stopped && this.generation === generation;
       const socket = this.library.makeSocket({
-        auth: this.auth.state, logger: quietLogger,
+        auth: this.auth.state, logger: quietLogger, ...(this.version ? {version: this.version} : {}),
         browser: this.library.Browsers.ubuntu('Chrome'), countryCode: 'CR',
         connectTimeoutMs: 20000, defaultQueryTimeoutMs: 20000, qrTimeout: 40000,
         markOnlineOnConnect: false, syncFullHistory: false, shouldSyncHistoryMessage: () => false,
@@ -115,6 +118,13 @@ export class WhatsAppTransport {
       if (!this.stopped) { this.state = 'disconnected'; this.reconnect(); }
       throw error;
     }
+  }
+  async latestVersion() {
+    try {
+      const latest = await this.library.fetchLatestWaWebVersion?.({signal: AbortSignal.timeout(10000)});
+      const version = latest?.version;
+      return Array.isArray(version) && version.length === 3 && version.every(Number.isInteger) ? version : null;
+    } catch { return null; }
   }
   async resolve(phone) {
     if (this.state !== 'ready' || !this.socket || this.stopped) throw Error('WhatsApp no está conectado.');
