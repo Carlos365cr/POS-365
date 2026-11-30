@@ -165,6 +165,14 @@ public static class PurchaseInboxApi
             while(await rd.ReadAsync(ct)) rows.Add(new {key=rd.GetString(0),type=rd.GetString(1),supplierId=rd.GetString(2),supplier=rd.GetString(3),date=rd.GetDateTimeOffset(4),currency=rd.GetString(5),total=rd.GetDecimal(6),status=rd.GetString(7)});
             return Results.Ok(rows);
         });
+        group.MapGet("/{key}/xml",async(string key,CancellationToken ct)=>{
+            if(!Regex.IsMatch(key,@"^[0-9]{50}$"))return Results.BadRequest(new{error="Clave invalida."});
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            await using var cmd=new SqlCommand("SELECT XmlContent FROM dbo.POS365_PurchaseInbox WHERE DocumentKey=@key AND DocumentType=N'FacturaElectronica' AND Status=N'Pending'",db);
+            cmd.Parameters.Add("@key",SqlDbType.Char,50).Value=key;
+            if(await cmd.ExecuteScalarAsync(ct) is not string xml)return Results.NotFound(new{error="Factura pendiente no encontrada."});
+            return Results.Ok(new{xml});
+        });
         group.MapGet("/{key}/lines",async(string key,CancellationToken ct)=>{
             if(!Regex.IsMatch(key,@"^[0-9]{50}$"))return Results.BadRequest(new{error="Clave invalida."});
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
