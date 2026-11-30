@@ -165,6 +165,25 @@ public static class PurchaseInboxApi
             while(await rd.ReadAsync(ct)) rows.Add(new {key=rd.GetString(0),type=rd.GetString(1),supplierId=rd.GetString(2),supplier=rd.GetString(3),date=rd.GetDateTimeOffset(4),currency=rd.GetString(5),total=rd.GetDecimal(6),status=rd.GetString(7)});
             return Results.Ok(rows);
         });
+        group.MapGet("/{key}/lines",async(string key,CancellationToken ct)=>{
+            if(!Regex.IsMatch(key,@"^[0-9]{50}$"))return Results.BadRequest(new{error="Clave invalida."});
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            await using var cmd=new SqlCommand("SELECT XmlContent FROM dbo.POS365_PurchaseInbox WHERE DocumentKey=@key",db);
+            cmd.Parameters.Add("@key",SqlDbType.Char,50).Value=key;
+            if(await cmd.ExecuteScalarAsync(ct) is not string xml)return Results.NotFound();
+            using var sr=new StringReader(xml);
+            using var reader=XmlReader.Create(sr,new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=5_000_000});
+            var root=XDocument.Load(reader).Root;
+            var lines=Child(root,"DetalleServicio")?.Elements().Where(e=>e.Name.LocalName=="LineaDetalle") ?? Enumerable.Empty<XElement>();
+            return Results.Ok(lines.Select(l=>new {
+                number=Value(l,"NumeroLinea"),name=Value(l,"Detalle"),quantity=Value(l,"Cantidad"),
+                unit=Value(l,"UnidadMedida"),cost=Value(l,"PrecioUnitario"),cabys=Value(l,"CodigoCABYS"),
+                codes=l.Elements().Where(e=>e.Name.LocalName=="CodigoComercial").Select(e=>new{type=Value(e,"Tipo"),code=Value(e,"Codigo")}).ToArray(),
+                taxes=l.Elements().Where(e=>e.Name.LocalName=="Impuesto").Select(e=>new{code=Value(e,"Codigo"),rate=Value(e,"Tarifa"),amount=Value(e,"Monto"),exoneration=Value(Child(e,"Exoneracion"),"TarifaExonerada")}).ToArray(),
+                gross=Value(l,"MontoTotal"),discount=l.Elements().Where(e=>e.Name.LocalName=="Descuento").Select(e=>Value(e,"MontoDescuento")).ToArray(),
+                net=Value(l,"SubTotal"),netTax=Value(l,"ImpuestoNeto"),total=Value(l,"MontoTotalLinea")
+            }).ToArray());
+        });
         group.MapPost("/search",async(SearchInput input,CancellationToken ct)=>{
             if(input.From>input.To || input.To.DayNumber-input.From.DayNumber>31 || input.Offset<0 || input.To==DateOnly.MaxValue)
                 return Results.BadRequest(new {error="Rango maximo de 32 dias y offset no negativo."});
