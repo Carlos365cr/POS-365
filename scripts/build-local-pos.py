@@ -363,7 +363,25 @@ function renderSql(){
  for(const d of rows.slice(page*15,page*15+15)){
  const tr=window.document.createElement('tr'),td=window.document.createElement('td');
  const view=window.document.createElement('button');view.type='button';view.textContent='Ver artículos';view.onclick=async()=>{view.disabled=true;try{await showSqlLines(d);}catch(e){status.textContent=e.message;}finally{view.disabled=false;}};td.append(view);
- const purchase=window.document.createElement('button');purchase.type='button';purchase.textContent='Ingresar compras';purchase.disabled=true;td.append(purchase);tr.append(td);
+ const purchase=window.document.createElement('button');purchase.type='button';purchase.textContent='Ingresar compras';purchase.disabled=d.type!=='FacturaElectronica'||d.status!=='Pending';purchase.onclick=async()=>{
+ purchase.disabled=true;
+ try{
+ const result=await api('/api/purchases/inbox/'+encodeURIComponent(d.key)+'/xml');
+ const bytes=new TextEncoder().encode(result.xml);
+ const filename=d.key+'.xml';
+ const record=parseInboxXml(result.xml,filename);
+ record.originalXml={filename,byteLength:bytes.byteLength,base64:encodeXmlBytes(bytes)};
+ // The original purchase form still uses trial storage. Do not allow processing there.
+ purchasesMain.inert=true;
+ const loaded=await openInboxDocumentInPurchases(record,purchase);
+ if(loaded){purchasesMain.inert=true;let note=purchasesMain.previousElementSibling;
+ if(!note?.matches('[data-sql-purchase-review]')){note=window.document.createElement('p');note.dataset.sqlPurchaseReview='1';purchasesMain.before(note);}
+ note.textContent='Vista de revisión: el registro definitivo en SQL todavía no está habilitado.';
+ note.hidden=false;
+ for(const other of menu.querySelectorAll('.menu-item'))other.addEventListener('click',()=>{note.hidden=true;},{once:true});
+ }else purchasesMain.inert=true;
+ }catch(e){status.textContent=e.message;}finally{purchase.disabled=false;}
+ };td.append(purchase);tr.append(td);
  for(const v of [d.status,d.type,d.date,d.supplierId,d.supplier,d.key,d.currency,d.total]){const cell=window.document.createElement('td');cell.textContent=v??'';tr.append(cell);}body.append(tr);
  }
  main.querySelector('[data-inbox-summary]').textContent=rows.length+' comprobantes SQL (máximo 500)';
