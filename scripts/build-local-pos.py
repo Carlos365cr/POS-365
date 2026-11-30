@@ -343,12 +343,27 @@ let rows=[],page=0,busy=false;mail.disabled=true;
 const head=main.querySelector('.xml-inbox-table thead'),body=main.querySelector('.xml-inbox-table tbody');
 const prev=main.querySelector('[data-inbox-prev]'),next=main.querySelector('[data-inbox-next]');
 const hr=window.document.createElement('tr');for(const label of ['Detalle','Estado SQL','Tipo','Emisión','Cédula emisor','Emisor','Clave electrónica','Moneda','Total']){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
+async function showSqlLines(d){
+ const lines=await api('/api/purchases/inbox/'+encodeURIComponent(d.key)+'/lines');
+ const dialog=main.querySelector('dialog:has([data-inbox-document])');
+ if(!dialog)throw Error('No se encontró el diálogo original de artículos.');
+ dialog.querySelector('[data-inbox-document]').textContent=d.supplier+' · '+d.key+' · '+d.currency;
+ const response=dialog.querySelector('[data-inbox-response]');if(response)response.hidden=true;
+ const head=dialog.querySelector('thead'),body=dialog.querySelector('tbody');head.replaceChildren();body.replaceChildren();
+ const max=Math.max(1,...lines.map(l=>l.codes.length));
+ const headers=['Línea',...Array.from({length:max},(_,i)=>'Código '+(i+1)+' (tipo)'),'Nombre del producto','Cantidad','Unidad','Costo unitario','CABYS','IVA / impuestos (%)','Subtotal bruto','Descuento','Descuento efectivo (%)','Subtotal neto','Impuesto neto','Total línea'];
+ const hr=window.document.createElement('tr');for(const label of headers){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
+ for(const l of lines){const tr=window.document.createElement('tr');const discount=l.discount.reduce((a,v)=>a+Number(v||0),0);const rate=Number(l.gross)>0?(discount/Number(l.gross)*100).toFixed(2):'—';
+ for(const v of [l.number,...Array.from({length:max},(_,i)=>l.codes[i]?l.codes[i].code+' ('+l.codes[i].type+')':'—'),l.name,l.quantity,l.unit,l.cost,l.cabys,l.taxes.map(t=>t.rate+' % [código '+t.code+']'+(t.exoneration?' · exoneración '+t.exoneration+' %':'')).join('; ')||'Sin impuesto',l.gross,discount,rate,l.net,l.netTax,l.total]){const td=window.document.createElement('td');td.textContent=v??'';tr.append(td);}body.append(tr);}
+ if(!dialog.open)dialog.showModal();
+}
 function renderSql(){
  body.replaceChildren();
  page=Math.max(0,Math.min(page,Math.max(0,Math.ceil(rows.length/15)-1)));
  for(const d of rows.slice(page*15,page*15+15)){
  const tr=window.document.createElement('tr'),td=window.document.createElement('td');
- for(const label of ['Ver artículos','Ingresar compras']){const b=window.document.createElement('button');b.type='button';b.textContent=label;b.disabled=true;td.append(b);}tr.append(td);
+ const view=window.document.createElement('button');view.type='button';view.textContent='Ver artículos';view.onclick=async()=>{view.disabled=true;try{await showSqlLines(d);}catch(e){status.textContent=e.message;}finally{view.disabled=false;}};td.append(view);
+ const purchase=window.document.createElement('button');purchase.type='button';purchase.textContent='Ingresar compras';purchase.disabled=true;td.append(purchase);tr.append(td);
  for(const v of [d.status,d.type,d.date,d.supplierId,d.supplier,d.key,d.currency,d.total]){const cell=window.document.createElement('td');cell.textContent=v??'';tr.append(cell);}body.append(tr);
  }
  main.querySelector('[data-inbox-summary]').textContent=rows.length+' comprobantes SQL (máximo 500)';
