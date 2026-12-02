@@ -279,7 +279,23 @@ lookup_span('function search(){',"dialog.querySelector('[data-price-clear-list]'
 lookup_span('function listTypedMatches(){',"query.addEventListener('keydown'",r'''function listTypedMatches(){pickerQuery.value=query.value.trim();lookupSearch(pickerQuery.value);}
  function finishScan(){cancelScan();search();}
 ''')
-lookup_replace("cancelScan();clearResult();matchesPanel.hidden=true;","lookupSequence++;cancelScan();clearResult();matchesPanel.hidden=true;")
+# Clear and close have distinct handlers in the current original UI.
+lookup_replace("cancelScan();clearResult();matchesPanel.hidden=true;status.textContent='';return;","lookupSequence++;cancelScan();clearResult();matchesPanel.hidden=true;status.textContent='';return;")
+lookup_replace("cancelScan();clearResult();matchesPanel.hidden=true;\n  if(dialog.classList.contains('handheld-lookup'))homeMenu.click();","lookupSequence++;cancelScan();clearResult();matchesPanel.hidden=true;\n  if(dialog.classList.contains('handheld-lookup'))homeMenu.click();")
+# The scanner debounce must use SQL rather than the original in-memory catalog.
+lookup_span(" query.oninput=()=>{"," query.addEventListener('blur',cancelScan);",r''' query.oninput=()=>{
+  lookupSequence++;cancelScan();
+  if(!dialog.classList.contains('handheld-lookup')){listTypedMatches();return;}
+  if(!query.value.trim()){clearResult();matchesPanel.hidden=true;status.textContent='';return;}
+  scanEdited=true;
+  scanTimer=setTimeout(()=>{
+   scanTimer=null;
+   if(!dialog.open||document.activeElement!==query)return;
+   search();
+  },220);
+ };
+''')
+lookup_replace("printList.clear();renderPrintList();query.value='';clearResult();","lookupSequence++;cancelScan();printList.clear();renderPrintList();query.value='';clearResult();")
 lookup_replace("renderPrintList();dialog.showModal();focusPriceQuery();","renderPrintList();dialog.querySelector('[data-price-print-style]').disabled=true;dialog.querySelector('#price-print-pending').textContent='Impresión de etiquetas pendiente de migración SQL.';dialog.showModal();focusPriceQuery();")
 s=s[:lookup_start]+lookup+s[lookup_end:]
 
