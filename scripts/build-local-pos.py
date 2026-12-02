@@ -72,7 +72,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Costos y promociones aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -380,20 +380,7 @@ function renderSql(){
  const purchase=window.document.createElement('button');purchase.type='button';purchase.textContent='Ingresar compras';purchase.disabled=d.type!=='FacturaElectronica'||d.status!=='Pending';purchase.onclick=async()=>{
  purchase.disabled=true;
  try{
- const result=await api('/api/purchases/inbox/'+encodeURIComponent(d.key)+'/xml');
- const bytes=new TextEncoder().encode(result.xml);
- const filename=d.key+'.xml';
- const record=parseInboxXml(result.xml,filename);
- record.originalXml={filename,byteLength:bytes.byteLength,base64:encodeXmlBytes(bytes)};
- // The original purchase form still uses trial storage. Do not allow processing there.
- purchasesMain.inert=true;
- const loaded=await openInboxDocumentInPurchases(record,purchase);
- if(loaded){purchasesMain.inert=true;let note=purchasesMain.previousElementSibling;
- if(!note?.matches('[data-sql-purchase-review]')){note=window.document.createElement('p');note.dataset.sqlPurchaseReview='1';purchasesMain.before(note);}
- note.textContent='Vista de revisión: el registro definitivo en SQL todavía no está habilitado.';
- note.hidden=false;
- for(const other of menu.querySelectorAll('.menu-item'))other.addEventListener('click',()=>{note.hidden=true;},{once:true});
- }else purchasesMain.inert=true;
+ await spLoad(d);
  }catch(e){status.textContent=e.message;}finally{purchase.disabled=false;}
  };td.append(purchase);tr.append(td);
  for(const v of [d.status,d.type,d.date,d.supplierId,d.supplier,d.key,d.currency,d.total]){const cell=window.document.createElement('td');cell.textContent=v??'';tr.append(cell);}body.append(tr);
@@ -410,8 +397,13 @@ mail.onclick=async()=>{if(busy||!picker.value)return;const accountId=picker.valu
  status.textContent='Nuevos: '+inserted+' | Duplicados: '+duplicate+' | Ignorados: '+ignored+' | Errores: '+errors;
  }catch(e){status.textContent=e.message;}finally{await refreshSql();busy=false;picker.disabled=false;mail.disabled=!picker.value;}};
 refreshXmlInbox=()=>{if(!main.hidden)refreshSql();};
+'''+(root/'scripts/native-purchases.js').read_text(encoding='utf-8')+r'''
+
 for(const other of menu.querySelectorAll('.menu-item')){if(other===item)continue;const previous=other.onclick;other.onclick=function(...args){main.hidden=true;item.classList.remove('selected');item.removeAttribute('aria-current');return previous?.apply(this,args);};}
 item.onclick=()=>{showConfiguration(false);for(const view of Array.from(root.children).filter(view=>view.tagName==='MAIN'))view.hidden=view!==main;menu.querySelectorAll('.menu-item').forEach(b=>{b.classList.remove('selected');b.removeAttribute('aria-current');});main.hidden=false;item.classList.add('selected');item.setAttribute('aria-current','page');refreshSql();loadAccounts().catch(e=>{status.textContent=e.message;mail.disabled=true;});};
+ purchasesMenu.onclick=()=>spShow();
+ for(const other of menu.querySelectorAll('.menu-item')){if(other===purchasesMenu)continue;const previous=other.onclick;other.onclick=function(...args){sqlPurchaseMain.hidden=true;return previous?.apply(this,args);};}
+
 }
 '''+s[c:]
 
@@ -423,7 +415,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
@@ -441,6 +433,8 @@ document.addEventListener('DOMContentLoaded',()=>{
  for(const b of props){b.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}).catch(()=>{b.disabled=true;});}
  const btn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Cargas XML');
  if(btn){btn.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{btn.disabled=!u?.admin;}).catch(()=>{btn.disabled=true;});}
+ const purchaseBtn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Compras');
+ if(purchaseBtn){purchaseBtn.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{purchaseBtn.disabled=!u?.admin;}).catch(()=>{purchaseBtn.disabled=true;});}
 });
 </script>'''+s[body_end:]
 if args.verify_main:
