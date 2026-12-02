@@ -72,7 +72,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Costos y promociones aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -200,6 +200,24 @@ s=s[:original_search_start]+'''function searchArticleForOperation(){
 }
 '''+s[original_search_end:]
 
+
+# Original print designer: isolated SQL persistence, never the blocked trial snapshot.
+design_start=s.index('function installPrintDesigns(){')
+design_end=s.index('\nfunction installPriceLookup(){',design_start)
+design=s[design_start:design_end]
+def design_replace(old,new):
+ global design
+ if design.count(old)!=1: raise RuntimeError('Anclaje Diseños cambiado: '+old[:100])
+ design=design.replace(old,new)
+a=design.index(' let designDraftTimer;')
+z=design.index(' const item=document.createElement',a)
+design=design[:a]+(root/'scripts/native-designs.js').read_text(encoding='utf-8')+'\n'+design[z:]
+design_replace("item.onclick=()=>{showConfiguration(false);","item.onclick=async()=>{showConfiguration(false);")
+design_replace("item.setAttribute('aria-current','page');};","item.setAttribute('aria-current','page');await sqlLoadDesigns();};")
+design_replace("closingPrinting=event.target.value;persistTrialSnapshot();","closingPrinting=event.target.value;scheduleDesignDraftSave();")
+design_replace("previewEnabled=value===true;persistTrialSnapshot();","previewEnabled=value===true;")
+s=s[:design_start]+design+s[design_end:]
+
 # SQL-backed original Handheld and F12 lookup; preserve original layout and keyboard handlers.
 lookup_start=s.index('function installPriceLookup(){')
 lookup_end=s.index('\nfunction renderReceipts(',lookup_start)
@@ -212,7 +230,7 @@ def lookup_span(start,end,new):
  global lookup
  a=lookup.index(start);b=lookup.index(end,a)
  lookup=lookup[:a]+new+'\n '+lookup[b:]
-lookup_span('function priceMatches(value){','photo.addEventListener',r'''let lookupSequence=0;
+lookup_span('function priceMatches(value){','photo.addEventListener',r'''let lookupSequence=0;const sqlPrintProducts=new Map();
  async function handheldApi(url){
   const r=await fetch(url,{cache:'no-store'});const d=await r.json().catch(()=>({}));
   if(!r.ok)throw Error(d.error||'HTTP '+r.status);return d;
@@ -238,15 +256,19 @@ lookup_span('function priceMatches(value){','photo.addEventListener',r'''let loo
   matchesPanel.hidden=false;pickerQuery.focus();lookupSearch(pickerQuery.value);
  }
 ''')
-lookup_span('function showProduct(selected){','function renderMatches(){',r'''async function showProduct(selected){
+lookup_span('function showProduct(selected){','function renderMatches(){',r'''async function sqlPrintProduct(id){
+   const d=await handheldApi('/api/catalog/native/'+encodeURIComponent(id));
+   const tax=await handheldApi('/api/catalog/products/'+encodeURIComponent(id)+'/tax');
+   const p=d.product,primary=p.prices.find(x=>x.listNumber===0);
+   return {...p,price:primary?.amount??null,currency:primary?.currency||'Colón',sqlTaxRate:tax.rate,
+     details:{general:d.general||[],costs:d.costs||[],prices:d.prices||[],promotions:d.other?.promotions||{}},photo:d.other?.photo,photoSuspended:d.other?.photoSuspended};
+ }
+ async function showProduct(selected){
   const seq=++lookupSequence;
   try{
-   const d=await handheldApi('/api/catalog/native/'+selected.id);
-   const tax=await handheldApi('/api/catalog/products/'+selected.id+'/tax');
+   const product=await sqlPrintProduct(selected.id),p=product,tax={rate:product.sqlTaxRate};
    if(seq!==lookupSequence||!dialog.open)return;
-   const p=d.product,primary=p.prices.find(x=>x.listNumber===0);
-   const product={...p,price:primary?.amount??null,currency:primary?.currency||'Colón',
-     details:{general:d.general||[],costs:d.costs||[],prices:d.prices||[],promotions:d.other?.promotions||{}},photo:d.other?.photo,photoSuspended:d.other?.photoSuspended};
+   sqlPrintProducts.set(articleRecordKey(product),product);printList.add(articleRecordKey(product));renderPrintList();
    resultPanel.classList.remove('awaiting-product');matchesPanel.hidden=true;resultPanel.hidden=false;status.textContent='';
    query.value=p.barcode||p.code;
    dialog.querySelector('[data-price-code]').textContent='Código '+p.code+' · Barras '+p.barcode;
@@ -263,7 +285,7 @@ lookup_span('function showProduct(selected){','function renderMatches(){',r'''as
    }
    dialog.querySelector('[data-price-stock]').replaceChildren();
    dialog.querySelector('[data-price-total-stock]').textContent='Existencias pendientes de migración.';
-   dialog.querySelector('[data-price-promotion]').textContent='Promociones e impresión pendientes de migración SQL.';
+   dialog.querySelector('[data-price-promotion]').textContent='Impresión disponible con diseños SQL. Consulte las condiciones de promoción en Dinámicas.';
    focusPriceQuery();
   }catch(e){if(seq===lookupSequence)status.textContent=e.message;}
  }
@@ -296,7 +318,24 @@ lookup_span(" query.oninput=()=>{"," query.addEventListener('blur',cancelScan);"
  };
 ''')
 lookup_replace("printList.clear();renderPrintList();query.value='';clearResult();","lookupSequence++;cancelScan();printList.clear();renderPrintList();query.value='';clearResult();")
-lookup_replace("renderPrintList();dialog.showModal();focusPriceQuery();","renderPrintList();dialog.querySelector('[data-price-print-style]').disabled=true;dialog.querySelector('#price-print-pending').textContent='Impresión de etiquetas pendiente de migración SQL.';dialog.showModal();focusPriceQuery();")
+lookup_span('function latestPrintModels(){',' let preparingPrint=false;',r'''async function latestPrintModels(){
+  const result=await handheldApi('/api/designs');
+  if(result.state)cediValidatePrintDesigns(result.state);
+  return result.state?.printModels;
+ }
+''')
+lookup_span('function buildPrintBatch(models){',' function printReturned(',r'''async function buildPrintBatch(models){
+  const ids=[...printList];
+  const products=[];
+  for(const id of ids){const product=await sqlPrintProduct(id);sqlPrintProducts.set(id,product);products.push(product);}
+  return printDesignService.renderBatch(products,formatSelect.value,models);
+ }
+''')
+lookup_replace('const batch=buildPrintBatch(models);','const batch=await buildPrintBatch(models);')
+lookup_replace('const product=findArticleByKey(barcode);const row=body.insertRow();','const product=sqlPrintProducts.get(barcode);const row=body.insertRow();')
+lookup_replace('lookupSequence++;cancelScan();printList.clear();renderPrintList();','lookupSequence++;cancelScan();printList.clear();sqlPrintProducts.clear();renderPrintList();')
+lookup_replace("renderPrintList();dialog.showModal();focusPriceQuery();","renderPrintList();dialog.querySelector('#price-print-pending').textContent='Impresión con diseños SQL; confirme medidas y selección de impresora.';dialog.showModal();focusPriceQuery();")
+replace("if(key==='IVA %'){const rate=cabysCatalog?.get(product.cabys)?.[2];","if(key==='IVA %'){if(Object.hasOwn(product,'sqlTaxRate'))return product.sqlTaxRate==null?'IVA sin registro':'IVA '+number(product.sqlTaxRate,2)+' %';const rate=cabysCatalog?.get(product.cabys)?.[2];")
 s=s[:lookup_start]+lookup+s[lookup_end:]
 
 # Keep the original article properties markup and styles; replace only storage handlers.
@@ -441,7 +480,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
@@ -459,8 +498,8 @@ document.addEventListener('DOMContentLoaded',()=>{
  for(const b of props){b.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}).catch(()=>{b.disabled=true;});}
  const btn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Cargas XML');
  if(btn){btn.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{btn.disabled=!u?.admin;}).catch(()=>{btn.disabled=true;});}
- const sqlModuleButtons=[...menu.querySelectorAll('button')].filter(b=>['Código proveedor','Dinámicas'].includes(name(b)));
- const sqlModuleShortcuts=[...shell.querySelectorAll('[data-home-target]')].filter(b=>['Código proveedor','Dinámicas'].includes(b.dataset.homeTarget));
+ const sqlModuleButtons=[...menu.querySelectorAll('button')].filter(b=>['Código proveedor','Dinámicas','Diseños'].includes(name(b)));
+ const sqlModuleShortcuts=[...shell.querySelectorAll('[data-home-target]')].filter(b=>['Código proveedor','Dinámicas','Diseños'].includes(b.dataset.homeTarget));
  for(const b of [...sqlModuleButtons,...sqlModuleShortcuts])b.disabled=true;
  fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{for(const b of [...sqlModuleButtons,...sqlModuleShortcuts]){b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}}).catch(()=>{});
  const purchaseBtn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Compras');
