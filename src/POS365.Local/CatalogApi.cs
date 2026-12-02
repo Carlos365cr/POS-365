@@ -23,6 +23,7 @@ public static class CatalogApi
         { return Results.Conflict(new {error="Codigo ya registrado o conflicto simultaneo. Recargue antes de reintentar. No se guardo esta transaccion."}); }
         catch(SqlException e) { return Results.Json(new {error="No se completo la operacion SQL. Verifique conexion y ejecute -Inicializar.",sqlError=e.Number},statusCode:503); }
     }
+    public sealed record PromotionEdit(string Version,string Type,string Start,string End,decimal? Discount,int? Units,decimal? UnitPrice);
     public sealed record PropertyVersion(Guid Id,string Version);
     public sealed record PropertyBatch(string Field,string? Value,PropertyVersion[] Items);
     public sealed record NativeArticle(CatalogProduct Product, JsonElement General, JsonElement Costs,
@@ -30,6 +31,104 @@ public static class CatalogApi
 
     public static void Map(WebApplication app,string connectionString)
     {
+        // Shared read model for the original provider-code and dynamics screens.
+        app.MapGet("/api/catalog/modules", (int? page)=>Guard(async()=>{
+            int n=page??1;if(n<1||n>100000)throw new ArgumentException("Página inválida.");
+            await using var db=new SqlConnection(connectionString);await db.OpenAsync();
+            await using var cmd=Cmd(db,null,"""
+                SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Version,e.GeneralJson,e.PricesJson,
+                       JSON_QUERY(e.OtherJson,'$.promotions'),r.Amount,r.Currency,
+                       (SELECT i.Identifier AS code FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId ORDER BY i.Identifier FOR JSON PATH),
+                       supplier.SupplierId,supplier.SupplierName
+                FROM dbo.POS365_Product p
+                LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId
+                LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
+                OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f
+                    WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'proveedor'
+                    ORDER BY f.FieldIndex) provider
+                LEFT JOIN dbo.POS365_PurchaseSupplier supplier ON supplier.SupplierId=provider.FieldValue
+                ORDER BY p.Code,p.ProductId OFFSET @offset ROWS FETCH NEXT 101 ROWS ONLY
+                """,("@offset",(n-1)*100));
+            await using var rd=await cmd.ExecuteReaderAsync();var items=new List<object>();
+            while(await rd.ReadAsync()){
+                JsonElement Fields(int i,string fallback)=>JsonSerializer.Deserialize<JsonElement>(rd.IsDBNull(i)?fallback:rd.GetString(i));
+                var codes=Fields(10,"[]").EnumerateArray().Select(x=>x.GetProperty("code").GetString()).ToArray();
+                items.Add(new {id=rd.GetGuid(0),code=rd.GetString(1),barcode=rd.GetString(2),name=rd.GetString(3),
+                    version=Convert.ToBase64String((byte[])rd[4]),general=Fields(5,"[]"),prices=Fields(6,"[]"),
+                    promotions=Fields(7,"{}"),price=rd.IsDBNull(8)?(decimal?)null:rd.GetDecimal(8),
+                    currency=rd.IsDBNull(9)?"Colón":rd.GetString(9),codes,
+                    supplierId=rd.IsDBNull(11)?"":rd.GetString(11),supplierName=rd.IsDBNull(12)?"":rd.GetString(12)});
+            }
+            return Results.Ok(new {items=items.Take(100),hasMore=items.Count>100});
+        })).RequireAuthorization(p=>p.RequireRole("Admin"));
+
+        // A dynamics edit updates only the promotion fields, with optimistic concurrency.
+        app.MapPut("/api/catalog/modules/{id:guid}/promotion",(Guid id,PromotionEdit input)=>Guard(async()=>{
+            if(input.Type is not ("scanner" or "scale"))throw new ArgumentException("Tipo de dinámica inválido.");
+            if(!DateOnly.TryParseExact(input.Start,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out var start)||
+               !DateOnly.TryParseExact(input.End,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out var end)||end<start)
+                throw new ArgumentException("Fechas de vigencia inválidas.");
+            bool scanner=input.Type=="scanner";
+            if(scanner && (input.Discount is not decimal discount || discount<0||discount>100||decimal.Round(discount,2)!=discount))
+                throw new ArgumentException("El descuento debe estar entre 0 y 100% con dos decimales.");
+            if(!scanner && (input.Units is not int units||units<1||input.UnitPrice is not decimal unitPrice||unitPrice<0||unitPrice>99999999999999m||decimal.Round(unitPrice,2)!=unitPrice))
+                throw new ArgumentException("Cantidad por combo o precio unitario inválido.");
+            byte[] version;
+            try{version=Convert.FromBase64String(input.Version??"");}catch(FormatException){throw new ArgumentException("Versión de artículo inválida.");}
+            if(version.Length!=8)throw new ArgumentException("Versión de artículo inválida.");
+            await using var db=new SqlConnection(connectionString);await db.OpenAsync();
+            await using var tx=(SqlTransaction)await db.BeginTransactionAsync();
+            await using(var touch=Cmd(db,tx,"UPDATE dbo.POS365_Product SET UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id AND Version=@v",("@id",id),("@v",version)))
+                if(await touch.ExecuteNonQueryAsync()!=1)throw new CatalogConflict("El artículo cambió. Vuelva a abrir Dinámicas y repita el cambio.");
+            await using(var init=Cmd(db,tx,"IF NOT EXISTS(SELECT 1 FROM dbo.POS365_ProductExtended WHERE ProductId=@id) INSERT dbo.POS365_ProductExtended(ProductId,GeneralJson,CostsJson,PricesJson,OtherJson) VALUES(@id,N'[]',N'[]',N'[]',N'{}')",("@id",id)))await init.ExecuteNonQueryAsync();
+            string pricesRaw,otherRaw;
+            await using(var read=Cmd(db,tx,"SELECT PricesJson,OtherJson FROM dbo.POS365_ProductExtended WHERE ProductId=@id",("@id",id)))
+            await using(var rd=await read.ExecuteReaderAsync()){
+                if(!await rd.ReadAsync())throw new CatalogConflict("Artículo no encontrado.");
+                pricesRaw=rd.GetString(0);otherRaw=rd.GetString(1);
+            }
+            var prices=System.Text.Json.Nodes.JsonNode.Parse(pricesRaw)!.AsArray();
+            var other=System.Text.Json.Nodes.JsonNode.Parse(otherRaw)!.AsObject();
+            var promotions=other["promotions"] as System.Text.Json.Nodes.JsonObject;
+            if(promotions is null){promotions=new System.Text.Json.Nodes.JsonObject();other["promotions"]=promotions;}
+            promotions["scannerEnabled"]=scanner;promotions["scaleEnabled"]=!scanner;
+            var changes=new List<(int Index,string Name,string Value,bool? Checked)>();
+            void SetField(string name,string value,bool? check=null){
+                int index=-1;
+                for(int i=0;i<prices.Count;i++)
+                    if(prices[i] is System.Text.Json.Nodes.JsonArray row && row.Count>=3 && row[0]?.GetValue<string>()==name){index=i;break;}
+                if(index<0){
+                    index=prices.Count;
+                    prices.Add(new System.Text.Json.Nodes.JsonArray(System.Text.Json.Nodes.JsonValue.Create(name),System.Text.Json.Nodes.JsonValue.Create(value),System.Text.Json.Nodes.JsonValue.Create(check)));
+                }else{
+                    var row=prices[index]!.AsArray();
+                    row[1]=System.Text.Json.Nodes.JsonValue.Create(value);
+                    row[2]=System.Text.Json.Nodes.JsonValue.Create(check);
+                }
+                changes.Add((index,name,value,check));
+            }
+            string Number(decimal value)=>value.ToString("0.00",System.Globalization.CultureInfo.InvariantCulture);
+            SetField("descScanner","on",scanner);
+            var prefix=scanner?"scanner":"escala";
+            SetField(prefix+"Inicio",input.Start);SetField(prefix+"Fin",input.End);
+            if(scanner)SetField("scannerDescuento",Number(input.Discount!.Value));
+            else {SetField("escalaCantidad",input.Units!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));SetField("escalaPrecio",Number(input.UnitPrice!.Value));}
+            var newPrices=prices.ToJsonString();var newOther=other.ToJsonString();
+            await using(var update=Cmd(db,tx,"UPDATE dbo.POS365_ProductExtended SET PricesJson=@prices,OtherJson=@other,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id",("@id",id),("@prices",newPrices),("@other",newOther)))
+                await update.ExecuteNonQueryAsync();
+            foreach(var f in changes){
+                await using var field=Cmd(db,tx,"""
+                    UPDATE dbo.POS365_ProductField SET FieldName=@name,FieldValue=@value,IsChecked=@checked WHERE ProductId=@id AND Section=N'Precios' AND FieldIndex=@index;
+                    IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES(@id,N'Precios',@index,@name,@value,@checked);
+                    """,("@id",id),("@index",f.Index),("@name",f.Name),("@value",f.Value),("@checked",f.Checked));
+                await field.ExecuteNonQueryAsync();
+            }
+            byte[] nextVersion;
+            await using(var readVersion=Cmd(db,tx,"SELECT Version FROM dbo.POS365_Product WHERE ProductId=@id",("@id",id)))nextVersion=(byte[])(await readVersion.ExecuteScalarAsync())!;
+            await tx.CommitAsync();
+            return Results.Ok(new {version=Convert.ToBase64String(nextVersion),prices=JsonSerializer.Deserialize<JsonElement>(newPrices),promotions=JsonSerializer.Deserialize<JsonElement>(promotions.ToJsonString())});
+        })).RequireAuthorization(p=>p.RequireRole("Admin"));
+
         app.MapGet("/api/catalog/properties", (int? page)=>Guard(async()=>{
             int n=page??1;if(n<1||n>100000)throw new ArgumentException("Página inválida.");
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
