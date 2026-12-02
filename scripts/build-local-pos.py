@@ -355,6 +355,20 @@ async function showSqlLines(d){
  const hr=window.document.createElement('tr');for(const label of headers){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
  for(const l of lines){const tr=window.document.createElement('tr');const discount=l.discount.reduce((a,v)=>a+Number(v||0),0);const rate=Number(l.gross)>0?(discount/Number(l.gross)*100).toFixed(2):'—';
  for(const v of [l.number,...Array.from({length:max},(_,i)=>l.codes[i]?l.codes[i].code+' ('+l.codes[i].type+')':'—'),l.name,l.quantity,l.unit,l.cost,l.cabys,l.taxes.map(t=>t.rate+' % [código '+t.code+']'+(t.exoneration?' · exoneración '+t.exoneration+' %':'')).join('; ')||'Sin impuesto',l.gross,discount,rate,l.net,l.netTax,l.total]){const td=window.document.createElement('td');td.textContent=v??'';tr.append(td);}body.append(tr);}
+ const prior=dialog.querySelector('[data-sql-reconciliation]');if(prior)prior.remove();
+ if(d.type==='FacturaElectronica'&&d.status==='Pending'){
+  const panel=window.document.createElement('section');panel.dataset.sqlReconciliation='1';
+  const title=window.document.createElement('h4');title.textContent='Conciliación de artículos con SQL Server';panel.append(title);
+  const report=window.document.createElement('p');report.textContent='Consultando catálogo SQL…';panel.append(report);dialog.append(panel);
+  if(!dialog.open)dialog.showModal();
+  try{
+   const matches=await api('/api/purchases/registration/reconcile/'+encodeURIComponent(d.key));
+   const found=matches.filter(m=>m.status==='Matched').length;
+   report.textContent=found+' de '+matches.length+' líneas con coincidencia única. Esta revisión no registra la compra ni modifica existencias.';
+   const list=window.document.createElement('ul');panel.append(list);
+   for(const m of matches){const li=window.document.createElement('li');const state=m.status==='Matched'?'Coincidencia':m.status==='Missing'?'Sin artículo':'Coincidencia ambigua';li.textContent='Línea '+m.number+' · '+m.name+' · '+state+(m.candidates.length?' · '+m.candidates.map(p=>p.code+' '+p.name).join(' / '):'');list.append(li);}
+  }catch(e){report.textContent=e.message;}
+ }
  if(!dialog.open)dialog.showModal();
 }
 function renderSql(){
