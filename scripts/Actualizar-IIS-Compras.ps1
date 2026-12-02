@@ -14,9 +14,8 @@ if (-not (Test-Path -LiteralPath $settings)) { throw "No existe la configuracion
 $cfg = Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
 $cs = $cfg.ConnectionStrings.Pos365
 if (-not $cs) { throw 'Falta ConnectionStrings:Pos365 en la configuracion del sitio.' }
-$builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
-$builder.ConnectionString = $cs
-if ($builder.InitialCatalog -ne 'POS365_DEV') { throw 'La base del sitio no es POS365_DEV.' }
+$builder = [System.Data.SqlClient.SqlConnectionStringBuilder]::new([string]$cs)
+if ($builder['Initial Catalog'] -ne 'POS365_DEV') { throw 'La base del sitio no es POS365_DEV.' }
 Write-Host "Sitio IIS: $Sitio | Pool: $pool | Ruta real: $dest"
 $stage = Join-Path ([IO.Path]::GetTempPath()) ('POS365-Compras-'+[Guid]::NewGuid().ToString('N'))
 try {
