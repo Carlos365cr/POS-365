@@ -4,6 +4,33 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Import-Module WebAdministration
+# IIS state changes are asynchronous; retry control requests until the pool settles.
+function Set-PoolState {
+    param(
+        [string]$Name,
+        [ValidateSet('Started','Stopped')][string]$Target,
+        [int]$TimeoutSeconds = 120
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    $lastError = $null
+    $state = 'Unknown'
+    do {
+        try {
+            $state = [string](Get-WebAppPoolState -Name $Name -ErrorAction Stop).Value
+            if ($state -eq $Target) { return }
+            if ($Target -eq 'Stopped' -and $state -eq 'Started') {
+                Stop-WebAppPool -Name $Name -ErrorAction Stop
+            } elseif ($Target -eq 'Started' -and $state -eq 'Stopped') {
+                Start-WebAppPool -Name $Name -ErrorAction Stop
+            }
+        } catch {
+            $lastError = $_.Exception.Message
+        }
+        Start-Sleep -Seconds 2
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw "Pool IIS '$Name' no alcanzo $Target en $TimeoutSeconds segundos. Ultimo estado: $state. Ultimo error: $lastError"
+}
+
 $root = Split-Path $PSScriptRoot -Parent
 $site = Get-Website -Name $Sitio
 if (-not $site) { throw "Sitio IIS '$Sitio' no encontrado. Ejecute Get-Website y use -Sitio con el nombre correcto." }
@@ -45,9 +72,11 @@ try {
         if ($version -lt 10) { throw 'La migracion de Compras no ha terminado.' }
         Write-Host "Base del sitio: POS365_DEV | Esquema: $version"
     } finally { $db.Dispose() }
-    $wasStarted = (Get-WebAppPoolState -Name $pool).Value -eq 'Started'
-    if ($wasStarted) { Stop-WebAppPool -Name $pool }
+    $wasStarted = (Get-WebAppPoolState -Name $pool).Value -in @('Started','Starting')
+    $copyVerified = $false
     try {
+        Set-PoolState -Name $pool -Target Stopped
+        Write-Host "Pool IIS detenido: $pool"
         # Do not copy the temporary connection settings or replace any private configuration.
         Get-ChildItem -LiteralPath $stage -Force | Where-Object { $_.Name -notlike 'appsettings*' } | ForEach-Object {
             Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force
@@ -56,9 +85,18 @@ try {
         if ((Get-FileHash -LiteralPath $published -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $html -Algorithm SHA256).Hash) {
             throw 'La interfaz publicada no coincide con la compilacion.'
         }
+        $copyVerified = $true
         Write-Host 'Compras SQL: interfaz publicada y SHA256 verificado.' -ForegroundColor Green
     } finally {
-        if ($wasStarted) { Start-WebAppPool -Name $pool }
+        if ($copyVerified -or $wasStarted) {
+            try {
+                Set-PoolState -Name $pool -Target Started
+                Write-Host "Pool IIS iniciado y verificado: $pool" -ForegroundColor Green
+            } catch {
+                if ($copyVerified) { throw }
+                Write-Warning ('No fue posible restaurar el pool: ' + $_.Exception.Message)
+            }
+        }
     }
     Write-Host 'Inicie sesion como administrador y actualice el navegador con Ctrl+F5.'
     if ($AllowHttpTests) { Write-Warning 'HTTP sin cifrado: solo datos y credenciales desechables, acceso restringido a IP de prueba.' }
