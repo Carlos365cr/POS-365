@@ -146,7 +146,7 @@ app.MapGet("/health/ready", async (CancellationToken ct) =>
         await connection.OpenAsync(ct);
         await using var command = new SqlCommand("SELECT MAX(Version) FROM dbo.POS365_SchemaVersion", connection);
         var version = await command.ExecuteScalarAsync(ct);
-        return version is int n && n >= 8
+        return version is int n && n >= 9
             ? Results.Ok(new { status = "ok", database = "POS365_DEV", schemaVersion = n })
             : Results.Json(new { status = "pending", message = "Inicialice el esquema." }, statusCode: 503);
     }
@@ -164,5 +164,6 @@ HandheldSqlApi.Map(app, cs.ConnectionString);
 PosDraftApi.Map(app, cs.ConnectionString);
 ProductTaxApi.Map(app, cs.ConnectionString);
 PurchaseInboxApi.Map(app, cs.ConnectionString);
+PurchaseRegistrationApi.Map(app, cs.ConnectionString);
 app.MapFallback("/api/{**path}", () => Results.Json(new { error = "Funcion del POS pendiente de migracion; no se ha guardado ninguna operacion." }, statusCode: 501));
 app.Run();
