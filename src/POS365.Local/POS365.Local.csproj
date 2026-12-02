@@ -18,5 +18,6 @@
     <EmbeddedResource Include="../../sql/006_auth.sql" LogicalName="POS365.Auth.sql" />
     <EmbeddedResource Include="../../sql/009_purchases.sql" LogicalName="POS365.Purchases.sql" />
     <EmbeddedResource Include="../../sql/010_purchase_posting.sql" LogicalName="POS365.PurchasePosting.sql" />
+    <EmbeddedResource Include="../../sql/011_print_designs.sql" LogicalName="POS365.PrintDesigns.sql" />
   </ItemGroup>
 </Project>
