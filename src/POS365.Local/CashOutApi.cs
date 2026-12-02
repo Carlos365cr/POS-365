@@ -12,7 +12,7 @@ internal static class CashOutApi
         public string ContactId => "cash-"+Identification+"-"+ContactName;
     }
     internal sealed record History(DateTime ChangedAt,string ChangedBy,string ContactName,string Identification,string Reference,string Rubro,string ExitType,string Comment,long AmountCents,string PaymentDate,string Status);
-    const string Columns="Id,Sequence,SystemDate,PaymentDate,ContactName,Identification,Reference,Rubro,ExitType,Comment,AmountCents,Status,Revision,CreatedAt,UpdatedAt,AnnulledAt,CreatedBy,UpdatedBy,HistoryJson";
+    const string Columns="Id,[Sequence],SystemDate,PaymentDate,ContactName,Identification,Reference,Rubro,ExitType,Comment,AmountCents,Status,Revision,CreatedAt,UpdatedAt,AnnulledAt,CreatedBy,UpdatedBy,HistoryJson";
     static string Day(DateTime d)=>d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
     static DateTime Utc(DateTime d)=>DateTime.SpecifyKind(d,DateTimeKind.Utc);
     static Entry Read(SqlDataReader r)=>new(r.GetGuid(0),r.GetString(1),Day(r.GetDateTime(2)),Day(r.GetDateTime(3)),r.GetString(4),r.GetString(5),r.GetString(6),r.GetString(7),r.GetString(8),r.GetString(9),r.GetInt64(10),r.GetString(11),r.GetInt32(12),Utc(r.GetDateTime(13)),Utc(r.GetDateTime(14)),r.IsDBNull(15)?null:Utc(r.GetDateTime(15)),r.GetString(16),r.GetString(17),JsonSerializer.Deserialize<List<History>>(r.GetString(18),Json)??new());
@@ -28,7 +28,7 @@ internal static class CashOutApi
             try {
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
                 var entries=new List<Entry>();
-                await using(var cmd=new SqlCommand("SELECT "+Columns+" FROM dbo.POS365_CashOut ORDER BY Sequence",db))
+                await using(var cmd=new SqlCommand("SELECT "+Columns+" FROM dbo.POS365_CashOut ORDER BY [Sequence]",db))
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))
                     while(await rd.ReadAsync(ct))entries.Add(Read(rd));
                 var contacts=new List<object>();
@@ -73,8 +73,8 @@ internal static class CashOutApi
                 Entry record;
                 if(previous is null){
                     var year=day[..4];int number;
-                    await using(var cmd=new SqlCommand("SELECT ISNULL(MAX(CONVERT(int,RIGHT(Sequence,7))),0)+1 FROM dbo.POS365_CashOut WHERE Sequence LIKE @year",db,tx)){
-                        P(cmd,"@year",SqlDbType.VarChar,year+"-%",5);number=Convert.ToInt32(await cmd.ExecuteScalarAsync(ct));
+                    await using(var cmd=new SqlCommand("SELECT ISNULL(MAX(CONVERT(int,RIGHT([Sequence],7))),0)+1 FROM dbo.POS365_CashOut WHERE [Sequence] LIKE @year",db,tx)){
+                        P(cmd,"@year",SqlDbType.VarChar,year+"-%",6);number=Convert.ToInt32(await cmd.ExecuteScalarAsync(ct));
                     }
                     if(number>9999999)return Results.Conflict(new {error="Consecutivos agotados para este año."});
                     record=new(Guid.NewGuid(),year+"-"+number.ToString("D7",CultureInfo.InvariantCulture),day,Day(payment),name,id,reference,rubro,type,comment,cents,"active",1,now,now,null,user,user,new());

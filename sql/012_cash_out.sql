@@ -7,7 +7,7 @@ IF @lock<0 THROW 51000,'No se pudo bloquear migracion',1;
 IF NOT EXISTS(SELECT 1 FROM dbo.POS365_SchemaVersion WHERE Version=12)
 BEGIN
  CREATE TABLE dbo.POS365_CashOut(
-  Id uniqueidentifier NOT NULL PRIMARY KEY, Sequence varchar(12) NOT NULL UNIQUE,
+  Id uniqueidentifier NOT NULL PRIMARY KEY, [Sequence] varchar(12) NOT NULL UNIQUE,
   SystemDate date NOT NULL, PaymentDate date NOT NULL,
   ContactName nvarchar(500) NOT NULL, Identification nvarchar(200) NOT NULL,
   Reference nvarchar(200) NOT NULL, Rubro nvarchar(100) NOT NULL,

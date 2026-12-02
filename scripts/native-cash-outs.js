@@ -24,8 +24,8 @@ async function sqlCashLoad(){
  cashNote.textContent='Consultando SQL Server…';
  try{
   const data=await sqlCashRequest();cashOutEntries=data.entries;cashOutContacts=data.contacts;
-  controller.restore({mode:'incluir'});controller.refresh();
-  cashNote.textContent='Salidas actualizadas desde SQL Server.';workspace.inert=false;
+  panel.querySelector('[data-cash-clear]').click();controller.refresh();
+  cashNote.textContent='Salidas actualizadas desde SQL Server.';cashNote.dataset.error='false';workspace.inert=false;
   if(!main.hidden)panel.querySelector('[data-cash-name]').focus();
  }catch(e){cashNote.textContent=e.message;cashNote.dataset.error='true';}
  finally{sqlCashLoading=false;retry.disabled=false;}
