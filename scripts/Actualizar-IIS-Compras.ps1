@@ -50,6 +50,7 @@ try {
     $html = Join-Path $stage 'wwwroot\pos-original.html'
     if (-not (Test-Path -LiteralPath $html)) { throw 'No se genero pos-original.html.' }
     $source = Get-Content -LiteralPath $html -Raw
+    if (-not $source.Contains('sqlPersistDesigns')) { throw 'La interfaz no contiene Diseños SQL. No se ha publicado nada.' }
     if (-not $source.Contains('data-sp-process') -or -not $source.Contains('purchasesMenu.onclick=()=>spShow()')) { throw 'La interfaz generada no contiene Compras SQL. No se ha publicado nada.' }
     # Verify the actual IIS database, not a separate local connection.
     $db = New-Object System.Data.SqlClient.SqlConnection
@@ -61,7 +62,7 @@ try {
         $cmd.CommandText = 'SELECT ISNULL(MAX(Version),0) FROM dbo.POS365_SchemaVersion'
         $version = [int]$cmd.ExecuteScalar()
         if ($version -lt 8) { throw 'El esquema del sitio es anterior a la version 8. Inicialice esta base antes de publicar Compras.' }
-        foreach ($migration in @(@{Version=9;File='009_purchases.sql'},@{Version=10;File='010_purchase_posting.sql'})) {
+        foreach ($migration in @(@{Version=9;File='009_purchases.sql'},@{Version=10;File='010_purchase_posting.sql'},@{Version=11;File='011_print_designs.sql'})) {
             if ($version -lt $migration.Version) {
                 $cmd.CommandText = Get-Content -LiteralPath (Join-Path $root ('sql\'+$migration.File)) -Raw
                 [void]$cmd.ExecuteNonQuery()
@@ -69,7 +70,7 @@ try {
         }
         $cmd.CommandText = 'SELECT ISNULL(MAX(Version),0) FROM dbo.POS365_SchemaVersion'
         $version = [int]$cmd.ExecuteScalar()
-        if ($version -lt 10) { throw 'La migracion de Compras no ha terminado.' }
+        if ($version -lt 11) { throw 'La migracion del esquema 11 no ha terminado.' }
         Write-Host "Base del sitio: POS365_DEV | Esquema: $version"
     } finally { $db.Dispose() }
     $wasStarted = (Get-WebAppPoolState -Name $pool).Value -in @('Started','Starting')
