@@ -1,0 +1,68 @@
+param(
+    [string]$Sitio = 'POS365',
+    [switch]$AllowHttpTests
+)
+$ErrorActionPreference = 'Stop'
+Import-Module WebAdministration
+$root = Split-Path $PSScriptRoot -Parent
+$site = Get-Website -Name $Sitio
+if (-not $site) { throw "Sitio IIS '$Sitio' no encontrado. Ejecute Get-Website y use -Sitio con el nombre correcto." }
+$dest = [IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($site.physicalPath))
+$pool = $site.applicationPool
+$settings = Join-Path $dest 'appsettings.IIS-Staging.json'
+if (-not (Test-Path -LiteralPath $settings)) { throw "No existe la configuracion SQL privada del sitio en $dest. No se ha publicado nada." }
+$cfg = Get-Content -LiteralPath $settings -Raw | ConvertFrom-Json
+$cs = $cfg.ConnectionStrings.Pos365
+if (-not $cs) { throw 'Falta ConnectionStrings:Pos365 en la configuracion del sitio.' }
+$builder = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
+$builder.ConnectionString = $cs
+if ($builder.InitialCatalog -ne 'POS365_DEV') { throw 'La base del sitio no es POS365_DEV.' }
+Write-Host "Sitio IIS: $Sitio | Pool: $pool | Ruta real: $dest"
+$stage = Join-Path ([IO.Path]::GetTempPath()) ('POS365-Compras-'+[Guid]::NewGuid().ToString('N'))
+try {
+    & (Join-Path $root 'scripts\Publicar-IIS-Pruebas.ps1') -Destino $stage -AllowHttpTests:$AllowHttpTests
+    $html = Join-Path $stage 'wwwroot\pos-original.html'
+    if (-not (Test-Path -LiteralPath $html)) { throw 'No se genero pos-original.html.' }
+    $source = Get-Content -LiteralPath $html -Raw
+    if (-not $source.Contains('data-sp-process') -or -not $source.Contains('purchasesMenu.onclick=()=>spShow()')) { throw 'La interfaz generada no contiene Compras SQL. No se ha publicado nada.' }
+    # Verify the actual IIS database, not a separate local connection.
+    $db = New-Object System.Data.SqlClient.SqlConnection
+    $db.ConnectionString = $cs
+    try {
+        $db.Open()
+        $cmd = $db.CreateCommand()
+        $cmd.CommandTimeout = 120
+        $cmd.CommandText = 'SELECT ISNULL(MAX(Version),0) FROM dbo.POS365_SchemaVersion'
+        $version = [int]$cmd.ExecuteScalar()
+        if ($version -lt 8) { throw 'El esquema del sitio es anterior a la version 8. Inicialice esta base antes de publicar Compras.' }
+        foreach ($migration in @(@{Version=9;File='009_purchases.sql'},@{Version=10;File='010_purchase_posting.sql'})) {
+            if ($version -lt $migration.Version) {
+                $cmd.CommandText = Get-Content -LiteralPath (Join-Path $root ('sql\'+$migration.File)) -Raw
+                [void]$cmd.ExecuteNonQuery()
+            }
+        }
+        $cmd.CommandText = 'SELECT ISNULL(MAX(Version),0) FROM dbo.POS365_SchemaVersion'
+        $version = [int]$cmd.ExecuteScalar()
+        if ($version -lt 10) { throw 'La migracion de Compras no ha terminado.' }
+        Write-Host "Base del sitio: POS365_DEV | Esquema: $version"
+    } finally { $db.Dispose() }
+    $wasStarted = (Get-WebAppPoolState -Name $pool).Value -eq 'Started'
+    if ($wasStarted) { Stop-WebAppPool -Name $pool }
+    try {
+        # Do not copy the temporary connection settings or replace any private configuration.
+        Get-ChildItem -LiteralPath $stage -Force | Where-Object { $_.Name -notlike 'appsettings*' } | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination $dest -Recurse -Force
+        }
+        $published = Join-Path $dest 'wwwroot\pos-original.html'
+        if ((Get-FileHash -LiteralPath $published -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $html -Algorithm SHA256).Hash) {
+            throw 'La interfaz publicada no coincide con la compilacion.'
+        }
+        Write-Host 'Compras SQL: interfaz publicada y SHA256 verificado.' -ForegroundColor Green
+    } finally {
+        if ($wasStarted) { Start-WebAppPool -Name $pool }
+    }
+    Write-Host 'Inicie sesion como administrador y actualice el navegador con Ctrl+F5.'
+    if ($AllowHttpTests) { Write-Warning 'HTTP sin cifrado: solo datos y credenciales desechables, acceso restringido a IP de prueba.' }
+} finally {
+    if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+}
