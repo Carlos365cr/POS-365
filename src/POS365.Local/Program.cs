@@ -60,7 +60,7 @@ if (initialize)
     }
     await using var db = new SqlConnection(cs.ConnectionString);
     await db.OpenAsync();
-    foreach (var resource in new[] { "POS365.Schema.sql", "POS365.Catalog.sql", "POS365.Sales.sql", "POS365.Tax.sql", "POS365.ArticleExtended.sql", "POS365.Auth.sql", "POS365.PurchaseInbox.sql", "POS365.MailAccounts.sql", "POS365.Purchases.sql", "POS365.PurchasePosting.sql" })
+    foreach (var resource in new[] { "POS365.Schema.sql", "POS365.Catalog.sql", "POS365.Sales.sql", "POS365.Tax.sql", "POS365.ArticleExtended.sql", "POS365.Auth.sql", "POS365.PurchaseInbox.sql", "POS365.MailAccounts.sql", "POS365.Purchases.sql", "POS365.PurchasePosting.sql", "POS365.PrintDesigns.sql" })
     {
         using var stream = typeof(Program).Assembly.GetManifestResourceStream(resource)!;
         using var reader = new StreamReader(stream);
@@ -146,7 +146,7 @@ app.MapGet("/health/ready", async (CancellationToken ct) =>
         await connection.OpenAsync(ct);
         await using var command = new SqlCommand("SELECT MAX(Version) FROM dbo.POS365_SchemaVersion", connection);
         var version = await command.ExecuteScalarAsync(ct);
-        return version is int n && n >= 10
+        return version is int n && n >= 11
             ? Results.Ok(new { status = "ok", database = "POS365_DEV", schemaVersion = n })
             : Results.Json(new { status = "pending", message = "Inicialice el esquema." }, statusCode: 503);
     }
@@ -165,5 +165,6 @@ PosDraftApi.Map(app, cs.ConnectionString);
 ProductTaxApi.Map(app, cs.ConnectionString);
 PurchaseInboxApi.Map(app, cs.ConnectionString);
 PurchaseRegistrationApi.Map(app, cs.ConnectionString);
+PrintDesignApi.Map(app, cs.ConnectionString);
 app.MapFallback("/api/{**path}", () => Results.Json(new { error = "Funcion del POS pendiente de migracion; no se ha guardado ninguna operacion." }, statusCode: 501));
 app.Run();
