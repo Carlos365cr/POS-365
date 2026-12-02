@@ -72,7 +72,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Costos y promociones aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -423,6 +423,16 @@ item.onclick=()=>{showConfiguration(false);for(const view of Array.from(root.chi
 }
 '''+s[c:]
 
+# Original main layouts and promotion rules, adapted to SQL catalog and transactional edits.
+a=s.index("const dynamicsMenu=document.createElement('button');")
+b=s.index("const purchasesMenu=document.createElement('button');",a)
+s=s[:a]+(root/'scripts/native-dynamics.js').read_text(encoding='utf-8')+'\n'+s[b:]
+a=s.index('function installTwinCodesModule(){')
+b=s.index('function cashOutExportRows(',a)
+s=s[:a]+(root/'scripts/native-provider-codes.js').read_text(encoding='utf-8')+'\n'+s[b:]
+# Cloud-only notice settings cannot operate against the local SQL API.
+replace("const dynamicAdd=root.querySelector('[data-dynamics-add]');","const dynamicAdd=null;")
+
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -431,7 +441,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
@@ -449,6 +459,10 @@ document.addEventListener('DOMContentLoaded',()=>{
  for(const b of props){b.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}).catch(()=>{b.disabled=true;});}
  const btn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Cargas XML');
  if(btn){btn.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{btn.disabled=!u?.admin;}).catch(()=>{btn.disabled=true;});}
+ const sqlModuleButtons=[...menu.querySelectorAll('button')].filter(b=>['Código proveedor','Dinámicas'].includes(name(b)));
+ const sqlModuleShortcuts=[...shell.querySelectorAll('[data-home-target]')].filter(b=>['Código proveedor','Dinámicas'].includes(b.dataset.homeTarget));
+ for(const b of [...sqlModuleButtons,...sqlModuleShortcuts])b.disabled=true;
+ fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{for(const b of [...sqlModuleButtons,...sqlModuleShortcuts]){b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}}).catch(()=>{});
  const purchaseBtn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Compras');
  if(purchaseBtn){purchaseBtn.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{purchaseBtn.disabled=!u?.admin;}).catch(()=>{purchaseBtn.disabled=true;});}
 });
