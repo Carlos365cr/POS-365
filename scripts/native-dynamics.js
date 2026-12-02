@@ -1,0 +1,231 @@
+// Main dynamics: SQL catalog adapter; no browser snapshot writes.
+const sqlDynamicsProducts=new Map();
+let sqlDynamicsLoading=false,sqlDynamicsSaving=false;
+async function sqlModulesRequest(url,options={}){
+ const r=await fetch(url,{cache:'no-store',...options});const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'Error SQL HTTP '+r.status);return data;
+}
+async function sqlModulesRead(){
+ const products=[];
+ for(let page=1;;page++){
+  const data=await sqlModulesRequest('/api/catalog/modules?page='+page);
+  products.push(...data.items.map(p=>({...p,details:{general:p.general,prices:p.prices,promotions:p.promotions||{}}})));
+  if(!data.hasMore)return products;
+  if(page===100000)throw Error('El catálogo excede el límite de consulta.');
+ }
+}
+async function sqlDynamicSave(product){
+ if(sqlDynamicsSaving)throw Error('Hay una dinámica guardándose.');
+ const p=getSalePromotion(product);if(!p)throw Error('Dinámica incompleta.');
+ sqlDynamicsSaving=true;
+ try{
+  const result=await sqlModulesRequest('/api/catalog/modules/'+encodeURIComponent(product.id)+'/promotion',{
+   method:'PUT',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify({version:product.version,type:p.type,start:p.start,end:p.end,discount:p.discount??null,units:p.units??null,unitPrice:p.unitPrice??null})});
+  return {...product,version:result.version,details:{...product.details,prices:result.prices,promotions:result.promotions}};
+ }finally{sqlDynamicsSaving=false;}
+}
+async function sqlRefreshDynamics(){
+ if(sqlDynamicsLoading)return;
+ sqlDynamicsLoading=true;const add=dynamicsMain.querySelector('[data-dynamics-add]');if(add)add.disabled=true;
+ dynamicsMain.querySelector('[data-dynamics-count]').textContent='Consultando catálogo SQL…';
+ try{
+  const products=await sqlModulesRead();sqlDynamicsProducts.clear();
+  for(const p of products)sqlDynamicsProducts.set(p.id,p);renderDynamics();
+ }catch(e){sqlDynamicsProducts.clear();renderDynamics();dynamicsMain.querySelector('[data-dynamics-count]').textContent=e.message;}
+ finally{sqlDynamicsLoading=false;if(add)add.disabled=false;}
+}
+const dynamicsMenu=document.createElement('button');
+dynamicsMenu.type='button';
+dynamicsMenu.className='menu-item cursor-interaction';
+dynamicsMenu.textContent='Dinámicas';
+configurationMenu.before(dynamicsMenu);
+const dynamicsMain=document.createElement('main');
+dynamicsMain.hidden=true;
+dynamicsMain.innerHTML='<h2>Dinámicas</h2><form class="dynamics-filters"><label>Buscar por nombre<input type="search" name="nombre" placeholder="Nombre del producto"></label><label>Buscar por código<input type="search" name="codigo" placeholder="Interno, barras o adicional"></label><label>Desde<input type="date" name="desde"></label><label>Hasta<input type="date" name="hasta"></label><label>Estado<select name="estado"><option value="all">Todos</option><option value="active">Vigente</option><option value="expired">Finalizado</option></select></label><label>Categoría 3<select name="categoria3"><option value="">Todas</option></select></label><button type="submit">Buscar</button></form><small>Se muestran las promociones cuya vigencia coincide con el rango de fechas.</small><p data-dynamics-count aria-live="polite"></p><div class="dynamics-table-wrap"><table class="dynamics-table"><thead><tr><th scope="col">Código</th><th scope="col">Producto</th><th scope="col" data-tooltip="Precio 1 del artículo">Precio actual</th><th scope="col">Dinámica</th><th scope="col">Promoción</th><th scope="col">Inicio</th><th scope="col">Finalización</th><th scope="col">Estado</th><th scope="col">Fechas</th><th scope="col">Modificar dinámica</th></tr></thead><tbody></tbody></table></div><p data-dynamics-message aria-live="polite"></p>';
+root.append(dynamicsMain);
+const dynamicsFilters=dynamicsMain.querySelector('form');
+const dynamicsDateDialog=document.createElement('dialog');
+dynamicsDateDialog.className='cabys-dialog';
+dynamicsDateDialog.setAttribute('aria-labelledby','dynamics-date-title');
+dynamicsDateDialog.innerHTML='<header><h3 id="dynamics-date-title">Modificar fechas</h3><button type="button" data-cancel>Cancelar</button></header><p data-product></p><form><div class="grid"><label>Fecha de inicio<input type="date" name="inicio" required></label><label>Fecha de finalización<input type="date" name="fin" required></label></div><p role="alert" data-error></p><footer><button type="submit" class="primary">Guardar fechas</button></footer></form>';
+dynamicsMain.append(dynamicsDateDialog);
+const sqlDynamicNote=document.createElement('p');sqlDynamicNote.textContent='Las dinámicas se guardan en SQL. Aplicación automática en caja y avisos de vencimiento pendientes.';dynamicsMain.querySelector('h2').after(sqlDynamicNote);
+let editingDynamic=null;
+function openDynamicsDates(item){
+editingDynamic={id:item.product.id,type:item.promotion.type};
+dynamicsDateDialog.querySelector('[data-product]').textContent=(item.product.code || item.product.barcode)+' · '+item.product.name;
+const fields=dynamicsDateDialog.querySelector('form').elements;
+fields.inicio.value=item.promotion.start;fields.fin.value=item.promotion.end;
+dynamicsDateDialog.querySelector('[data-error]').textContent='';
+dynamicsDateDialog.showModal();fields.inicio.focus();
+}
+dynamicsDateDialog.querySelector('[data-cancel]').onclick=()=>dynamicsDateDialog.close();
+dynamicsDateDialog.addEventListener('close',()=>{editingDynamic=null;});
+dynamicsDateDialog.querySelector('form').onsubmit=async event=>{
+event.preventDefault();
+if(!editingDynamic){return;}
+const product=sqlDynamicsProducts.get(editingDynamic.id);
+const fields=dynamicsDateDialog.querySelector('form').elements;
+try{
+if(!product){throw new Error('El artículo ya no existe.');}
+const updated=await sqlDynamicSave(withPromotionDates(product,editingDynamic.type,fields.inicio.value,fields.fin.value));
+sqlDynamicsProducts.set(updated.id,updated);renderDynamics();
+dynamicsDateDialog.close();
+dynamicsMain.querySelector('[data-dynamics-message]').textContent='Fechas actualizadas para '+updated.name+'.';
+}catch(error){dynamicsDateDialog.querySelector('[data-error]').textContent=error.message;}
+};
+const dynamicsTermsDialog=document.createElement('dialog');
+dynamicsTermsDialog.className='cabys-dialog';
+dynamicsTermsDialog.setAttribute('aria-labelledby','dynamics-terms-title');
+dynamicsTermsDialog.innerHTML='<header><h3 id="dynamics-terms-title">Modificar dinámica</h3><button type="button" data-cancel>Cancelar</button></header><p data-product></p><form novalidate><fieldset><legend data-kind></legend><div class="grid"><label>Precio actual · Precio 1<input name="actual" readonly></label><label data-scanner>Descuento (%)<input name="descuento" type="number" min="0" max="100" step="0.01"></label><label data-scale>Unid. por combo<input name="cantidad" type="number" min="1" step="1"></label><label data-scale>Precio por unidad<input name="precio" type="number" min="0" step="0.01"></label><label data-scanner>Precio final<input name="final" readonly></label><label data-scale>Precio del combo<input name="combo" readonly></label><label data-scale>Descuento por unidad (%)<input name="ahorro" readonly></label></div></fieldset><div class="grid" data-scale style="margin-top:10px"><label>Cantidad a probar<input name="prueba" type="number" min="1" step="1" value="3"></label><label>Total de la prueba<input name="totalPrueba" readonly></label></div><p data-dates></p><p role="alert" data-error></p><footer><button type="submit" class="primary">Guardar dinámica</button></footer></form>';
+dynamicsMain.append(dynamicsTermsDialog);
+let editingTerms=null;
+function updateDynamicsTermsPreview(){
+if(!editingTerms){return;}
+const product=sqlDynamicsProducts.get(editingTerms.id);
+if(!product){return;}
+const fields=dynamicsTermsDialog.querySelector('form').elements;
+for(const name of ['final','combo','ahorro','totalPrueba']){fields[name].value='—';}
+try{
+const updated=withPromotionTerms(product,editingTerms.type,{units:fields.cantidad.value,unitPrice:fields.precio.value,discount:fields.descuento.value});
+const promotion=getSalePromotion(updated);
+const hasPrice=typeof product.price==='number' && product.price>0;
+if(promotion.type==='scanner'){
+fields.final.value=hasPrice?formatPosProductMoney(Number((product.price*(1-promotion.discount/100)).toFixed(2)),product.currency):'Sin precio';
+}else{
+fields.combo.value=formatPosProductMoney(promotion.units*promotion.unitPrice,product.currency);
+fields.ahorro.value=hasPrice?(Math.max(0,(1-promotion.unitPrice/product.price)*100)).toFixed(2)+'%':'—';
+const units=Number(fields.prueba.value);
+if(hasPrice && Number.isInteger(units) && units>0){fields.totalPrueba.value=formatPosProductMoney(calculateScaleTotal(units,promotion.units,promotion.unitPrice,product.price),product.currency);}
+}
+}catch(error){}
+}
+function openDynamicsTerms(item){
+editingTerms={id:item.product.id,type:item.promotion.type};
+dynamicsTermsDialog.querySelector('[data-product]').textContent=(item.product.code || item.product.barcode)+' · '+item.product.name;
+dynamicsTermsDialog.querySelector('[data-kind]').textContent=item.promotion.type==='scanner'?'Venta escáner':'Venta escala';
+dynamicsTermsDialog.querySelectorAll('[data-scanner]').forEach(node=>{node.hidden=item.promotion.type!=='scanner';});
+dynamicsTermsDialog.querySelectorAll('[data-scale]').forEach(node=>{node.hidden=item.promotion.type!=='scale';});
+const fields=dynamicsTermsDialog.querySelector('form').elements;
+fields.actual.value=item.product.price>0?formatPosProductMoney(item.product.price,item.product.currency):'Sin precio';
+fields.descuento.value=item.promotion.discount ?? '';
+fields.cantidad.value=item.promotion.units ?? '';
+fields.precio.value=item.promotion.unitPrice ?? '';
+fields.prueba.value=item.promotion.units || 3;
+dynamicsTermsDialog.querySelector('[data-dates]').textContent='Vigencia: '+(item.promotion.start || '—')+' al '+(item.promotion.end || '—');
+dynamicsTermsDialog.querySelector('[data-error]').textContent='';
+updateDynamicsTermsPreview();dynamicsTermsDialog.showModal();
+fields[item.promotion.type==='scanner'?'descuento':'cantidad'].focus();
+}
+dynamicsTermsDialog.querySelector('form').addEventListener('input',updateDynamicsTermsPreview);
+dynamicsTermsDialog.querySelector('[data-cancel]').onclick=()=>dynamicsTermsDialog.close();
+dynamicsTermsDialog.addEventListener('close',()=>{editingTerms=null;});
+dynamicsTermsDialog.querySelector('form').onsubmit=async event=>{
+event.preventDefault();if(!editingTerms){return;}
+const fields=dynamicsTermsDialog.querySelector('form').elements;
+try{
+const product=sqlDynamicsProducts.get(editingTerms.id);
+if(!product){throw new Error('El artículo ya no existe.');}
+const updated=await sqlDynamicSave(withPromotionTerms(product,editingTerms.type,{units:fields.cantidad.value,unitPrice:fields.precio.value,discount:fields.descuento.value}));
+sqlDynamicsProducts.set(updated.id,updated);renderDynamics();
+dynamicsTermsDialog.close();dynamicsMain.querySelector('[data-dynamics-message]').textContent='Dinámica actualizada para '+updated.name+'.';
+}catch(error){dynamicsTermsDialog.querySelector('[data-error]').textContent=error.message;}
+};
+function installDynamicsAddModule(){
+// Explicit local actions work inside the sandbox without native form submission.
+function bindForm(target){
+target.noValidate=true;
+const button=target.querySelector('button[type="submit"]');
+if(button){button.type='button';button.onclick=event=>target.onsubmit(event);}
+target.addEventListener('keydown',event=>{if(event.key==='Enter' && !event.isComposing && event.target.tagName==='INPUT'){event.preventDefault();event.stopPropagation();if(!event.repeat){target.onsubmit(event);}}});
+}
+for(const target of [dynamicsFilters,dynamicsDateDialog.querySelector('form'),dynamicsTermsDialog.querySelector('form')]){bindForm(target);}
+const add=document.createElement('button');add.type='button';add.className='primary';add.textContent='Agregar producto';add.dataset.dynamicsAdd='';dynamicsMain.querySelector('h2').after(add);
+add.style.margin='8px 0';
+const dialog=document.createElement('dialog');dialog.className='cabys-dialog';dialog.setAttribute('aria-labelledby','dynamics-add-title');
+dialog.innerHTML='<header><h3 id="dynamics-add-title">Agregar producto a una dinámica</h3><button type="button" data-cancel>Cancelar</button></header><form novalidate><label>Buscar producto<input type="search" name="busqueda" placeholder="Código o nombre"></label><label>Producto<select name="producto"></select></label><p data-note></p><div class="grid"><label>Precio actual · Precio 1<input name="actual" readonly></label><label>Tipo de dinámica<select name="tipo"><option value="scanner">Venta escáner</option><option value="scale">Venta escala</option></select></label><label data-scanner>Descuento (%)<input name="descuento" inputmode="decimal" type="number" min="0" max="100" step="0.01"></label><label data-scale>Unid. por combo<input name="unidades" type="number" min="1" step="1"></label><label data-scale>Precio por unidad<input name="precio" type="number" min="0" step="0.01"></label><label data-scanner>Precio final<input name="final" readonly></label><label data-scale>Precio del combo<input name="combo" readonly></label><label>Fecha de inicio<input type="date" name="inicio"></label><label>Fecha de finalización<input type="date" name="fin"></label></div><p data-state role="status"></p><p data-error role="alert"></p><footer><button type="submit" class="primary">Guardar dinámica</button></footer></form>';
+dynamicsMain.append(dialog);
+const target=dialog.querySelector('form');const fields=target.elements;
+function search(){
+const previous=fields.producto.value;const normalize=s=>String(s).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('es');const query=normalize(fields.busqueda.value).trim();
+fields.producto.replaceChildren();const empty=document.createElement('option');empty.value='';empty.textContent='Seleccioná un producto guardado';fields.producto.append(empty);
+for(const product of sqlDynamicsProducts.values()){
+if(query && !normalize([product.code,product.barcode,product.name,...(product.codes || [])].join(' ')).includes(query)){continue;}
+const option=document.createElement('option');option.value=product.id;option.textContent=(product.code || product.barcode)+' · '+product.name;fields.producto.append(option);
+}
+fields.producto.value=Array.from(fields.producto.options).some(option=>option.value===previous)?previous:'';preview();
+}
+function preview(){
+const product=sqlDynamicsProducts.get(fields.producto.value);const scanner=fields.tipo.value==='scanner';
+dialog.querySelectorAll('[data-scanner]').forEach(element=>{element.hidden=!scanner;});dialog.querySelectorAll('[data-scale]').forEach(element=>{element.hidden=scanner;});
+fields.actual.value=product && product.price!==null?formatPosProductMoney(product.price,product.currency):'Sin precio';
+fields.final.value='';fields.combo.value='';
+dialog.querySelector('[data-note]').textContent=product && getSalePromotion(product)?'Este artículo ya tiene una dinámica. Guardar reemplazará sus condiciones; solo una puede estar habilitada.':'';
+if(product){
+const discount=Number(fields.descuento.value),units=Number(fields.unidades.value),price=Number(fields.precio.value);
+if(scanner && product.price!==null && fields.descuento.value!=='' && Number.isFinite(discount) && discount>=0 && discount<=100){fields.final.value=formatPosProductMoney(product.price*(1-discount/100),product.currency);}
+if(!scanner && Number.isInteger(units) && units>0 && fields.precio.value!=='' && Number.isFinite(price) && price>=0){fields.combo.value=formatPosProductMoney(units*price,product.currency);}
+}
+const state=promotionState(true,fields.inicio.value,fields.fin.value);dialog.querySelector('[data-state]').textContent=state==='active'?'Vigente · Activada':'Desactivada · '+(promotionMessages[state] || 'Revisá las fechas.');
+}
+add.onclick=()=>{
+target.reset();fields.inicio.value=costaRicaDay();fields.fin.value=costaRicaDay();fields.unidades.value='2';fields.descuento.value='';dialog.querySelector('[data-error]').textContent='';search();dialog.showModal();fields.busqueda.focus();
+};
+fields.busqueda.addEventListener('input',search);target.addEventListener('input',preview);target.addEventListener('change',preview);
+dialog.querySelector('[data-cancel]').onclick=()=>dialog.close();
+target.onsubmit=async event=>{
+event.preventDefault();dialog.querySelector('[data-error]').textContent='';
+try{
+const product=sqlDynamicsProducts.get(fields.producto.value);if(!product){throw new Error('Seleccioná un producto guardado.');}
+const type=fields.tipo.value;if(!['scanner','scale'].includes(type)){throw new Error('Seleccioná un tipo de dinámica.');}
+let updated=withPromotionDates(product,type,fields.inicio.value,fields.fin.value);
+updated=withPromotionTerms(updated,type,{discount:fields.descuento.value,units:fields.unidades.value,unitPrice:fields.precio.value});
+updated={...updated,details:{...updated.details,promotions:{scannerEnabled:type==='scanner',scaleEnabled:type==='scale'}}};
+updated=await sqlDynamicSave(updated);
+sqlDynamicsProducts.set(updated.id,updated);renderDynamics();dialog.close();
+dynamicsMain.querySelector('[data-dynamics-message]').textContent='Dinámica guardada para '+updated.name+'. Aplicación automática en caja y avisos de vencimiento pendientes.';
+}catch(error){dialog.querySelector('[data-error]').textContent=error.message;}
+};
+bindForm(target);
+}
+
+function renderDynamics(){
+const categorySelect=dynamicsFilters.elements.categoria3;
+const selectedCategory=categorySelect.value;
+const categories=Array.from(new Set(Array.from(sqlDynamicsProducts.values()).map(getProductCategory3))).sort((a,b)=>a.localeCompare(b,'es'));
+categorySelect.replaceChildren();
+const allCategories=document.createElement('option');allCategories.value='';allCategories.textContent='Todas';categorySelect.append(allCategories);
+for(const category of categories){const option=document.createElement('option');option.value=category;option.textContent=category;categorySelect.append(option);}
+categorySelect.value=categories.includes(selectedCategory)?selectedCategory:'';
+const from=dynamicsFilters.elements.desde.value;
+const to=dynamicsFilters.elements.hasta.value;
+const body=dynamicsMain.querySelector('tbody');body.replaceChildren();
+if(from && to && from>to){dynamicsMain.querySelector('[data-dynamics-count]').textContent='La fecha Hasta debe ser igual o posterior a Desde.';return;}
+const rows=getDynamicsRows(Array.from(sqlDynamicsProducts.values()),{from,to,status:dynamicsFilters.elements.estado.value,name:dynamicsFilters.elements.nombre.value,code:dynamicsFilters.elements.codigo.value,category3:dynamicsFilters.elements.categoria3.value},costaRicaDay());
+const date=value=>value?value.split('-').reverse().join('/'):'—';
+const labels={active:'Vigente',expired:'Finalizado',scheduled:'Programado',incomplete:'Sin fechas',invalid:'Fechas inválidas'};
+for(const item of rows){
+const row=document.createElement('tr');
+const condition=item.promotion.type==='scanner'?item.promotion.discount.toLocaleString('es-CR',{maximumFractionDigits:2})+'% de descuento':item.promotion.units+' por '+formatPosProductMoney(item.promotion.units*item.promotion.unitPrice,item.product.currency);
+const currentPrice=typeof item.product.price==='number' && item.product.price>0?formatPosProductMoney(item.product.price,item.product.currency):'Sin precio';
+for(const value of [item.product.code || item.product.barcode,item.product.name,currentPrice,item.promotion.type==='scanner'?'Venta escáner':'Venta escala',condition,date(item.promotion.start),date(item.promotion.end),(labels[item.state] || item.state)+' · '+(item.state==='active'?'Activada':'Desactivada')]){const cell=document.createElement('td');cell.textContent=value;row.append(cell);}
+row.lastElementChild.dataset.state=item.state;
+const actions=document.createElement('td');const edit=document.createElement('button');edit.type='button';edit.textContent='Modificar fechas';edit.onclick=()=>openDynamicsDates(item);actions.append(edit);row.append(actions);
+const terms=document.createElement('td');const modify=document.createElement('button');modify.type='button';modify.textContent='Modificar dinámica';modify.onclick=()=>openDynamicsTerms(item);terms.append(modify);row.append(terms);
+body.append(row);
+}
+dynamicsMain.querySelector('[data-dynamics-count]').textContent=rows.length+' '+(rows.length===1?'producto encontrado.':'productos encontrados.');
+if(!rows.length){const row=document.createElement('tr');const cell=document.createElement('td');cell.colSpan=10;cell.textContent='No hay dinámicas que coincidan con los filtros.';row.append(cell);body.append(row);}
+}
+dynamicsFilters.onsubmit=event=>{event.preventDefault();renderDynamics();};
+dynamicsFilters.addEventListener('change',renderDynamics);
+dynamicsFilters.addEventListener('input',event=>{if(event.target.type==='search'){renderDynamics();}});
+refreshDynamics=()=>{if(!dynamicsMain.hidden){renderDynamics();}};
+dynamicsMenu.onclick=()=>{
+showConfiguration(false);
+for(const view of Array.from(root.children).filter(view=>view.tagName==='MAIN'))view.hidden=view!==dynamicsMain;
+for(const b of menu.querySelectorAll('.menu-item')){b.classList.remove('selected');b.removeAttribute('aria-current');}
+dynamicsMain.hidden=false;dynamicsMenu.classList.add('selected');dynamicsMenu.setAttribute('aria-current','page');
+sqlRefreshDynamics();
+};
