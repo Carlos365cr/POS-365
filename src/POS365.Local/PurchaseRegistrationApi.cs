@@ -8,6 +8,46 @@ internal static class PurchaseRegistrationApi
     internal static void Map(WebApplication app, string cs)
     {
         var group = app.MapGroup("/api/purchases/registration").RequireAuthorization(p => p.RequireRole("Admin"));
+        // Read-only reconciliation: match each incoming XML line against the SQL catalog.
+        group.MapGet("/reconcile/{key}", async (string key, CancellationToken ct) =>
+        {
+            if (key.Length != 50 || key.Any(c => c < '0' || c > '9'))
+                return Results.BadRequest(new { error = "Clave XML invalida." });
+            await using var db = new SqlConnection(cs);
+            await db.OpenAsync(ct);
+            await using var cmd = new SqlCommand("SELECT XmlContent FROM dbo.POS365_PurchaseInbox WHERE DocumentKey=@key AND DocumentType=N'FacturaElectronica' AND Status=N'Pending'", db);
+            cmd.Parameters.Add("@key", SqlDbType.Char, 50).Value = key;
+            if (await cmd.ExecuteScalarAsync(ct) is not string xml)
+                return Results.NotFound(new { error = "Factura pendiente no encontrada." });
+            using var input = new StringReader(xml);
+            using var reader = System.Xml.XmlReader.Create(input, new System.Xml.XmlReaderSettings { DtdProcessing = System.Xml.DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = 5000000 });
+            var doc = System.Xml.Linq.XDocument.Load(reader);
+            string Value(System.Xml.Linq.XElement e, string name) => e.Elements().FirstOrDefault(x => x.Name.LocalName == name)?.Value.Trim() ?? "";
+            var rows = new List<object>();
+            foreach (var line in doc.Descendants().Where(x => x.Name.LocalName == "LineaDetalle"))
+            {
+                var codes = line.Elements().Where(x => x.Name.LocalName == "CodigoComercial")
+                    .Select(x => Value(x,"Codigo")).Append(Value(line,"Codigo"))
+                    .Where(x => x.Length > 0 && x.Length <= 100).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                var candidates = new Dictionary<Guid, object>();
+                foreach (var code in codes)
+                {
+                    await using var lookup = new SqlCommand("""
+                        SELECT TOP(51) p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys
+                        FROM dbo.POS365_Product p
+                        WHERE p.Code=@code OR p.Barcode=@code OR EXISTS
+                        (SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier=@code)
+                        ORDER BY p.ProductId
+                        """, db);
+                    lookup.Parameters.Add("@code",SqlDbType.NVarChar,100).Value=code;
+                    await using var rd=await lookup.ExecuteReaderAsync(ct);
+                    while(await rd.ReadAsync(ct))
+                        candidates[rd.GetGuid(0)]=new { id=rd.GetGuid(0),code=rd.GetString(1),barcode=rd.GetString(2),name=rd.GetString(3),cabys=rd.GetString(4) };
+                }
+                rows.Add(new { number=Value(line,"NumeroLinea"), name=Value(line,"Detalle"), quantity=Value(line,"Cantidad"), codes, status=candidates.Count==1?"Matched":candidates.Count==0?"Missing":"Ambiguous", candidates=candidates.Values.Take(50).ToArray() });
+            }
+            return Results.Ok(rows);
+        });
         group.MapPost("/", async (Request request, HttpContext context, CancellationToken ct) =>
         {
             // Initial manual purchase foundation only. XML and inventory posting require their own validated transaction.
