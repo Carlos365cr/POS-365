@@ -335,8 +335,10 @@ lookup_replace('const batch=buildPrintBatch(models);','const batch=await buildPr
 lookup_replace('const product=findArticleByKey(barcode);const row=body.insertRow();','const product=sqlPrintProducts.get(barcode);const row=body.insertRow();')
 lookup_replace('lookupSequence++;cancelScan();printList.clear();renderPrintList();','lookupSequence++;cancelScan();printList.clear();sqlPrintProducts.clear();renderPrintList();')
 lookup_replace("renderPrintList();dialog.showModal();focusPriceQuery();","renderPrintList();dialog.querySelector('#price-print-pending').textContent='Impresión con diseños SQL; confirme medidas y selección de impresora.';dialog.showModal();focusPriceQuery();")
-replace("if(key==='IVA %'){const rate=cabysCatalog?.get(product.cabys)?.[2];","if(key==='IVA %'){if(Object.hasOwn(product,'sqlTaxRate'))return product.sqlTaxRate==null?'IVA sin registro':'IVA '+number(product.sqlTaxRate,2)+' %';const rate=cabysCatalog?.get(product.cabys)?.[2];")
 s=s[:lookup_start]+lookup+s[lookup_end:]
+# Apply the label-tax change only after splicing the lookup block; it is located
+# before lookup_start in the original HTML, so changing it earlier invalidates the offsets.
+replace("if(key==='IVA %'){const rate=cabysCatalog?.get(product.cabys)?.[2];","if(key==='IVA %'){if(Object.hasOwn(product,'sqlTaxRate'))return product.sqlTaxRate==null?'IVA sin registro':'IVA '+number(product.sqlTaxRate,2)+' %';const rate=cabysCatalog?.get(product.cabys)?.[2];")
 
 # Keep the original article properties markup and styles; replace only storage handlers.
 a=s.index('function installArticleProperties(){')
