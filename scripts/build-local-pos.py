@@ -72,7 +72,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Costos y promociones aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -474,6 +474,50 @@ s=s[:a]+(root/'scripts/native-provider-codes.js').read_text(encoding='utf-8')+'\
 # Cloud-only notice settings cannot operate against the local SQL API.
 replace("const dynamicAdd=root.querySelector('[data-dynamics-add]');","const dynamicAdd=null;")
 
+
+# Control de salidas: retain the original view and exports, connect only its own persistence.
+cash_start=s.index('function bindCashOutForm(')
+cash_end=s.index('\nfunction getTwinCodeRows(',cash_start)
+cash=s[cash_start:cash_end]
+def cash_replace(old,new):
+ global cash
+ if cash.count(old)!=1: raise RuntimeError('Anclaje Control de salidas: '+old[:100])
+ cash=cash.replace(old,new)
+cash_replace('const cashOutTypeCatalog=[',"""const rubro=document.createElement('select');rubro.dataset.cashRubro='';rubro.innerHTML='<option>Pagos general</option><option>Pagos de facturas contado</option><option>Pagos de facturas crédito</option>';const rubroLabel=document.createElement('label');rubroLabel.textContent='Rubros';rubroLabel.className='cash-field';rubroLabel.append(rubro);main.querySelector('[data-lookup=id]').after(rubroLabel);
+const cashOutTypeCatalog=[""")
+cash_replace('const capture=()=>({contactName:', 'const capture=()=>({rubro:rubro.value,contactName:')
+cash_replace('exitType.readOnly=!editable;', 'exitType.readOnly=!editable;rubro.disabled=!editable;')
+cash_replace("comment.value='';sequenceField.value=", "comment.value='';rubro.value='Pagos general';sequenceField.value=")
+cash_replace('setExitType(record.exitType);comment.value=', "setExitType(record.exitType);rubro.value=record.rubro||'Pagos general';comment.value=")
+cash_replace('function commit(){','let sqlCashSaving=false;\nasync function commit(){\nif(sqlCashSaving)return;')
+cash_replace('const record=saveRecord(capture(),mode(),selectedEntryId);const operation=mode();','const operation=mode();sqlCashSaving=true;main.inert=true;await saveRecord(capture(),operation,selectedEntryId);')
+cash_replace("}catch(error){result(error.message,true);}\n}\nsaveButton.onclick", "}catch(error){result(error.message,true);}finally{sqlCashSaving=false;main.inert=false;}\n}\nsaveButton.onclick")
+cash=cash.replace('salidas de prueba','salidas registradas').replace('en esta prueba','en SQL Server')
+s=s[:cash_start]+cash+s[cash_end:]
+a=s.index('function installCashOutModule(){')
+b=s.index('\nfunction purchaseHasPayments(',a)
+cash=s[a:b]
+cash_replace("panel.querySelector('.cash-preview-label').textContent='Vista de prueba';","panel.querySelector('.cash-preview-label').textContent='SQL Server · Control de salidas';")
+a2=cash.index('const controller=bindCashOutForm(')
+b2=cash.index('\nfor(const menuItem',a2)
+cash=cash[:a2]+(root/'scripts/native-cash-outs.js').read_text(encoding='utf-8')+cash[b2:]
+cash_replace('item.onclick=()=>{showConfiguration(false);','item.onclick=async()=>{showConfiguration(false);')
+cash_replace("controller.refresh();panel.querySelector('[data-cash-name]').focus();","await sqlCashLoad();")
+cash=cash.replace('Aún no hay salidas registradas en esta prueba.','Aún no hay salidas registradas.').replace('Salidas de prueba','Salidas registradas')
+s=s[:a]+cash+s[b:]
+# Keep the original workbook/PDF and include the new rubro in each.
+replace("'Referencia del documento','Tipo de salida','Monto (CRC)'","'Referencia del documento','Rubro','Tipo de salida','Monto (CRC)'")
+replace("r.identification,r.reference,r.exitType||'',r.amountCents/100","r.identification,r.reference,r.rubro||'',r.exitType||'',r.amountCents/100")
+replace("h.identification,h.reference,h.exitType||'',h.amountCents/100","h.identification,h.reference,h.rubro||'',h.exitType||'',h.amountCents/100")
+replace("'Documento anterior','Tipo anterior','Monto anterior (CRC)'","'Documento anterior','Rubro anterior','Tipo anterior','Monto anterior (CRC)'")
+replace("money:7,widths:[20,18,18,35,22,25,48,20,15,70,25,25,25]","money:8,widths:[20,18,18,35,22,25,34,48,20,15,70,25,25,25]")
+replace("money:6,widths:[20,25,35,22,25,48,23,24,70]","money:7,widths:[20,25,35,22,25,34,48,23,24,70]")
+# Only scope the PDF substitutions to cash exports.
+a=s.index('function buildCashOutPdf(')
+b=s.index('function downloadCashOutExport(',a)
+cashpdf=s[a:b].replace("'Tipo de salida: '+(row.exitType||'-')","'Rubro: '+(row.rubro||'-')+' | Tipo de salida: '+(row.exitType||'-')")
+s=s[:a]+cashpdf+s[b:]
+
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -482,7 +526,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
@@ -500,8 +544,8 @@ document.addEventListener('DOMContentLoaded',()=>{
  for(const b of props){b.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}).catch(()=>{b.disabled=true;});}
  const btn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Cargas XML');
  if(btn){btn.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{btn.disabled=!u?.admin;}).catch(()=>{btn.disabled=true;});}
- const sqlModuleButtons=[...menu.querySelectorAll('button')].filter(b=>['Código proveedor','Dinámicas','Diseños'].includes(name(b)));
- const sqlModuleShortcuts=[...shell.querySelectorAll('[data-home-target]')].filter(b=>['Código proveedor','Dinámicas','Diseños'].includes(b.dataset.homeTarget));
+ const sqlModuleButtons=[...menu.querySelectorAll('button')].filter(b=>['Código proveedor','Dinámicas','Diseños','Control de salidas'].includes(name(b)));
+ const sqlModuleShortcuts=[...shell.querySelectorAll('[data-home-target]')].filter(b=>['Código proveedor','Dinámicas','Diseños','Control de salidas'].includes(b.dataset.homeTarget));
  for(const b of [...sqlModuleButtons,...sqlModuleShortcuts])b.disabled=true;
  fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{for(const b of [...sqlModuleButtons,...sqlModuleShortcuts]){b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}}).catch(()=>{});
  const purchaseBtn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Compras');
