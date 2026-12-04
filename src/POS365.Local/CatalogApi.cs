@@ -45,7 +45,7 @@ public static class CatalogApi
                 SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Version,e.GeneralJson,e.PricesJson,
                        CASE WHEN CHARINDEX(N'"promotions"',e.OtherJson)>0 THEN e.OtherJson END,r.Amount,r.Currency,
                        CAST((SELECT i.Identifier AS c FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId ORDER BY i.Identifier FOR XML PATH(''),TYPE) AS nvarchar(max)),
-                       supplier.SupplierId,supplier.SupplierName
+                       COALESCE(supplier.SupplierId,contact.Code),COALESCE(supplier.SupplierName,contact.Name)
                 FROM dbo.POS365_Product p
                 LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId
                 LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
@@ -53,6 +53,7 @@ public static class CatalogApi
                     WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'proveedor'
                     ORDER BY f.FieldIndex) provider
                 LEFT JOIN dbo.POS365_PurchaseSupplier supplier ON supplier.SupplierId=provider.FieldValue
+                LEFT JOIN dbo.POS365_Contact contact ON contact.ContactId=provider.FieldValue
                 ORDER BY p.Code,p.ProductId OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
                 """,("@offset",(n-1)*s),("@take",s+1));
             await using var rd=await cmd.ExecuteReaderAsync();var items=new List<object>();
@@ -266,6 +267,16 @@ public static class CatalogApi
             await tx.CommitAsync();return Results.Ok(new {updated=input.Items.Length});
         })).RequireAuthorization(p=>p.RequireRole("Admin"));
 
+        // Suppliers for the Proveedor list of Artículos (contacts are not in SQL yet; purchases
+        // posted from Compras register them here). Value = SupplierId, the same as the original.
+        app.MapGet("/api/catalog/suppliers",()=>Guard(async()=>
+        {
+            await using var db=new SqlConnection(connectionString);await db.OpenAsync();
+            await using var cmd=Cmd(db,null,"SELECT SupplierId,SupplierName FROM dbo.POS365_PurchaseSupplier ORDER BY SupplierName,SupplierId");
+            await using var rd=await cmd.ExecuteReaderAsync();var items=new List<object>();
+            while(await rd.ReadAsync())items.Add(new {id=rd.GetString(0),name=rd.GetString(1)});
+            return Results.Ok(new {items});
+        }));
         app.MapGet("/api/catalog/native/{id:guid}",(Guid id)=>Guard(async()=>
         {
             await using var db=new SqlConnection(connectionString);
@@ -341,9 +352,34 @@ public static class CatalogApi
             if(article.TaxRate is decimal rate &&
                 (rate<0m || rate>100m || decimal.Round(rate,4)!=rate))
                 throw new ArgumentException("Tarifa IVA inválida.");
+            // Supplier-code rules of the original program: a Código proveedor needs a Proveedor, and
+            // one supplier cannot use the same code on two articles.
+            string GeneralValue(string name)=>(allFields.FirstOrDefault(f=>f.Section=="General"&&f.Name==name).Value??"").Trim();
+            var supplierCode=GeneralValue("referencia");
+            var supplier=GeneralValue("proveedor");
+            if(supplier=="Sin asignar")supplier="";
+            if(supplierCode.Length>0&&supplier.Length==0)
+                throw new ArgumentException("Seleccioná un proveedor porque ingresaste un Código proveedor.");
             await using var db=new SqlConnection(connectionString);
             await db.OpenAsync();
             await using var tx=(SqlTransaction)await db.BeginTransactionAsync();
+            if(supplierCode.Length>0)
+            {
+                await using var dup=Cmd(db,tx,"""
+                    SELECT TOP(1) p.Code,p.Name
+                    FROM dbo.POS365_ProductField r WITH (UPDLOCK,HOLDLOCK)
+                    JOIN dbo.POS365_ProductField s WITH (UPDLOCK,HOLDLOCK) ON s.ProductId=r.ProductId
+                        AND s.Section=N'General' AND s.FieldName=N'proveedor' AND LTRIM(RTRIM(s.FieldValue))=@supplier
+                    JOIN dbo.POS365_Product p ON p.ProductId=r.ProductId
+                    WHERE r.Section=N'General' AND r.FieldName=N'referencia' AND LTRIM(RTRIM(r.FieldValue))=@code
+                      AND r.ProductId<>@id
+                    ORDER BY p.Code
+                    """,("@supplier",supplier),("@code",supplierCode),("@id",id));
+                await using var rd=await dup.ExecuteReaderAsync();
+                if(await rd.ReadAsync())
+                    throw new ArgumentException("Producto repetido: este proveedor ya utiliza el código "+supplierCode+
+                        " en el artículo "+rd.GetString(0)+" · "+rd.GetString(1)+".");
+            }
             await Write(db,tx,p);
             await using(var cmd=Cmd(db,tx,"""
                 UPDATE dbo.POS365_ProductExtended SET GeneralJson=@general,CostsJson=@costs,

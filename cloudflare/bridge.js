@@ -88,10 +88,10 @@ function stop(message){
 let logoutTimer,accessCheck;
 function checkSessionAccess(){
   if(accessCheck)return accessCheck;
-  accessCheck=fetch('/api/session-access',{cache:'no-store'}).then(async response=>{
+  accessCheck=fetchSaveResponse('/api/session-access',{cache:'no-store'},20000).then(async ({response,payload})=>{
     if(response.status===401||response.status===403){location.replace('/login');return {};}
     if(!response.ok)throw Error('No se pudo comprobar el permiso.');
-    const access=await response.json();
+    const access=payload;
     if(access.email)frame.contentWindow?.postMessage({type:'pos365-billing-user',email:access.email,name:access.name,master:access.master,kind:access.kind,box:access.box,userId:access.userId},'*');
     if(Number.isFinite(access.remaining)){
       let warning=document.getElementById('cedi-session-warning');
@@ -155,25 +155,42 @@ window.addEventListener('message',async event=>{
   try{const result=await pendingPrices.get(path);frame.contentWindow.postMessage({type:'cedi-legacy-price-result',id,...result},'*');}
   catch{frame.contentWindow.postMessage({type:'cedi-legacy-price-result',id,error:true},'*');}
 });
+async function fetchSaveResponse(url,options={},timeout=30000){
+ const controller=new AbortController(),timer=setTimeout(()=>controller.abort(),timeout);
+ try{const response=await fetch(url,{...options,signal:controller.signal});const payload=await response.json().catch(error=>{if(controller.signal.aborted)throw error;return {};});return {response,payload};}finally{clearTimeout(timer);}
+}
 async function sendSaveStep(body){
   for(let attempt=0;;attempt++){
-    let response;
+    let response,payload;
     try{
-      response=await fetch(storePrefix+'/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-      if(response.ok)return await response.json();
+      ({response,payload}=await fetchSaveResponse(storePrefix+'/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}));
+      if(response.ok)return payload;
     }catch{
-      if(attempt===2)throw Error('Se perdió la conexión al guardar. Verificá el último registro guardado antes de reintentar.');
+      if(attempt===2){
+        const confirmed=await confirmBoxSave(body);if(confirmed)return confirmed;
+        throw Error('Se perdió la conexión al guardar. Verificá el último registro guardado antes de reintentar.');
+      }
     }
     if(response && (attempt===2 || ![429,500,502,503,504].includes(response.status))){
-      const details=await response.json().catch(()=>({}));
-      throw Error(details.error || 'El servidor no confirmó el guardado. Verificá el último registro guardado antes de reintentar.');
+      if([429,500,502,503,504].includes(response.status)){const confirmed=await confirmBoxSave(body);if(confirmed)return confirmed;}
+      const details=payload||{};
+      throw Error(details.error || 'El servidor no confirmó '+(body.finish?'el guardado':'el envío de los datos')+' (HTTP '+response.status+'). Verificá el último registro guardado antes de reintentar.');
     }
     await new Promise(resolve=>setTimeout(resolve,500*(attempt+1)));
   }
 }
+async function confirmBoxSave(body){
+  if(!body.finish||!body.boxSizeOp)return null;
+  try{
+    const {response,payload}=await fetchSaveResponse(storePrefix+'/state',{cache:'no-store'});
+    // The head switch is atomic with the write. Only this exact operation is proof.
+    if(response.ok&&payload.revision==='save:'+body.id)return {revision:payload.revision};
+  }catch{}
+  return null;
+}
 window.addEventListener('message',event=>{
   if(event.source!==frame.contentWindow||event.data?.type!=='cedi-trial-state-save')return;
-  const {content,updatedAt,blockEmail,authUsers,voucherOp}=event.data;
+  const {content,updatedAt,blockEmail,authUsers,voucherOp,boxSizeOp,internalBillOp,whatsappOps}=event.data;
   const reply=(ok,reason,voucher)=>frame.contentWindow.postMessage({type:'cedi-trial-state-saved',updatedAt,ok,reason,voucher},'*');
   queue=queue.then(async()=>{
     if(blocked||!revision){reply(false,"La sesión tiene un guardado sin confirmar. Revisá Compras registradas.");return;}
@@ -197,7 +214,7 @@ window.addEventListener('message',event=>{
     for(let start=0;start<changes.length;start+=4){
       await sendSaveStep({...save,changes:changes.slice(start,start+4)});
     }
-    const result=await sendSaveStep({...save,finish:true,changes:changes.length,blockEmail,authUsers:directory,voucherOp});
+    const result=await sendSaveStep({...save,finish:true,changes:changes.length,blockEmail,authUsers:directory,voucherOp,boxSizeOp,internalBillOp,whatsappOps});
     if(result.revision!=='save:'+save.id)throw Error('La confirmación del guardado no coincide con la operación.');
     revision=result.revision;confirmedParts=parts;latest=updatedAt;reply(true,undefined,result.voucher);
   }).catch(e=>{reply(false,e.message);if(!blocked)stop(e.message);});

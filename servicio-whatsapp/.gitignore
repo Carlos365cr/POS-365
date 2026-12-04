@@ -1,0 +1,9 @@
+node_modules/
+.pos365-whatsapp/
+*.sqlite*
+conexion.json
+sesion/
+secrets/
+.env
+.env.*
+!.env.example

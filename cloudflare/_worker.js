@@ -3088,6 +3088,110 @@ async function passwordLogin(request,env){
  return response;
 }
 
+async function restrictionTables(db){
+ await db.prepare('CREATE TABLE IF NOT EXISTS product_restriction_heads(client TEXT PRIMARY KEY,revision TEXT NOT NULL)').run();
+ await db.prepare('CREATE TABLE IF NOT EXISTS product_restrictions(client TEXT NOT NULL,product TEXT NOT NULL,blocked INTEGER NOT NULL,code TEXT NOT NULL,name TEXT NOT NULL,changed TEXT NOT NULL,author TEXT NOT NULL,PRIMARY KEY(client,product))').run();
+ await db.prepare('CREATE TABLE IF NOT EXISTS product_restriction_history(id INTEGER PRIMARY KEY AUTOINCREMENT,operation TEXT NOT NULL,client TEXT NOT NULL,product TEXT NOT NULL,code TEXT NOT NULL,name TEXT NOT NULL,blocked INTEGER NOT NULL,changed TEXT NOT NULL,author TEXT NOT NULL)').run();
+ await db.prepare('CREATE TABLE IF NOT EXISTS product_restriction_operations(id TEXT PRIMARY KEY,client TEXT NOT NULL,request TEXT NOT NULL,author TEXT NOT NULL)').run();
+}
+function restrictionCatalog(snapshot){return new Map([...(snapshot.xmlPendingArticles||[]),...(snapshot.products||[])].map(p=>[String(p.restrictionKey||p.xmlOriginId||p.id||p.barcode||p.code),p]));}
+function restrictionClient(snapshot,id){return (snapshot.contactsState?.records||[]).find(c=>String(c.id)===id&&c.active&&c.status==='saved'&&(c.fields||[]).some(f=>f[0]==='esClienteInterno'&&f[2]===true));}
+async function restrictionState(db,client,before){
+ const head=await db.prepare('SELECT revision FROM product_restriction_heads WHERE client=?').bind(client).first();
+ const rows=await db.prepare('SELECT product,blocked,code,name,changed,author FROM product_restrictions WHERE client=?').bind(client).all();
+ const history=await db.prepare('SELECT id,product,code,name,blocked,changed,author FROM product_restriction_history WHERE client=? AND id<? ORDER BY id DESC LIMIT 101').bind(client,before||Number.MAX_SAFE_INTEGER).all();
+ return {client,revision:head?.revision||'0',entries:rows.results,history:history.results.slice(0,100),next:history.results.length>100?history.results[99].id:null};
+}
+async function manageProductRestrictions(request,env,email){
+ const db=env.DB,url=new URL(request.url);await restrictionTables(db);
+ if(request.method==='GET'){
+  const client=url.searchParams.get('client');if(!client||client.length>200)return json({error:'Seleccione un cliente.'},400);
+  return json(await restrictionState(db,client,Number(url.searchParams.get('before'))));
+ }
+ if(request.method!=='POST'||request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
+ const body=await request.json().catch(()=>null);
+ if(!body||typeof body.client!=='string'||typeof body.revision!=='string'||! /^[a-f0-9-]{36}$/i.test(body.operation||'')||!Array.isArray(body.changes)||body.changes.length>15000||!body.changes.length||body.changes.some(c=>typeof c.product!=='string'||!c.product||c.product.length>200||typeof c.blocked!=='boolean')||new Set(body.changes.map(c=>c.product)).size!==body.changes.length)return json({error:'Revise el cliente y los cambios seleccionados.'},400);
+ const payload=JSON.stringify(body),old=await db.prepare('SELECT request,author FROM product_restriction_operations WHERE id=?').bind(body.operation).first();
+ if(old)return old.request===payload&&old.author===email?json(await restrictionState(db,body.client)):json({error:'Este intento corresponde a otros cambios.'},409);
+ const {snapshot,revision}=await readClosingSnapshot(db),catalog=restrictionCatalog(snapshot);
+ if(!restrictionClient(snapshot,body.client))return json({error:'Seleccione un cliente interno existente y activo.'},400);
+ if(body.changes.some(c=>!catalog.has(c.product)))return json({error:'Hay artículos que ya no existen. Actualice el catálogo.'},409);
+ const changes=JSON.stringify(body.changes.map(c=>({...c,code:String(catalog.get(c.product).barcode||catalog.get(c.product).code||''),name:String(catalog.get(c.product).name||'')}))),changed=new Date().toISOString();
+ await db.prepare("INSERT OR IGNORE INTO product_restriction_heads(client,revision) VALUES(?,'0')").bind(body.client).run();
+ const gate='EXISTS(SELECT 1 FROM product_restriction_heads WHERE client=? AND revision=?) AND EXISTS(SELECT 1 FROM cedi_head WHERE id=1 AND revision=?)';
+ await db.batch([
+  db.prepare('INSERT INTO product_restriction_operations(id,client,request,author) SELECT ?,?,?,? WHERE '+gate).bind(body.operation,body.client,payload,email,body.client,body.revision,revision),
+  db.prepare('INSERT INTO product_restriction_history(operation,client,product,code,name,blocked,changed,author) SELECT ?,?,json_extract(j.value,\'$.product\'),json_extract(j.value,\'$.code\'),json_extract(j.value,\'$.name\'),json_extract(j.value,\'$.blocked\'),?,? FROM json_each(?) j WHERE '+gate+' AND COALESCE((SELECT blocked FROM product_restrictions WHERE client=? AND product=json_extract(j.value,\'$.product\')),0)<>json_extract(j.value,\'$.blocked\')').bind(body.operation,body.client,changed,email,changes,body.client,body.revision,revision,body.client),
+  db.prepare('INSERT INTO product_restrictions(client,product,blocked,code,name,changed,author) SELECT client,product,blocked,code,name,changed,author FROM product_restriction_history WHERE operation=? ON CONFLICT(client,product) DO UPDATE SET blocked=excluded.blocked,code=excluded.code,name=excluded.name,changed=excluded.changed,author=excluded.author').bind(body.operation),
+  db.prepare('UPDATE product_restriction_heads SET revision=? WHERE client=? AND revision=? AND EXISTS(SELECT 1 FROM product_restriction_operations WHERE id=?)').bind(body.operation,body.client,body.revision,body.operation)
+ ]);
+ const saved=await db.prepare('SELECT request FROM product_restriction_operations WHERE id=?').bind(body.operation).first();
+ return saved?.request===payload?json(await restrictionState(db,body.client)):json({error:'Otro usuario cambió las restricciones o el catálogo. Recargue y revise antes de guardar.'},409);
+}
+async function validateInternalClient(db,bill,store){
+ const {snapshot,revision}=store||await readBoxSnapshot(db),client=String(bill.header.clientId||'');
+ if(!restrictionClient(snapshot,client))return {error:'Seleccione un cliente interno existente y activo.'};
+ const catalog=new Map([...(snapshot.xmlPendingArticles||[]),...(snapshot.products||[])].map(p=>[String(p.xmlOriginId||p.id||p.barcode||p.code),p]));
+ for(const line of bill.lines){const product=catalog.get(line.productKey);const codes=product?[product.code,product.barcode,...(product.codes||[]),...(product.details?.general||[]).filter(f=>['codigo','referencia'].includes(f[0])||/^(barras|sku)\d*$/.test(f[0])||f[0].startsWith('extra')).map(f=>f[1])]:[];if(!product||!codes.includes(line.code))return {error:'Un artículo ya no coincide con el catálogo. Revise la factura.'};}
+ await restrictionTables(db);const state=await restrictionState(db,client),blocked=new Set(state.entries.filter(r=>r.blocked).map(r=>r.product));
+ const products=bill.lines.map(l=>String(catalog.get(l.productKey).restrictionKey||l.productKey));
+ const conflicts=bill.lines.flatMap((l,i)=>blocked.has(products[i])?[{item:i+1,code:l.code,name:l.name}]:[]);
+ return conflicts.length?{error:'Hay productos restringidos para este cliente. Elimine las líneas indicadas.',conflicts}:{revision,products};
+}
+
+// The document and its warehouse delta are published by the same /save transaction.
+async function internalDocumentTables(db){
+ for(const name of ['internal_invoices','internal_returns'])await db.prepare('CREATE TABLE IF NOT EXISTS '+name+' (number INTEGER PRIMARY KEY, draft TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)').run();
+}
+function internalDocumentSeries(bill){return bill.documentKind==='return'?{table:'internal_returns',numbers:'internal_return_numbers',prefix:'D',sign:-1}:{table:'internal_invoices',numbers:'internal_invoice_numbers',prefix:'',sign:1};}
+function internalDocumentError(bill){
+ if(!bill||!['invoice','return'].includes(bill.documentKind)||typeof bill.draft!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(bill.draft)||!bill.header||!Array.isArray(bill.lines)||!bill.lines.length||bill.lines.length>15000||!Array.isArray(bill.tenders))return 'Revise el documento y sus artículos.';
+ const {prefix,sign}=internalDocumentSeries(bill);
+ if(!new RegExp('^'+prefix+'[0-9]{8}$').test(bill.number)||Number(bill.number.slice(prefix.length))<1||!validLotText(bill.header.bodega)||!['Contado','Crédito'].includes(bill.header.credito)||!['Colón','Dólar'].includes(bill.header.moneda)||!validateInvoiceLots(bill))return 'Revise el número, la bodega, la condición y los lotes.';
+ let gross=0;
+ for(const line of bill.lines){
+  if(!validLotText(line.code,200)||!validLotText(line.productKey,200)||![line.units,line.price,line.rate].every(Number.isFinite)||line.units*sign<=0||line.price<0||line.rate<0||typeof line.includesVAT!=='boolean')return 'Una cantidad o precio del documento no es válido.';
+  const cents=Math.round((Math.abs(line.units)*line.price+Number.EPSILON)*100);
+  gross+=sign*(line.includesVAT?cents:cents+Math.round(cents*line.rate));
+ }
+ if(!Number.isSafeInteger(gross)||gross*sign<=0||bill.gross!==gross||!Number.isSafeInteger(bill.discount)||bill.discount*sign<0||Math.abs(bill.discount)>Math.abs(gross)||!bill.tenders.every(t=>Number.isSafeInteger(t?.cents)&&t.cents*sign>=0)||![bill.rate,bill.dollars].every(Number.isFinite)||bill.rate<0||bill.dollars*sign<0||(bill.dollars!==0&&!bill.rate))return 'Revise los importes y los medios de pago.';
+ const paid=bill.tenders.reduce((sum,t)=>sum+t.cents,sign*Math.round(Math.abs(bill.dollars)*bill.rate*100));
+ if(!Number.isSafeInteger(paid)||(bill.header.credito==='Crédito'?paid!==0:Math.abs(paid)<Math.abs(gross-bill.discount)))return 'Revise la condición y el monto del pago o reintegro.';
+ return '';
+}
+async function guardInternalDocumentSave(db,base,key,count,bill,email){
+ const error=internalDocumentError(bill);if(error)throw Error(error);
+ await internalDocumentTables(db);
+ const series=internalDocumentSeries(bill),number=Number(bill.number.slice(series.prefix.length)),draft=email+'/'+bill.draft;
+ if(await db.prepare('SELECT number FROM '+series.table+' WHERE number=? OR draft=?').bind(number,draft).first())throw Error('Este documento ya se registró. Consulte los movimientos antes de volver a incluirlo.');
+ const reserved=await db.prepare('SELECT number FROM '+series.numbers+' WHERE number=? AND draft=?').bind(number,draft).first();if(!reserved)throw Error('El consecutivo no está reservado para este documento.');
+ const store=await readBoxSnapshot(db);if(store.revision!==base)throw Error('La existencia cambió en otra sesión. Actualice antes de procesar.');
+ const validation=await validateInternalClient(db,bill,store);if(validation.error)throw Object.assign(Error(validation.error),{conflicts:validation.conflicts});
+ const next=await stagedBoxSnapshot(db,base,key,count),catalog=new Map([...(store.snapshot.xmlPendingArticles||[]),...(store.snapshot.products||[])].map(p=>[boxArticleKey(p),p])),after=new Map([...(next.xmlPendingArticles||[]),...(next.products||[])].map(p=>[boxArticleKey(p),p]));
+ const deltas=new Map();for(const line of bill.lines)deltas.set(line.productKey,(deltas.get(line.productKey)||0)-line.units);
+ const close=(a,b)=>Number.isFinite(a)&&Number.isFinite(b)&&Math.abs(a-b)<0.0000005;
+ const fields=p=>(p.details?.general||[]).filter(f=>f[0]==='disponible').map(f=>f[1]);
+ for(const [id,delta]of deltas){
+  const product=catalog.get(id),updated=after.get(id);if(!product||!updated)throw Error('No se encontró el artículo del movimiento.');
+  const stock={...(product.stockByWarehouse||{})};if(Object.values(stock).some(v=>typeof v!=='number'||!Number.isFinite(v)))throw Error('Revise la existencia por bodega de '+product.name+'.');
+  const sum=Object.values(stock).reduce((n,v)=>n+v,0),totals=[product.availableStock,...fields(product)].filter(v=>v!=null&&String(v).trim()!=='');
+  if(totals.some(v=>!close(Number(v),sum)))throw Error('El saldo general de '+product.name+' no coincide con sus bodegas. Concilie la existencia antes de procesar.');
+  stock[bill.header.bodega]=Math.round(((stock[bill.header.bodega]||0)+delta)*1e6)/1e6;
+  const total=Math.round(Object.values(stock).reduce((n,v)=>n+v,0)*1e6)/1e6;
+  if(!Number.isSafeInteger(Math.round(total*1e6))||!Number.isSafeInteger(Math.round(stock[bill.header.bodega]*1e6)))throw Error('La existencia supera el límite permitido.');
+  const saved=updated.stockByWarehouse||{};
+  if(Object.keys(stock).length!==Object.keys(saved).length||Object.entries(stock).some(([warehouse,qty])=>typeof saved[warehouse]!=='number'||!close(saved[warehouse],qty))||!close(Number(updated.availableStock),total)||!fields(updated).length||fields(updated).some(v=>!close(Number(v),total)))throw Error('El movimiento no coincide con la existencia propuesta. No se guardó el documento.');
+ }
+ const party=restrictionClient(store.snapshot,String(bill.header.clientId));
+ const record={...bill,header:{...bill.header,clienteNombre:party.name},inventoryPostingVersion:1,requestDigest:await authDigest(JSON.stringify(bill)),user:email,recordedAt:new Date().toISOString()};
+ return {...series,number,draft,payload:JSON.stringify(record),products:validation.products};
+}
+async function internalDocumentRecords(db){
+ await internalDocumentTables(db);const records=[];
+ for(const table of ['internal_invoices','internal_returns']){const {results}=await db.prepare('SELECT payload,created_at FROM '+table+' ORDER BY number').all();for(const row of results){const bill=JSON.parse(row.payload);records.push({...bill,recordedAt:bill.recordedAt||row.created_at.replace(' ','T')+'Z',documentKind:table==='internal_returns'?'return':'invoice'});}}
+ return records;
+}
+
 async function voucherTable(db){await db.prepare('CREATE TABLE IF NOT EXISTS pos_vouchers (code TEXT PRIMARY KEY, return_id TEXT NOT NULL UNIQUE, cents INTEGER NOT NULL, issued INTEGER NOT NULL, expires INTEGER NOT NULL, redeemed_sale TEXT, redeemed_at INTEGER)').run();}
 function validVoucherOperation(op){return op&&['issue','redeem'].includes(op.kind)&&/^NC[0-9A-F]{24}$/.test(op.code)&&typeof op.recordId==='string'&&/^[0-9a-f-]{36}$/.test(op.recordId)&&Number.isSafeInteger(op.cents)&&op.cents>0;}
 async function readVoucher(db,code){await voucherTable(db);return db.prepare('SELECT * FROM pos_vouchers WHERE code=?').bind(code).first();}
@@ -3096,6 +3200,147 @@ function voucherInfo(row){return row?{code:row.code,cents:row.cents,issued:row.i
 function closingDay(record){if(record.invoiceDate&&/^\d{4}-\d{2}-\d{2}$/.test(record.invoiceDate))return record.invoiceDate;const d=new Date(record.date);if(!Number.isFinite(d.getTime()))return '';return new Intl.DateTimeFormat('en-CA',{timeZone:'America/Costa_Rica',year:'numeric',month:'2-digit',day:'2-digit'}).format(d);}
 function closingDocuments(snapshot){const docs=[];for(const [kind,list]of [['sale',snapshot.sales||[]],['return',snapshot.posReturns||[]]]){const seen=new Set();for(const r of list){if(!r.id||seen.has(r.id)||r.status==='annulled')continue;seen.add(r.id);docs.push({...r,kind,day:closingDay(r),userKey:r.user||r.cashier?.id||'_unknown',userName:r.userName||r.cashier?.name||r.user||'Sin identificar',warehouse:r.warehouse||'_unknown',box:r.box||r.cashier?.box||'_unknown'});}}return docs;}
 function closingTotals(documents){const totals={invoices:0,returns:0,subtotal:0,discount:0,vat:0,rounding:0,sales:0,refunds:0,cash:0,card:0,sinpe:0,other:0,unknown:0,voucherUsed:0,voucherIssued:0,cashRefund:0,otherRefund:0,vouchersUsedCount:0,vouchersIssuedCount:0};const cents=v=>Number.isSafeInteger(v)?v:0;for(const r of documents){if(!Number.isSafeInteger(r.totalCents))throw Error('Un documento no tiene un total válido.');if(r.kind==='sale'){totals.invoices++;totals.sales+=r.totalCents;totals.subtotal+=(r.lines||[]).reduce((n,l)=>n+cents(l.subtotalCents),0);totals.vat+=(r.lines||[]).reduce((n,l)=>n+cents(l.vatCents),0);totals.discount+=(r.lines||[]).reduce((n,l)=>n+cents(l.discountCents),0);totals.rounding+=cents(r.roundingCents);const voucher=cents(r.voucherCents);totals.voucherUsed+=voucher;if(voucher)totals.vouchersUsedCount++;const remaining=r.totalCents-voucher;if((r.method||'').startsWith('Efectivo')){totals.cash+=remaining;}else if((r.method||'').startsWith('Tarjeta'))totals.card+=remaining;else if((r.method||'').startsWith('SINPE'))totals.sinpe+=remaining;else if(remaining)totals.unknown+=remaining;}else{const amount=-r.totalCents;totals.returns++;totals.refunds+=amount;if(r.method==='Efectivo')totals.cashRefund+=amount;else if(r.method==='Nota de crédito comercial'){totals.voucherIssued+=amount;totals.vouchersIssuedCount++;}else totals.otherRefund+=amount;}}totals.netSales=totals.sales-totals.refunds;totals.cashNet=totals.cash-totals.cashRefund;totals.breakdownDifference=totals.sales-totals.subtotal-totals.vat-totals.rounding;return totals;}
+function boxArticleKey(p){return String(p.xmlOriginId||p.id||p.barcode||p.code||'');}
+function boxArticle(snapshot,key){return [...(snapshot.xmlPendingArticles||[]),...(snapshot.products||[])].filter(p=>boxArticleKey(p)===key).at(-1);}
+function boxStockError(product,pending=false){
+ const raw=product.stockByWarehouse;if(raw!=null&&(typeof raw!=='object'||Array.isArray(raw)))return 'No se pudo verificar la existencia por bodega.';
+ const values=Object.values(raw||{});const present=v=>v!==null&&v!==undefined&&String(v).trim()!=='';
+ if(values.some(v=>!present(v)||!Number.isFinite(Number(v))))return 'No se pudo verificar la existencia por bodega.';
+ if(values.some(v=>Number(v)!==0))return 'Solo se permite cambiar Cant. x CJ cuando la existencia es cero en todas las bodegas.';
+ const totals=[product.availableStock,...(product.details?.general||[]).filter(f=>f[0]==='disponible').map(f=>f[1])].filter(present);
+ if(totals.some(v=>!Number.isFinite(Number(v))))return 'No se pudo verificar la existencia total.';
+ if(totals.some(v=>Number(v)!==0))return 'Solo se permite cambiar Cant. x CJ cuando la existencia es cero en todas las bodegas.';
+ if(!values.length&&!totals.length&&!pending)return 'El artículo no tiene existencia registrada. Verifique sus saldos antes de modificar Cant. x CJ.';
+ return '';
+}
+async function readBoxSnapshot(db){
+ const head=await db.prepare('SELECT revision,parts FROM cedi_head WHERE id=1').first();if(!head||!head.parts)return {revision:head?.revision||null,snapshot:{}};
+ const chunks=[];for(let start=0;start<head.parts;start+=128){const rows=await db.prepare('SELECT part,payload FROM cedi_parts WHERE revision=? AND part>=? AND part<? ORDER BY part').bind(head.revision,start,Math.min(head.parts,start+128)).all();for(const row of rows.results)chunks[row.part]=row.payload;}
+ const snapshot=await decodeBoxChunks(chunks,head.parts);const latest=await db.prepare('SELECT revision FROM cedi_head WHERE id=1').first();if(latest?.revision!==head.revision)throw Error('El catálogo cambió durante la consulta. Intente nuevamente.');return {revision:head.revision,snapshot};
+}
+// F8 needs one article, not the XML archive or two complete snapshots in memory.
+// Parse JSON incrementally, retaining only identity, packaging and stock fields.
+async function projectBoxArticle(stream,key){
+ const stack=[];let root,done=false,mode='',raw='',keep=false,unicode=0,escaped=false;
+ const fail=()=>{throw Error('No se pudo leer el catálogo del artículo.');};
+ const fieldNames=new Set(['xmlOriginId','id','barcode','code','stockByWarehouse','availableStock','details']);
+ function slot(){
+  const parent=stack.at(-1);if(!parent){if(done)fail();return {keep:true,role:'snapshot'};}
+  if(parent.type==='object'&&parent.state!=='value'||parent.type==='array'&&!['first','value'].includes(parent.state))fail();
+  let retain=parent.keep,role='field';
+  if(parent.role==='snapshot'){retain=retain&&['products','xmlPendingArticles'].includes(parent.key);role='articles';}
+  else if(parent.role==='articles')role='article';
+  else if(parent.role==='article'){retain=retain&&fieldNames.has(parent.key);if(parent.key==='details')role='details';}
+  else if(parent.role==='details')retain=retain&&parent.key==='general';
+  return {keep:retain,role};
+ }
+ function finish(value,info){
+  const parent=stack.at(-1);if(!parent){root=value;done=true;return;}
+  if(parent.type==='object'){if(info.keep)parent.value[parent.key]=value;parent.state='comma';}
+  else{if(info.keep){if(parent.role==='articles'){if(!value||typeof value!=='object'||Array.isArray(value))fail();if(boxArticleKey(value)===key)parent.value.splice(0,parent.value.length,value);}else parent.value.push(value);}parent.state='comma';}
+ }
+ function token(type,text){
+  const top=stack.at(-1);
+  if(type==='string'&&top?.type==='object'&&['first','key'].includes(top.state)){
+   top.key=JSON.parse(text);top.state='colon';return;
+  }
+  if(type===':'){if(top?.type!=='object'||top.state!=='colon')fail();top.state='value';return;}
+  if(type===','){if(!top||top.state!=='comma')fail();top.state=top.type==='object'?'key':'value';return;}
+  if(type==='}'||type===']'){
+   if(!top||top.type!==(type==='}'?'object':'array')||!['first','comma'].includes(top.state))fail();
+   stack.pop();finish(top.value,top);return;
+  }
+  const info=slot();
+  if(type==='{'||type==='['){
+   if(info.keep&&(info.role==='snapshot'||info.role==='article'||info.role==='details')&&type!=='{')fail();
+   if(info.keep&&info.role==='articles'&&type!=='[')fail();
+   if(stack.length>=128)fail();
+   stack.push({...info,type:type==='{'?'object':'array',state:'first',value:info.keep?(type==='{'?Object.create(null):[]):undefined});return;
+  }
+  if(info.keep&&['snapshot','articles','article','details'].includes(info.role)&&!(type==='literal'&&text==='null'&&['articles','details'].includes(info.role)))fail();
+  finish(info.keep?JSON.parse(text):undefined,info);
+ }
+ const reader=stream.pipeThrough(new TextDecoderStream('utf-8',{fatal:true})).getReader();
+ try{
+  while(true){
+   const next=await reader.read();if(next.done)break;
+   const text=next.value;let i=0;
+   while(i<text.length){
+    if(mode==='string'){
+     if(unicode){const c=text[i++];if(!/[0-9a-f]/i.test(c))fail();if(keep)raw+=c;unicode--;continue;}
+     if(escaped){const c=text[i++];if(!'"\\/bfnrtu'.includes(c))fail();if(keep)raw+=c;escaped=false;if(c==='u')unicode=4;continue;}
+     const special=/["\\\u0000-\u001f]/g;special.lastIndex=i;const match=special.exec(text),end=match?match.index:text.length;
+     if(keep){raw+=text.slice(i,end);if(raw.length>8*1024*1024)fail();}i=end;if(!match)continue;
+     const c=text[i++];if(keep)raw+=c;
+     if(c==='\\'){escaped=true;continue;}
+     if(c!=='"')fail();token('string',raw);mode='';raw='';continue;
+    }
+    if(mode==='literal'){
+     const delimiter=/[\s{}\[\],:"]/g;delimiter.lastIndex=i;const match=delimiter.exec(text),end=match?match.index:text.length;
+     raw+=text.slice(i,end);i=end;if(raw.length>1024)fail();if(!match)continue;
+     if(!/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(raw))fail();token('literal',raw);raw='';mode='';continue;
+    }
+    const c=text[i++];if(/[ \r\n\t]/.test(c))continue;
+    if(c==='"'){
+     const top=stack.at(-1);keep=top?.type==='object'&&['first','key'].includes(top.state)?true:slot().keep;
+     mode='string';raw=keep?'"':'';continue;
+    }
+    if('{}[],:'.includes(c)){token(c);continue;}
+    if(!/[tfn\d-]/.test(c))fail();mode='literal';raw=c;
+   }
+  }
+  if(mode==='literal'){if(!/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(raw))fail();token('literal',raw);mode='';}
+  if(mode||stack.length||!done)fail();return root;
+ }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
+}
+function boxSnapshotStream(db,revision,count,stageId){
+ let offset=0,rows=[],carry='';
+ return new ReadableStream({async pull(controller){
+  try{
+   if(offset===count){if(carry)throw Error('El guardado del artículo está incompleto.');controller.close();return;}
+   if(!rows.length){
+    const end=Math.min(count,offset+128);
+    const query=stageId?
+     db.prepare('SELECT part,payload FROM cedi_stage WHERE id=? AND part>=? AND part<? UNION ALL SELECT p.part,p.payload FROM cedi_parts p WHERE p.revision=? AND p.part>=? AND p.part<? AND NOT EXISTS(SELECT 1 FROM cedi_stage s WHERE s.id=? AND s.part=p.part) ORDER BY part').bind(stageId,offset,end,revision,offset,end,stageId):
+     db.prepare('SELECT part,payload FROM cedi_parts WHERE revision=? AND part>=? AND part<? ORDER BY part').bind(revision,offset,end);
+    rows=(await query.all()).results;
+    if(rows.length!==end-offset)throw Error('El guardado del artículo está incompleto.');
+   }
+   const row=rows.shift();if(row.part!==offset||typeof row.payload!=='string'||!row.payload)throw Error('El guardado del artículo está incompleto.');offset++;
+   const encoded=carry+row.payload,end=encoded.length-encoded.length%4;carry=encoded.slice(end);
+   const binary=atob(encoded.slice(0,end)),bytes=new Uint8Array(binary.length);
+   for(let i=0;i<binary.length;i++)bytes[i]=binary.charCodeAt(i);
+   controller.enqueue(bytes);
+  }catch(error){controller.error(error);}
+ },cancel(){rows=[];carry='';}}).pipeThrough(new DecompressionStream('gzip'));
+}
+async function readBoxArticle(db,key){
+ const head=await db.prepare('SELECT revision,parts FROM cedi_head WHERE id=1').first();
+ if(!head||!head.parts)return {revision:head?.revision||null,snapshot:{}};
+ const snapshot=await projectBoxArticle(boxSnapshotStream(db,head.revision,head.parts),key);
+ const latest=await db.prepare('SELECT revision FROM cedi_head WHERE id=1').first();
+ if(latest?.revision!==head.revision)throw Error('El catálogo cambió durante la consulta. Intente nuevamente.');
+ return {revision:head.revision,snapshot};
+}
+async function decodeBoxChunks(chunks,count){
+ if(chunks.length!==count||Array.from({length:count},(_,i)=>!chunks[i]).some(Boolean))throw Error('El guardado del artículo está incompleto.');
+ const bytes=Uint8Array.from(atob(chunks.join('')),c=>c.charCodeAt(0));return new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).json();
+}
+async function stagedBoxSnapshot(db,base,key,count){
+ const chunks=[];for(let start=0;start<count;start+=128){const end=Math.min(count,start+128);const rows=await db.prepare('SELECT part,payload FROM cedi_stage WHERE id=? AND part>=? AND part<? UNION ALL SELECT p.part,p.payload FROM cedi_parts p WHERE p.revision=? AND p.part>=? AND p.part<? AND NOT EXISTS(SELECT 1 FROM cedi_stage s WHERE s.id=? AND s.part=p.part) ORDER BY part').bind(key,start,end,base,start,end,key).all();for(const row of rows.results)chunks[row.part]=row.payload;}
+ return decodeBoxChunks(chunks,count);
+}
+async function guardBoxSave(db,base,key,count,op){
+ const current=await readBoxArticle(db,op.key);if(current.revision!==base)throw Error('El catálogo cambió. Recargue antes de modificar el artículo.');
+ const next=await projectBoxArticle(boxSnapshotStream(db,base,count,key),op.key),product=boxArticle(next,op.key),old=boxArticle(current.snapshot,op.key);
+ if(!product||Number(product.details?.general?.find(f=>f[0]==='caja')?.[1])!==op.value)throw Error('La cantidad del artículo no coincide con el cambio solicitado.');
+ if(old&&Number(old.details?.general?.find(f=>f[0]==='caja')?.[1]||1)!==op.before)throw Error('La cantidad por caja cambió en otra sesión.');
+ const isPending=(snapshot,p)=>!((snapshot.products||[]).some(x=>boxArticleKey(x)===boxArticleKey(p)))&&(snapshot.xmlPendingArticles||[]).some(x=>boxArticleKey(x)===boxArticleKey(p));
+ if(old){const error=boxStockError(old,isPending(current.snapshot,old));if(error)throw Error(error);}
+ const error=boxStockError(product,isPending(next,product));if(error)throw Error(error);
+
+}
+
 async function readClosingSnapshot(db){for(let attempt=0;attempt<3;attempt++){const head=await db.prepare('SELECT revision,parts FROM cedi_head WHERE id=1').first();if(!head)return {revision:null,snapshot:{}};if(!head.parts)return {revision:head.revision,snapshot:{}};const rows=[];for(let i=0;i<head.parts;i+=8){const page=await db.prepare('SELECT part,payload FROM cedi_parts WHERE revision=? AND part>=? ORDER BY part LIMIT 8').bind(head.revision,i).all();rows.push(...page.results);}if(rows.length!==head.parts||rows.some((r,i)=>r.part!==i))continue;const bytes=Uint8Array.from(atob(rows.map(r=>r.payload).join('')),c=>c.charCodeAt(0));const snapshot=await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).json();const latest=await db.prepare('SELECT revision,parts FROM cedi_head WHERE id=1').first();if(latest?.revision===head.revision)return {revision:head.revision,snapshot};}throw Error('La facturación cambió durante la consulta. Intente otra vez.');}
 async function closingTables(db){await db.prepare('CREATE TABLE IF NOT EXISTS pos_closings(id TEXT PRIMARY KEY,day TEXT NOT NULL,user_key TEXT NOT NULL,warehouse TEXT NOT NULL,box TEXT NOT NULL,author TEXT NOT NULL,created_at INTEGER NOT NULL,payload TEXT NOT NULL)').run();await db.prepare('CREATE TABLE IF NOT EXISTS pos_closing_items(kind TEXT NOT NULL,record_id TEXT NOT NULL,closing_id TEXT NOT NULL,PRIMARY KEY(kind,record_id))').run();}
 function closingFilter(documents,filter){return documents.filter(r=>r.day>=filter.from&&r.day<=filter.to&&(!filter.user||filter.user==='all'||r.userKey===filter.user)&&(!filter.warehouse||filter.warehouse==='all'||r.warehouse===filter.warehouse)&&(!filter.box||filter.box==='all'||r.box===filter.box));}
@@ -3271,13 +3516,13 @@ function validLotText(value,max=100){return typeof value==='string'&&value.trim(
 function validateInvoiceLots(bill){
  for(const line of bill.lines){
   if(line.lot!==undefined&&(typeof line.lot!=='string'||line.lot.length>100))return false;
-  if(line.lot&&(!validLotText(line.lot)||!validLotText(line.productKey,200)||!validLotText(bill.header.bodega)||!(line.units>0)))return false;
+  if(line.lot&&(!validLotText(line.lot)||!validLotText(line.productKey,200)||!validLotText(bill.header.bodega)||!(bill.documentKind==='return'?line.units<0:line.units>0)))return false;
  }
  return true;
 }
 async function lotRecords(db){
- await lotTables(db);
- const sales=await db.prepare("SELECT json_extract(j.value,'$.productKey') AS productKey, json_extract(i.payload,'$.header.bodega') AS warehouse, json_extract(j.value,'$.lot') AS lot, MAX(json_extract(j.value,'$.code')) AS code, MAX(json_extract(j.value,'$.name')) AS name, SUM(json_extract(j.value,'$.units')) AS quantity FROM internal_invoices i, json_each(i.payload,'$.lines') j WHERE COALESCE(json_extract(j.value,'$.lot'),'')<>'' GROUP BY productKey,warehouse,lot").all();
+ await lotTables(db);await internalDocumentTables(db);
+ const sales=await db.prepare("SELECT json_extract(j.value,'$.productKey') AS productKey, json_extract(i.payload,'$.header.bodega') AS warehouse, json_extract(j.value,'$.lot') AS lot, MAX(json_extract(j.value,'$.code')) AS code, MAX(json_extract(j.value,'$.name')) AS name, SUM(json_extract(j.value,'$.units')) AS quantity FROM (SELECT payload FROM internal_invoices UNION ALL SELECT payload FROM internal_returns) i, json_each(i.payload,'$.lines') j WHERE COALESCE(json_extract(j.value,'$.lot'),'')<>'' GROUP BY productKey,warehouse,lot").all();
  const adjustments=await db.prepare("SELECT json_extract(j.value,'$.productKey') AS productKey,json_extract(j.value,'$.warehouse') AS warehouse,json_extract(j.value,'$.lot') AS lot,MAX(json_extract(j.value,'$.code')) AS code,MAX(json_extract(j.value,'$.name')) AS name,SUM(json_extract(j.value,'$.delta')) AS quantity FROM lot_movements m,json_each(m.payload,'$.entries') j GROUP BY productKey,warehouse,lot").all();
  const history=await db.prepare('SELECT id,payload,author,created_at FROM lot_movements ORDER BY created_at DESC,rowid DESC LIMIT 200').all();
  return {sales:sales.results,adjustments:adjustments.results,history:history.results.map(row=>({...JSON.parse(row.payload),author:row.author,date:row.created_at}))};
@@ -3449,6 +3694,632 @@ async function accountBlock(db,email){
 function mayBlock(env,email){
   return email===masterEmail||(env.USER_ADMIN_EMAILS||'').split(',').some(value=>value.trim().toLowerCase()===email);
 }
+// whatsapp-server-start
+// Shared by Contactos and the sender; storage keys remain telefono / telefono2.
+const whatsappKinds={
+ 'internal-invoice':'Facturas internas','internal-return':'Devoluciones internas',
+ 'cxc-receipt':'Recibos CXC','cxp-payment':'Pagos CXP','cash-out':'Control de salidas',
+ 'purchase':'Compras','purchase-return':'Devoluciones de compras',
+ 'note-client-credit':'Notas de crédito · Clientes','note-client-debit':'Notas de débito · Clientes',
+ 'note-supplier-credit':'Notas de crédito · Proveedores','note-supplier-debit':'Notas de débito · Proveedores'
+};
+function whatsappMobiles(value){
+ const parts=String(value||'').split(/[;,.\r\n]+/).map(v=>v.trim()).filter(Boolean),phones=[],display=[],invalid=[];
+ for(const part of parts){
+  const compact=part.replace(/[\s()-]/g,'');let phone='';
+  if(/^\d{8}$/.test(compact))phone='+506'+compact;
+  else if(/^\+506\d{8}$/.test(compact)||/^506\d{8}$/.test(compact))phone='+'+compact.replace(/^\+/,'');
+  else if(/^\+[1-9]\d{8,14}$/.test(compact)&&!compact.startsWith('+506'))phone=compact;
+  if(!phone){invalid.push(part);display.push(part);continue;}
+  if(!phones.includes(phone)){phones.push(phone);display.push(phone.startsWith('+506')?phone.slice(4):phone);}
+ }
+ if(parts.length>10)invalid.push('Máximo diez celulares');
+ return {phones,display:display.join('; '),invalid};
+}
+
+async function projectWhatsappSnapshot(stream){
+ const stack=[];let root,done=false,mode='',raw='',keep=false,unicode=0,escaped=false;
+ const fail=()=>{throw Error('No se pudo leer el catálogo del artículo.');};
+ function slot(){
+  const parent=stack.at(-1);if(!parent){if(done)fail();return {keep:true,role:'snapshot'};}
+  if(parent.type==='object'&&parent.state!=='value'||parent.type==='array'&&!['first','value'].includes(parent.state))fail();
+  let retain=parent.keep;
+  if(parent.role==='snapshot')retain=retain&&['contactsState','companyHeader','purchases','cashOutEntries','cxpState'].includes(parent.key);
+  if(parent.type==='object'&&['xmlDocument','originalXml','xml','history','photo'].includes(parent.key))retain=false;
+  return {keep:retain,role:'field'};
+ }
+ function finish(value,info){
+  const parent=stack.at(-1);if(!parent){root=value;done=true;return;}
+  if(parent.type==='object'){if(info.keep)parent.value[parent.key]=value;parent.state='comma';}
+  else{if(info.keep){parent.value.push(value);}parent.state='comma';}
+ }
+ function token(type,text){
+  const top=stack.at(-1);
+  if(type==='string'&&top?.type==='object'&&['first','key'].includes(top.state)){
+   top.key=JSON.parse(text);top.state='colon';return;
+  }
+  if(type===':'){if(top?.type!=='object'||top.state!=='colon')fail();top.state='value';return;}
+  if(type===','){if(!top||top.state!=='comma')fail();top.state=top.type==='object'?'key':'value';return;}
+  if(type==='}'||type===']'){
+   if(!top||top.type!==(type==='}'?'object':'array')||!['first','comma'].includes(top.state))fail();
+   stack.pop();finish(top.value,top);return;
+  }
+  const info=slot();
+  if(type==='{'||type==='['){
+   if(info.keep&&(info.role==='snapshot'||info.role==='article'||info.role==='details')&&type!=='{')fail();
+   if(info.keep&&info.role==='articles'&&type!=='[')fail();
+   if(stack.length>=128)fail();
+   stack.push({...info,type:type==='{'?'object':'array',state:'first',value:info.keep?(type==='{'?Object.create(null):[]):undefined});return;
+  }
+  if(info.keep&&['snapshot','articles','article','details'].includes(info.role)&&!(type==='literal'&&text==='null'&&['articles','details'].includes(info.role)))fail();
+  finish(info.keep?JSON.parse(text):undefined,info);
+ }
+ const reader=stream.pipeThrough(new TextDecoderStream('utf-8',{fatal:true})).getReader();
+ try{
+  while(true){
+   const next=await reader.read();if(next.done)break;
+   const text=next.value;let i=0;
+   while(i<text.length){
+    if(mode==='string'){
+     if(unicode){const c=text[i++];if(!/[0-9a-f]/i.test(c))fail();if(keep)raw+=c;unicode--;continue;}
+     if(escaped){const c=text[i++];if(!'"\\/bfnrtu'.includes(c))fail();if(keep)raw+=c;escaped=false;if(c==='u')unicode=4;continue;}
+     const special=/["\\\u0000-\u001f]/g;special.lastIndex=i;const match=special.exec(text),end=match?match.index:text.length;
+     if(keep){raw+=text.slice(i,end);if(raw.length>8*1024*1024)fail();}i=end;if(!match)continue;
+     const c=text[i++];if(keep)raw+=c;
+     if(c==='\\'){escaped=true;continue;}
+     if(c!=='"')fail();token('string',raw);mode='';raw='';continue;
+    }
+    if(mode==='literal'){
+     const delimiter=/[\s{}\[\],:"]/g;delimiter.lastIndex=i;const match=delimiter.exec(text),end=match?match.index:text.length;
+     raw+=text.slice(i,end);i=end;if(raw.length>1024)fail();if(!match)continue;
+     if(!/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(raw))fail();token('literal',raw);raw='';mode='';continue;
+    }
+    const c=text[i++];if(/[ \r\n\t]/.test(c))continue;
+    if(c==='"'){
+     const top=stack.at(-1);keep=top?.type==='object'&&['first','key'].includes(top.state)?true:slot().keep;
+     mode='string';raw=keep?'"':'';continue;
+    }
+    if('{}[],:'.includes(c)){token(c);continue;}
+    if(!/[tfn\d-]/.test(c))fail();mode='literal';raw=c;
+   }
+  }
+  if(mode==='literal'){if(!/^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)$/.test(raw))fail();token('literal',raw);mode='';}
+  if(mode||stack.length||!done)fail();return root;
+ }finally{await reader.cancel().catch(()=>{});reader.releaseLock();}
+}
+
+// This outbox only reads confirmed documents. It never posts financial or inventory movements.
+async function whatsappTables(db){
+ await db.batch([
+  db.prepare("CREATE TABLE IF NOT EXISTS whatsapp_settings(id INTEGER PRIMARY KEY,enabled INTEGER NOT NULL DEFAULT 0,paused INTEGER NOT NULL DEFAULT 0,types TEXT NOT NULL DEFAULT '{}',version INTEGER NOT NULL DEFAULT 0,connection TEXT NOT NULL DEFAULT 'unconfigured',last_check INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',updated_by TEXT NOT NULL DEFAULT '')"),
+  db.prepare("CREATE TABLE IF NOT EXISTS whatsapp_events(id TEXT PRIMARY KEY,kind TEXT NOT NULL,document TEXT NOT NULL,version TEXT NOT NULL,payload TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'ready',author TEXT NOT NULL,created_at INTEGER NOT NULL,UNIQUE(kind,document,version))"),
+  db.prepare("CREATE TABLE IF NOT EXISTS whatsapp_jobs(id TEXT PRIMARY KEY,event TEXT NOT NULL,to_phone TEXT NOT NULL,state TEXT NOT NULL,attempt TEXT,attempts INTEGER NOT NULL DEFAULT 0,due INTEGER NOT NULL DEFAULT 0,provider_id TEXT,device TEXT,lease_until INTEGER NOT NULL DEFAULT 0,updated_at INTEGER NOT NULL,created_at INTEGER NOT NULL,error TEXT NOT NULL DEFAULT '',UNIQUE(event,to_phone))"),
+  db.prepare("CREATE TABLE IF NOT EXISTS whatsapp_device(id INTEGER PRIMARY KEY,token_hash TEXT NOT NULL,name TEXT NOT NULL,installation TEXT,last_seen INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL DEFAULT 'disconnected',qr TEXT,qr_expires INTEGER NOT NULL DEFAULT 0)"),
+  db.prepare('CREATE INDEX IF NOT EXISTS whatsapp_jobs_pending ON whatsapp_jobs(state,due)'),
+  db.prepare('CREATE TABLE IF NOT EXISTS whatsapp_audit(seq INTEGER PRIMARY KEY AUTOINCREMENT,job TEXT NOT NULL,action TEXT NOT NULL,author TEXT NOT NULL,created_at INTEGER NOT NULL)'),
+  db.prepare('INSERT OR IGNORE INTO whatsapp_settings(id) VALUES(1)')
+ ]);
+}
+async function whatsappConfiguration(db){
+ if(!await db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='whatsapp_settings'").first())return null;
+ return db.prepare('SELECT * FROM whatsapp_settings WHERE id=1').first();
+}
+const whatsappTypeEnabled=(c,k)=>Boolean(c?.enabled&&JSON.parse(c.types||'{}')[k]);
+function whatsappContact(snapshot,kind,d){
+ const records=snapshot.contactsState?.records||[];
+ const id=kind.startsWith('internal-')?d.header?.clientId:kind==='cxc-receipt'?d.clientId:kind==='cxp-payment'?d.supplier:kind.startsWith('note-')?d.party:kind==='cash-out'?d.supplierId||d.contactId:d.supplier?.id;
+ let contact=records.find(c=>String(c.id)===String(id));
+ if(!contact&&kind==='cash-out'&&d.identification){const clean=v=>String(v||'').replace(/[\s-]/g,'');const matches=records.filter(c=>clean(c.cedula)===clean(d.identification));if(matches.length===1)contact=matches[0];}
+ return contact?{id:String(contact.id),name:contact.name||'',mobile:(contact.fields||[]).find(f=>f[0]==='telefono')?.[1]||'',active:contact.active!==false&&!contact.deleted}: {id:String(id||''),name:d.clientName||d.contactName||d.supplier?.name||d.partyName||'',mobile:'',active:false};
+}
+const whatsappAnnulled=d=>d?.state==='Anulado'||d?.status==='annulled';
+function whatsappNoteKind(d){return 'note-'+(d.type==='cliente'?'client':'supplier')+'-'+(d.noteType==='credito'?'credit':'debit');}
+function whatsappPayload(kind,d,snapshot){
+ const document=structuredClone(d);delete document.history;delete document.xmlDocument;delete document.originalXml;
+ if(kind==='cxp-payment')document.cashOutNumber=snapshot.cashOutEntries?.find(e=>e.id===d.sourceCashOutId)?.sequence||'';
+ if(kind==='cxp-payment')document.invoiceReferences=Object.entries(d.allocations||{}).map(([id,amount])=>({number:(snapshot.purchases||[]).find(p=>p.id===id)?.invoice||id,amount}));
+ return {document,contact:whatsappContact(snapshot,kind,d),companyHeader:snapshot.companyHeader||{}};
+}
+function whatsappCancelWrites(db,kind,id,version,guard,bindings){
+ // A modified/annulled document supersedes only messages not submitted to WhatsApp.
+ return [db.prepare("UPDATE whatsapp_jobs SET state='cancelled',error='Documento modificado o anulado antes del envío.',updated_at=? WHERE state IN ('pending','paused','failed','blocked','leased') AND event IN (SELECT id FROM whatsapp_events WHERE kind=? AND document=? AND version<>?) AND ("+guard+')').bind(Date.now(),kind,id,version,...bindings),db.prepare("UPDATE whatsapp_events SET state='cancelled' WHERE kind=? AND document=? AND version<>? AND state='ready' AND ("+guard+')').bind(kind,id,version,...bindings)];
+}
+async function whatsappSnapshotWrites(db,base,stage,count,ops,revision,internal){
+ const config=await whatsappConfiguration(db);if(!config)return [];
+ if(!Array.isArray(ops)||ops.length>8||ops.some(o=>!o||!['purchase','cash-out','cxp-payment'].includes(o.kind)||typeof o.id!=='string'||o.id.length>200))throw Error('Referencia de documento para WhatsApp inválida.');
+ if(!ops.length&&!internal)return [];
+ if(!config.enabled&&!await db.prepare("SELECT 1 FROM whatsapp_events WHERE state IN ('ready','expanded') LIMIT 1").first())return [];
+ const snapshot=await projectWhatsappSnapshot(boxSnapshotStream(db,base,count,stage));
+ const entries=ops.map(o=>({kind:o.kind,document:(o.kind==='purchase'?snapshot.purchases:o.kind==='cash-out'?snapshot.cashOutEntries:snapshot.cxpState?.payments)?.find(d=>d.id===o.id)}));
+ if(internal)entries.push({kind:internal.documentKind==='return'?'internal-return':'internal-invoice',document:internal});
+ // Include the linked cash-out copy only when its own document switch is enabled.
+ for(const {kind,document:d}of [...entries])if(d&&['purchase','cxp-payment'].includes(kind)){const cash=snapshot.cashOutEntries?.find(e=>kind==='purchase'?e.sourcePurchaseId===d.id:e.cxpPaymentId===d.id);if(cash&&!entries.some(e=>e.kind==='cash-out'&&e.document?.id===cash.id))entries.push({kind:'cash-out',document:cash});}
+ const writes=[],guard='EXISTS(SELECT 1 FROM cedi_head WHERE id=1 AND revision=?)';
+ for(let {kind,document:d}of entries){
+  if(!d)throw Error('El documento de WhatsApp no corresponde al guardado.');
+  if(kind==='purchase'&&d.documentKind==='return')kind='purchase-return';
+  const id=String(d.id||d.number),payload=whatsappPayload(kind,d,snapshot),version=await authDigest(JSON.stringify(d)),event=await authDigest(kind+'\n'+id+'\n'+version);
+  writes.push(...whatsappCancelWrites(db,kind,id,version,guard,[revision]));
+  if(whatsappAnnulled(d)||!whatsappTypeEnabled(config,kind))continue;
+  writes.push(db.prepare('INSERT OR IGNORE INTO whatsapp_events(id,kind,document,version,payload,author,created_at) SELECT ?,?,?,?,?,?,? WHERE '+guard).bind(event,kind,id,version,JSON.stringify(payload),d.user||'Documento confirmado',Date.now(),revision));
+ }
+ return writes;
+}
+async function whatsappSqlDocumentWrites(db,kind,table,operation,d,snapshot,email){
+ const config=await whatsappConfiguration(db);if(!config)return [];
+ if(!['commercial_notes','cxc_receipts'].includes(table))throw Error('Origen inválido.');
+ const where='last_operation=?',guard='EXISTS(SELECT 1 FROM '+table+' WHERE '+where+')',id=d.id||'';
+ const writes=[db.prepare("UPDATE whatsapp_jobs SET state='cancelled',error='Documento modificado o anulado antes del envío.',updated_at=? WHERE state IN ('pending','paused','failed','blocked','leased') AND event IN (SELECT e.id FROM whatsapp_events e JOIN "+table+" d ON e.document=d.id WHERE e.kind=? AND e.version<>CAST(d.version AS TEXT) AND d.last_operation=?)").bind(Date.now(),kind,operation),db.prepare("UPDATE whatsapp_events SET state='cancelled' WHERE state='ready' AND kind=? AND document IN (SELECT id FROM "+table+' WHERE last_operation=?) AND version<>(SELECT CAST(version AS TEXT) FROM '+table+' WHERE last_operation=?)').bind(kind,operation,operation)];
+ if(!whatsappAnnulled(d)&&whatsappTypeEnabled(config,kind))writes.push(db.prepare("INSERT OR IGNORE INTO whatsapp_events(id,kind,document,version,payload,author,created_at) SELECT ?||':'||id||':'||version,?,id,CAST(version AS TEXT),json_object('document',json_set(payload,'$.id',id,'$.number',id,'$.version',version),'contact',json(?),'companyHeader',json(?)),?,? FROM "+table+' WHERE '+where).bind(kind,kind,JSON.stringify(whatsappContact(snapshot,kind,d)),JSON.stringify(snapshot.companyHeader||{}),email,Date.now(),operation));
+ return writes;
+}
+function whatsappPresentation(kind,p){
+ const d=p.document,snapshot={companyHeader:p.companyHeader},number=String(d.number||d.sequence||d.id);
+ if(['internal-invoice','internal-return','cxc-receipt','purchase','purchase-return'].includes(kind))return documentMailPresentation(kind==='purchase-return'?'purchase':kind,d,snapshot);
+ const company=p.companyHeader||{},currency=cxcCurrency(d.currency),money=n=>new Intl.NumberFormat('es-CR',{style:'currency',currency}).format(n/100).replace(/₡/g,'CRC '),title=kind==='cxp-payment'?'Pago CXP':kind==='cash-out'?'Control de salidas':(d.noteType==='credito'?'Nota de crédito interna':'Nota de débito interna');
+ const lines=[company.tradeName||company.legalName||'POS 365',company.legalName||'', 'Cédula: '+(company.legalId||''),company.address||'',company.phone||'',company.email||'','',title+' '+number];
+ const put=(label,value)=>{if(value!==undefined&&value!==null&&value!=='')lines.push(label+': '+value);};
+ put('Contacto',p.contact.name);put('Fecha',d.date||d.paymentDate);put('Estado',d.state||d.status);put('Bodega',d.warehouse);put('Moneda',currency);put('Referencia',d.reference||d.document);put('Comentario',d.comment);
+ if(kind.startsWith('note-')){put('Tipo',d.noteType==='credito'?'N. CRÉDITO':'N. DÉBITO');put('Destinatario',d.type==='cliente'?'Cliente':'Proveedor');put('Factura vinculada',d.invoiceNumber);put('Motivo',d.reason);put('Plazo',d.term+' días');put('Vencimiento',new Date(Date.parse(d.date)+d.term*86400000).toISOString().slice(0,10));put('Tipo de cambio',d.rate);put('Subtotal',money(d.subtotal));put('Impuesto',money(d.tax));put('Otros cargos',money(d.other));put('Total',money(d.subtotal+d.tax+d.other));}
+ else if(kind==='cxp-payment'){lines.push('','Facturas abonadas');for(const a of d.invoiceReferences||[])lines.push(a.number+' · Abono: '+money(Math.round(a.amount*100)));put('Total',money(Math.round(d.cash*100)));put('Salida vinculada',d.cashOutNumber);}
+ else {put('Cédula',d.identification);put('Tipo de salida',d.exitType);put('Rubro',d.rubro);put('Monto',money(d.amountCents));put('Compra vinculada',d.purchaseSequence);put('Abono CXP',d.cxpPaymentId);}
+ put('Usuario',d.user||d.userName);put('Procesado',d.processedAt||d.updatedAt||d.createdAt);
+ return {title,number,lines,filename:'POS365-'+kind+'-'+number.replace(/[^A-Za-z0-9_-]/g,'_')+'.pdf'};
+}
+async function whatsappExpand(db){
+ const events=(await db.prepare("SELECT * FROM whatsapp_events WHERE state='ready' ORDER BY created_at LIMIT 12").all()).results;
+ for(const e of events){const p=JSON.parse(e.payload),list=whatsappMobiles(p.contact?.mobile);const error=!p.contact?.active?'El contacto no existe o está inactivo.':!list.phones.length?'El contacto no tiene Celular.':list.invalid.length?'Revise los celulares de Contactos. Hay un número incompleto o inválido.':'';
+  const phones=error?['']:list.phones,now=Date.now(),writes=[];
+  for(const phone of phones){const id=await authDigest(e.id+'\n'+phone);writes.push(db.prepare("INSERT OR IGNORE INTO whatsapp_jobs(id,event,to_phone,state,created_at,updated_at,error) SELECT ?,?,?,?,?,?,? WHERE EXISTS(SELECT 1 FROM whatsapp_events WHERE id=? AND state='ready')").bind(id,e.id,phone,error?'blocked':'pending',now,now,error,e.id));}
+  writes.push(db.prepare("UPDATE whatsapp_events SET state='expanded' WHERE id=? AND state='ready'").bind(e.id));await db.batch(writes);
+ }
+}
+async function whatsappSnapshot(db){
+ const head=await db.prepare('SELECT revision,parts FROM cedi_head WHERE id=1').first();if(!head?.parts)return {};
+ const snapshot=await projectWhatsappSnapshot(boxSnapshotStream(db,head.revision,head.parts));
+ if((await db.prepare('SELECT revision FROM cedi_head WHERE id=1').first())?.revision!==head.revision)throw Error('Los contactos cambiaron. Actualice la consulta.');return snapshot;
+}
+async function whatsappAudit(db,id,action,author){await db.prepare('INSERT INTO whatsapp_audit(job,action,author,created_at) VALUES(?,?,?,?)').bind(id,action,author,Date.now()).run();}
+async function whatsappHousekeeping(db){
+ await whatsappExpand(db);
+ await db.batch([
+  db.prepare("UPDATE whatsapp_jobs SET state='pending',attempt=NULL,device=NULL,lease_until=0 WHERE state='leased' AND lease_until<?").bind(Date.now()),
+  db.prepare("UPDATE whatsapp_jobs SET state='uncertain',error='El servicio no confirmó el envío. Se conserva para revisar, sin repetirlo.',updated_at=? WHERE state='sending' AND updated_at<?").bind(Date.now(),Date.now()-180000)
+ ]);
+}
+async function manageWhatsapp(request,env,email){
+ const db=env.DB,url=new URL(request.url);await whatsappTables(db);const config=await whatsappConfiguration(db),master=email===masterEmail,device=await db.prepare('SELECT name,last_seen,state,qr,qr_expires FROM whatsapp_device WHERE id=1').first();
+ const publicConfig=()=>({configured:!!device,deviceName:device?.name||'',enabled:!!config.enabled,paused:!!config.paused,types:JSON.parse(config.types),version:config.version,connection:!device?'unconfigured':device.last_seen<Date.now()-60000?'offline':device.state,lastCheck:device?.last_seen||0,mayConfigure:master});
+ if(request.method==='GET'){
+  if(url.searchParams.get('view')==='contacts'){const snapshot=await whatsappSnapshot(db);return json({contacts:(snapshot.contactsState?.records||[]).filter(c=>commercialNoteContact(c,'cliente')).map(c=>({id:String(c.id),name:c.name,code:c.code,phones:whatsappMobiles((c.fields||[]).find(f=>f[0]==='telefono')?.[1]||'')}))});}
+  if(url.searchParams.get('view')==='audit')return json({history:(await db.prepare('SELECT action,author,created_at FROM whatsapp_audit WHERE job=? ORDER BY seq DESC LIMIT 100').bind(url.searchParams.get('id')||'').all()).results});
+  await whatsappHousekeeping(db);
+  const state=url.searchParams.get('state')||'',q=String(url.searchParams.get('q')||'').slice(0,200);
+  const rows=(await db.prepare("SELECT j.rowid cursor,j.id,j.state,j.to_phone,j.attempts,j.updated_at,j.created_at,j.error,e.kind,e.document,e.version,json_extract(e.payload,'$.contact.name') contact,json_extract(e.payload,'$.document.number') number,json_extract(e.payload,'$.document.sequence') sequence FROM whatsapp_jobs j JOIN whatsapp_events e ON e.id=j.event WHERE (?='' OR j.state=?) AND (?='' OR instr(lower(e.document||' '||e.payload),lower(?))>0) AND j.rowid<? ORDER BY j.rowid DESC LIMIT 101").bind(state,state,q,q,Number(url.searchParams.get('cursor'))||Number.MAX_SAFE_INTEGER).all()).results;
+  const counts=(await db.prepare('SELECT state,COUNT(*) count FROM whatsapp_jobs GROUP BY state').all()).results;
+  return json({config:publicConfig(),jobs:rows.slice(0,100),counts,next:rows.length>100?rows[99].cursor:null});
+ }
+ if(request.method!=='POST'||request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
+ const body=await request.json().catch(()=>null);if(!body)return json({error:'Solicitud inválida.'},400);
+ if(body.action==='settings'){
+  if(!master)return json({error:'Solo la cuenta máster puede configurar WhatsApp.'},403);
+  if(typeof body.enabled!=='boolean'||typeof body.paused!=='boolean'||!body.types||Object.keys(body.types).some(k=>!whatsappKinds[k]||typeof body.types[k]!=='boolean')||!Number.isSafeInteger(body.version))return json({error:'Revise los tipos de documento y la configuración.'},400);
+  const result=await db.prepare('UPDATE whatsapp_settings SET enabled=?,paused=?,types=?,version=version+1,updated_by=? WHERE id=1 AND version=?').bind(Number(body.enabled),Number(body.paused),JSON.stringify(body.types),email,body.version).run();if(!result.meta.changes)return json({error:'Otro usuario cambió la configuración. Actualice antes de guardar.'},409);
+  await whatsappAudit(db,'settings','Configuración actualizada',email);return json({ok:true});
+ }
+ if(body.action==='pair'){
+  if(!master||body.confirm!==true)return json({error:'Se requiere la cuenta máster para configurar el servicio alojado.'},403);
+  const name=String(body.name||'WhatsApp de POS 365').trim().slice(0,80);if(!name)return json({error:'Ingrese el nombre del servicio.'},400);
+  if(await db.prepare("SELECT 1 FROM whatsapp_jobs WHERE state IN ('leased','sending','uncertain','accepted') LIMIT 1").first())return json({error:'Revise los envíos en curso o sin confirmación antes de reemplazar el servicio.'},409);
+  const token=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
+  await db.prepare("INSERT INTO whatsapp_device(id,token_hash,name) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET token_hash=excluded.token_hash,name=excluded.name,installation=NULL,last_seen=0,state='disconnected',qr=NULL,qr_expires=0").bind(await authDigest(token),name).run();
+  await whatsappAudit(db,'device','Nueva clave de conexión del servidor',email);return json({token,server:url.origin,name});
+ }
+ if(body.action==='connection')return json(publicConfig());
+ if(body.action==='qr'){if(!master)return json({error:'Solo la cuenta máster puede vincular WhatsApp.'},403);if(!device||device.qr_expires<=Date.now()||!device.qr)return json({error:'El servicio alojado todavía no tiene un QR disponible. Consulte la conexión y vuelva a intentarlo.'},409);return json({qr:device.qr,expires:device.qr_expires});}
+ if(['process','check'].includes(body.action)){await whatsappHousekeeping(db);return json({ok:true,connection:publicConfig().connection});}
+ if(body.action==='test'){
+  if(!master)return json({error:'Solo la cuenta máster puede enviar pruebas.'},403);
+  if(!config.enabled||config.paused)return json({error:'Active WhatsApp y reanude la cola antes de enviar la prueba.'},409);
+  if(!/^[a-f0-9-]{36}$/i.test(body.operation||''))return json({error:'Prueba inválida.'},400);
+  const snapshot=await whatsappSnapshot(db),contact=(snapshot.contactsState?.records||[]).find(c=>String(c.id)===body.contactId&&commercialNoteContact(c,'cliente'));if(!contact)return json({error:'Seleccione un cliente activo de Contactos.'},400);
+  const p={document:{id:'Prueba',number:'Prueba'},contact:whatsappContact(snapshot,'cxc-receipt',{clientId:contact.id}),companyHeader:snapshot.companyHeader};const mobiles=whatsappMobiles(p.contact.mobile);if(!mobiles.phones.length||mobiles.invalid.length)return json({error:'Revise Celular en Contactos antes de enviar la prueba.'},400);
+  const id='test:'+email+':'+body.operation;await db.prepare("INSERT OR IGNORE INTO whatsapp_events(id,kind,document,version,payload,author,created_at) VALUES(?,'test','Prueba',?,?,?,?)").bind(id,body.operation,JSON.stringify(p),email,Date.now()).run();await whatsappExpand(db);await whatsappAudit(db,id,'Prueba solicitada',email);return json({ok:true});
+ }
+ if(!['pause','resume','retry','cancel','clear','pdf'].includes(body.action))return json({error:'Acción inválida.'},400);
+ if(body.action==='clear'){
+  if(!master||body.confirm!==true)return json({error:'Confirme la limpieza con la cuenta máster.'},403);
+  await db.batch([db.prepare("INSERT INTO whatsapp_audit(job,action,author,created_at) SELECT id,'Pendiente cancelado al limpiar cola',?,? FROM whatsapp_jobs WHERE state IN ('pending','paused','failed','blocked','leased')").bind(email,Date.now()),db.prepare("UPDATE whatsapp_jobs SET state='cancelled',error='Cancelado al limpiar cola',updated_at=? WHERE state IN ('pending','paused','failed','blocked','leased')").bind(Date.now()),db.prepare("UPDATE whatsapp_events SET state='cancelled' WHERE state='ready'")]);return json({ok:true});
+ }
+ const j=await db.prepare('SELECT j.*,e.kind,e.payload FROM whatsapp_jobs j JOIN whatsapp_events e ON e.id=j.event WHERE j.id=?').bind(body.id||'').first();if(!j)return json({error:'No se encontró el envío.'},404);
+ if(body.action==='pdf'){if(j.kind==='test')return json({error:'La prueba es un mensaje de texto.'},400);const doc=whatsappPresentation(j.kind,JSON.parse(j.payload));return json({filename:doc.filename,pdf:documentMailBase64(documentMailPdf(doc.lines))});}
+ if(!master)return json({error:'Solo la cuenta máster puede administrar la cola.'},403);
+ const actions={pause:{from:['pending','leased'],to:'paused'},resume:{from:['paused'],to:'pending'},retry:{from:['failed','blocked'],to:'pending'},cancel:{from:['pending','paused','failed','blocked','leased'],to:'cancelled'}},action=actions[body.action];
+ if(!action.from.includes(j.state))return json({error:'Este envío ya está en curso o sin confirmación. Revise su estado; no se repetirá automáticamente.'},409);
+ if(body.action==='retry'&&j.state==='blocked'){
+  const snapshot=await whatsappSnapshot(db),p=JSON.parse(j.payload),contact=(snapshot.contactsState?.records||[]).find(c=>String(c.id)===p.contact.id);if(!contact)return json({error:'Corrija el contacto antes de reintentar.'},400);p.contact={...p.contact,name:contact.name,mobile:(contact.fields||[]).find(f=>f[0]==='telefono')?.[1]||'',active:contact.active!==false&&!contact.deleted};const mobiles=whatsappMobiles(p.contact.mobile);if(!p.contact.active||!mobiles.phones.length||mobiles.invalid.length)return json({error:'Revise Celular y el estado de Contactos.'},400);
+  await db.batch([db.prepare("UPDATE whatsapp_events SET payload=?,state='ready' WHERE id=? AND EXISTS(SELECT 1 FROM whatsapp_jobs WHERE id=? AND state='blocked')").bind(JSON.stringify(p),j.event,j.id),db.prepare("UPDATE whatsapp_jobs SET state='cancelled',error='Celular corregido; se generó el envío válido.',updated_at=? WHERE id=? AND state='blocked'").bind(Date.now(),j.id)]);await whatsappExpand(db);
+ }else await db.prepare('UPDATE whatsapp_jobs SET state=?,due=0,updated_at=?,error=? WHERE id=? AND state=?').bind(action.to,Date.now(),body.action==='cancel'?'Cancelado por el usuario.':'',j.id,j.state).run();
+ await whatsappAudit(db,j.id,body.action,email);return json({ok:true});
+}
+// The hosted sender has a restricted credential: it can only claim queued documents and report delivery.
+// It cannot create, change, delete or pay any business document.
+async function whatsappDeviceRequest(request,env){
+ if(request.method!=='POST'||request.headers.get('Content-Type')!=='application/json')return json({},403);
+ const token=(request.headers.get('Authorization')||'').replace(/^Bearer /,'');if(!/^[a-f0-9]{64}$/.test(token))return json({},403);
+ const db=env.DB;if(!await whatsappConfiguration(db))return json({},403);
+ const device=await db.prepare('SELECT * FROM whatsapp_device WHERE id=1 AND token_hash=?').bind(await authDigest(token)).first();if(!device)return json({},403);
+ const body=await request.json().catch(()=>null);if(!body||! /^[a-f0-9-]{36}$/i.test(body.installation||''))return json({},400);
+ await db.prepare('UPDATE whatsapp_device SET installation=? WHERE id=1 AND installation IS NULL AND token_hash=?').bind(body.installation,device.token_hash).run();
+ if((await db.prepare('SELECT installation FROM whatsapp_device WHERE id=1').first())?.installation!==body.installation)return json({error:'Esta clave ya está vinculada a otra instalación.'},409);
+ const config=await whatsappConfiguration(db);
+ if(body.action==='heartbeat'){
+  if(!['ready','qr','connecting','disconnected','auth-failed'].includes(body.state)||body.qr&&(!/^data:image\/png;base64,[A-Za-z0-9+/]+=*$/.test(body.qr)||body.qr.length>300000))return json({},400);
+  await db.prepare('UPDATE whatsapp_device SET state=?,last_seen=?,qr=?,qr_expires=? WHERE id=1 AND token_hash=? AND installation=?').bind(body.state,Date.now(),body.state==='qr'?body.qr||null:null,body.state==='qr'&&body.qr?Date.now()+Math.min(Math.max(Number(body.qrTtl)||0,0),40000):0,device.token_hash,body.installation).run();return json({ok:true,enabled:!!config.enabled,paused:!!config.paused});
+ }
+ if(body.action==='recover'){
+  // Restore delivery tracking after a diskless sender restarts; never returns documents or phones.
+  const after=typeof body.after==='string'&&body.after.length<=200?body.after:'';
+  const rows=(await db.prepare("SELECT id,attempt,state,provider_id FROM whatsapp_jobs WHERE device=? AND id>? AND state IN ('accepted','sent','uncertain') AND provider_id IS NOT NULL ORDER BY id LIMIT 100").bind(body.installation,after).all()).results;
+  return json({jobs:rows.map(j=>({id:j.id,attempt:j.attempt,state:j.state,messageId:j.provider_id})),next:rows.length===100?rows.at(-1).id:null});
+ }
+ if(body.action==='claim'){
+  await whatsappHousekeeping(db);if(!config.enabled||config.paused||device.state!=='ready'||device.last_seen<Date.now()-60000)return json({job:null});
+  const rows=(await db.prepare("SELECT j.*,e.kind,e.payload FROM whatsapp_jobs j JOIN whatsapp_events e ON e.id=j.event WHERE j.state='pending' AND j.due<=? AND e.state='expanded' ORDER BY j.created_at LIMIT 30").bind(Date.now()).all()).results;
+  for(const j of rows){if(j.kind!=='test'&&!whatsappTypeEnabled(config,j.kind))continue;
+   const p=JSON.parse(j.payload),doc=j.kind==='test'?null:whatsappPresentation(j.kind,p),pdf=doc?documentMailBase64(documentMailPdf(doc.lines)):null;
+   if(pdf&&pdf.length>10000000){await db.prepare("UPDATE whatsapp_jobs SET state='failed',error='El PDF excede el tamaño permitido.',updated_at=? WHERE id=? AND state='pending'").bind(Date.now(),j.id).run();continue;}
+   const attempt=crypto.randomUUID(),claimed=await db.prepare("UPDATE whatsapp_jobs SET state='leased',attempt=?,device=?,lease_until=?,updated_at=? WHERE id=? AND state='pending' AND EXISTS(SELECT 1 FROM whatsapp_settings WHERE id=1 AND enabled=1 AND paused=0 AND version=?)").bind(attempt,body.installation,Date.now()+60000,Date.now(),j.id,config.version).run();if(!claimed.meta.changes)continue;
+   return json({job:{id:j.id,attempt,to:j.to_phone,kind:j.kind,filename:doc?.filename,pdf,text:doc?doc.title+' '+doc.number+' · POS 365':'Prueba de envío WhatsApp — POS 365.'}});
+  }return json({job:null});
+ }
+ const job=await db.prepare('SELECT j.*,e.kind FROM whatsapp_jobs j JOIN whatsapp_events e ON e.id=j.event WHERE j.id=? AND j.attempt=? AND j.device=?').bind(body.id||'',body.attempt||'',body.installation).first();if(!job)return json({error:'El envío ya no está asignado a esta instalación.'},409);
+ if(body.action==='begin'){
+  if(job.state==='sending')return json({ok:true});
+  if(!config.enabled||config.paused||(job.kind!=='test'&&!whatsappTypeEnabled(config,job.kind)))return json({error:'El envío está pausado.'},409);
+  const result=await db.prepare("UPDATE whatsapp_jobs SET state='sending',attempts=attempts+1,updated_at=? WHERE id=? AND attempt=? AND device=? AND state='leased' AND lease_until>=?").bind(Date.now(),job.id,job.attempt,body.installation,Date.now()).run();return result.meta.changes?json({ok:true}):json({error:'El envío fue cancelado, pausado o reasignado.'},409);
+ }
+ if(body.action==='status')return json({state:job.state});
+ if(body.action==='report'){
+  const rank={sending:0,uncertain:1,failed:1,accepted:2,sent:3,delivered:4};
+  if(!['accepted','sent','delivered','uncertain','failed'].includes(body.state)||!['sending','uncertain','failed','accepted','sent','delivered'].includes(job.state))return json({},409);
+  if(body.state==='failed'&&job.state!=='sending'&&job.state!=='failed')return json({},409);
+  if((rank[job.state]||0)>(rank[body.state]||0))return json({ok:true});
+  const providerId=typeof body.messageId==='string'&&body.messageId.length<=250?body.messageId:job.provider_id;
+  const error=body.state==='uncertain'?'El envío no tiene confirmación. No se repetirá automáticamente.':body.state==='failed'?'El servicio confirmó que el documento no se envió. Revise el celular o la conexión.':'';
+  await db.prepare('UPDATE whatsapp_jobs SET state=?,provider_id=?,error=?,updated_at=? WHERE id=? AND attempt=? AND device=? AND state=?').bind(body.state,providerId,error,Date.now(),job.id,job.attempt,body.installation,job.state).run();return json({ok:true});
+ }
+ return json({},400);
+}
+
+// whatsapp-server-end
+// receipts-mail-server-start
+// Receipts are independent CXC documents. Original invoices are never rewritten.
+async function cxcReceiptTables(db){
+ await db.batch([
+  db.prepare('CREATE TABLE IF NOT EXISTS cxc_receipts(seq INTEGER PRIMARY KEY CHECK(seq BETWEEN 1 AND 9999999),id TEXT NOT NULL UNIQUE,version INTEGER NOT NULL,payload TEXT NOT NULL,last_operation TEXT NOT NULL UNIQUE)'),
+  db.prepare('CREATE TABLE IF NOT EXISTS cxc_receipt_history(id TEXT NOT NULL,version INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(id,version))'),
+  db.prepare('CREATE TABLE IF NOT EXISTS cxc_receipt_operations(id TEXT PRIMARY KEY,author TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL)'),
+  db.prepare('CREATE TABLE IF NOT EXISTS cxc_receipt_gate(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL,operation TEXT)'),
+  db.prepare('INSERT OR IGNORE INTO cxc_receipt_gate(id,revision) VALUES(1,0)')
+ ]);
+}
+const cxcCurrency=value=>['USD','Dólar'].includes(value)?'USD':'CRC';
+const cxcField=(c,name)=>c.fields?.find(f=>f[0]===name)?.[1]||'';
+const cxcReceiptRow=row=>({...JSON.parse(row.payload),id:row.id,number:row.id,version:row.version});
+async function cxcReceiptRecords(db){await cxcReceiptTables(db);return (await db.prepare('SELECT * FROM cxc_receipts ORDER BY seq DESC').all()).results.map(cxcReceiptRow);}
+async function cxcReceiptLedger(db){return (await cxcReceiptRecords(db)).map(r=>({note:r.id,account:'CXC',party:r.clientId,partyName:r.clientName,currency:r.currency,reference:r.reference||r.id,amount:r.state==='Anulado'?0:-r.amount,originalAmount:-r.amount,state:r.state,source:'Recibo CXC',date:r.date,user:r.user}));}
+async function cxcReceiptContext(db,exclude=''){
+ await cxcReceiptTables(db);await commercialNoteTables(db);
+ const gate=await db.prepare('SELECT revision FROM cxc_receipt_gate WHERE id=1').first();
+ const {snapshot,revision}=await readBoxSnapshot(db),receipts=await cxcReceiptRecords(db);
+ const contacts=(snapshot.contactsState?.records||[]).filter(c=>commercialNoteContact(c,'cliente'));
+ const clients=contacts.map(c=>({id:String(c.id),code:c.code||'',name:c.name||c.code||'',cedula:c.cedula||'',phone:cxcField(c,'telefono'),email:cxcField(c,'correo'),collector:cxcField(c,'cobrador')}));
+ const invoices=[],internal=await internalDocumentRecords(db);
+ for(const bill of internal){
+  if(bill.inventoryPostingVersion!==1||bill.header?.credito!=='Crédito'||bill.documentKind==='return'||bill.status==='annulled')continue;
+  const amount=bill.gross-bill.discount;if(!Number.isSafeInteger(amount)||amount<=0)continue;
+  const date=(bill.header.fecha||bill.recordedAt||'').slice(0,10),term=parseInt(bill.header.plazo||bill.header.diasCredito||'0',10)||0;
+  invoices.push({id:'internal:'+bill.number,number:bill.number,clientId:String(bill.header.clientId),currency:cxcCurrency(bill.header.moneda),date,due:cxcReceiptDate(date)?new Date(Date.parse(date)+term*86400000).toISOString().slice(0,10):'',warehouse:bill.header.bodega,original:amount,opening:amount,source:'Facturación interna'});
+ }
+ // Explicit imported balances are kept separate from newly posted internal invoices.
+ for(const contact of contacts){const seen=new Set();for(const b of contact.pendingInvoices||[]){
+  const key=String(b.id||b.account||'');if(!key||seen.has(key)||!Number.isSafeInteger(b.original)||!Number.isSafeInteger(b.balance)||b.balance<0)continue;seen.add(key);
+  if(invoices.some(i=>i.clientId===String(contact.id)&&i.number===String(b.account)))continue;
+  invoices.push({id:'legacy:'+contact.id+':'+key,number:String(b.account||key),clientId:String(contact.id),currency:cxcCurrency(b.currency),date:b.date||'',due:b.due||'',warehouse:b.warehouse||'',original:b.original,opening:b.balance,source:'Saldo registrado'});
+ }}
+ for(const bill of invoices){bill.paid=receipts.filter(r=>r.id!==exclude&&r.state==='Activa').reduce((sum,r)=>sum+(r.allocations||[]).filter(a=>a.invoice===bill.id).reduce((s,a)=>s+a.amount,0),0);bill.balance=bill.opening-bill.paid;}
+ const notes=(await db.prepare("SELECT party,currency,SUM(amount) amount FROM commercial_note_ledger WHERE account='CXC' GROUP BY party,currency").all()).results;
+ const balances=[];
+ for(const contact of contacts)for(const currency of ['CRC','USD']){
+  const legacy=invoices.filter(i=>i.clientId===String(contact.id)&&i.currency===currency&&i.source==='Saldo registrado');
+  const raw=currency==='CRC'?cxcField(contact,'saldoCliente'):cxcField(contact,'saldoClienteUSD');
+  const explicit=raw!==''&&Number.isFinite(Number(raw))?Math.round(Number(raw)*100):null;
+  const opening=explicit??legacy.reduce((s,i)=>s+i.opening,0);
+  const documents=internal.filter(b=>b.inventoryPostingVersion===1&&b.status!=='annulled'&&b.header?.credito==='Crédito'&&String(b.header.clientId)===String(contact.id)&&cxcCurrency(b.header.moneda)===currency).reduce((s,b)=>s+b.gross-b.discount,0);
+  const adjustment=notes.find(n=>n.party===String(contact.id)&&n.currency===currency)?.amount||0;
+  const paid=receipts.filter(r=>r.state==='Activa'&&r.clientId===String(contact.id)&&r.currency===currency).reduce((s,r)=>s+r.amount,0);
+  balances.push({clientId:String(contact.id),currency,openingKnown:explicit!==null||legacy.length>0,opening,documents,notes:adjustment,paid,balance:opening+documents+adjustment-paid});
+ }
+ return {snapshot,revision,gate:gate.revision,clients,invoices,receipts,balances};
+}
+function cxcReceiptDate(value){return typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)&&Number.isFinite(Date.parse(value))&&new Date(value).toISOString().slice(0,10)===value;}
+function cxcReceiptValidate(d){
+ const str=(v,max)=>typeof v==='string'&&v.length<=max;
+ if(!d||!str(d.clientId,200)||!d.clientId||!str(d.warehouse,200)||!d.warehouse||!cxcReceiptDate(d.date)||!['CRC','USD'].includes(d.currency)||!Number.isFinite(d.rate)||d.rate<=0||!['Abono','Adelanto'].includes(d.kind)||!['Efectivo','Cheque','Depósito','Transferencia','SINPE','Tarjeta'].includes(d.method)||!Number.isSafeInteger(d.amount)||d.amount<=0||d.amount>1000000000000||!str(d.reference,300)||!str(d.comment,4000)||!str(d.email,254)||!str(d.collector,200)||!Array.isArray(d.allocations)||d.allocations.length>200||d.allocations.some(a=>!str(a.invoice,450)||!Number.isSafeInteger(a.amount)||a.amount<=0)||new Set(d.allocations.map(a=>a.invoice)).size!==d.allocations.length)return 'Revise el cliente, la fecha, la moneda, el monto y las facturas.';
+ if(d.kind==='Abono'&&d.allocations.reduce((s,a)=>s+a.amount,0)!==d.amount)return 'El monto del abono debe coincidir con el total aplicado a las facturas.';
+ if(d.kind==='Adelanto'&&d.allocations.length)return 'Un adelanto se registra a favor del cliente, sin aplicar a facturas.';
+ if(d.email&&!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(d.email))return 'Revise el correo del cliente.';
+ return '';
+}
+async function manageCxcReceipts(request,env,email,claims){
+ const db=env.DB,url=new URL(request.url);await cxcReceiptTables(db);
+ if(request.method==='GET'){
+  if(url.searchParams.has('history'))return json({history:(await db.prepare('SELECT version,payload FROM cxc_receipt_history WHERE id=? ORDER BY version').bind(url.searchParams.get('history')).all()).results.map(r=>({...JSON.parse(r.payload),version:r.version}))});
+  const c=await cxcReceiptContext(db,url.searchParams.get('exclude')||'');
+  return json({clients:c.clients,invoices:c.invoices,balances:c.balances,records:c.receipts,user:claims.name||email,nextNumber:'R-'+String(c.receipts.reduce((n,r)=>Math.max(n,Number(r.id.slice(2))),0)+1).padStart(7,'0')});
+ }
+ if(request.method!=='POST'||request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
+ const body=await request.json().catch(()=>null);
+ if(!body||! /^[a-f0-9-]{36}$/i.test(body.operation||'')||!['inclusion','modificacion','exclusion'].includes(body.action))return json({error:'Operación de recibo inválida.'},400);
+ const encoded=JSON.stringify(body),seen=await db.prepare('SELECT * FROM cxc_receipt_operations WHERE id=?').bind(body.operation).first();
+ if(seen)return seen.author===email&&seen.request===encoded?json(JSON.parse(seen.response)):json({error:'Este intento ya corresponde a otro recibo. Consulte antes de repetir.'},409);
+ const old=body.action==='inclusion'?null:await db.prepare('SELECT * FROM cxc_receipts WHERE id=?').bind(body.id||'').first(),previous=old?cxcReceiptRow(old):null;
+ if(body.action!=='inclusion'&&(!previous||previous.version!==body.version||previous.state!=='Activa'))return json({error:'El recibo cambió o ya está anulado. Vuelva a consultarlo.'},409);
+ const source=body.action==='exclusion'?previous:body.receipt,error=cxcReceiptValidate(source);if(error)return json({error},400);
+ if(previous&&['clientId','currency'].some(k=>previous[k]!==source[k]))return json({error:'Para cambiar cliente o moneda, anule el recibo y registre uno nuevo.'},400);
+ const context=await cxcReceiptContext(db,previous?.id),client=context.clients.find(c=>c.id===source.clientId);
+ if(body.action!=='exclusion'&&!client)return json({error:'El cliente no existe o está inactivo.'},409);
+ const allocations=[];
+ if(body.action!=='exclusion')for(const item of source.allocations){
+  const bill=context.invoices.find(b=>b.id===item.invoice&&b.clientId===source.clientId&&b.currency===source.currency);
+  if(!bill||item.amount>bill.balance)return json({error:'Una factura cambió de saldo o no corresponde al cliente y moneda. Vuelva a revisar Facturas.'},409);
+  allocations.push({invoice:bill.id,number:bill.number,amount:item.amount,original:bill.original,balanceBefore:bill.balance,balanceAfter:bill.balance-item.amount});
+ }
+ const d=Object.fromEntries(['clientId','currency','warehouse','date','rate','kind','method','amount','reference','comment','email','collector'].map(k=>[k,source[k]])),now=new Date().toISOString();
+ Object.assign(d,{allocations:body.action==='exclusion'?previous.allocations:allocations,clientName:client?.name||previous.clientName,identification:client?.cedula||previous?.identification||'',state:body.action==='exclusion'?'Anulado':'Activa',createdAt:previous?.createdAt||now,createdBy:previous?.createdBy||email,updatedAt:now,user:claims.name||email,userId:email,action:body.action});
+ const payload=JSON.stringify(d),op=body.operation;
+ const writes=[db.prepare('UPDATE cxc_receipt_gate SET revision=revision+1,operation=? WHERE id=1 AND revision=? AND (SELECT revision FROM cedi_head WHERE id=1) IS ? AND NOT EXISTS(SELECT 1 FROM cxc_receipt_operations WHERE id=?)').bind(op,context.gate,context.revision,op)];
+ if(!old)writes.push(db.prepare("INSERT INTO cxc_receipts(seq,id,version,payload,last_operation) SELECT COALESCE(MAX(seq),0)+1,'R-'||printf('%07d',COALESCE(MAX(seq),0)+1),1,?,? FROM cxc_receipts HAVING COALESCE(MAX(seq),0)<9999999 AND EXISTS(SELECT 1 FROM cxc_receipt_gate WHERE id=1 AND operation=?)").bind(payload,op,op));
+ else writes.push(db.prepare('UPDATE cxc_receipts SET version=version+1,payload=?,last_operation=? WHERE id=? AND version=? AND EXISTS(SELECT 1 FROM cxc_receipt_gate WHERE id=1 AND operation=?)').bind(payload,op,old.id,old.version,op));
+ writes.push(db.prepare('INSERT INTO cxc_receipt_history(id,version,payload) SELECT id,version,payload FROM cxc_receipts WHERE last_operation=? ON CONFLICT(id,version) DO NOTHING').bind(op));
+ writes.push(db.prepare("INSERT INTO cxc_receipt_operations(id,author,request,response) SELECT ?,?,?,json_object('ok',json('true'),'record',json_set(payload,'$.id',id,'$.number',id,'$.version',version)) FROM cxc_receipts WHERE last_operation=? ON CONFLICT(id) DO NOTHING").bind(op,email,encoded,op));
+ writes.push(...await whatsappSqlDocumentWrites(db,'cxc-receipt','cxc_receipts',op,d,context.snapshot,email));
+ await db.batch(writes);
+ const result=await db.prepare('SELECT response FROM cxc_receipt_operations WHERE id=?').bind(op).first();
+ return result?json(JSON.parse(result.response)):json({error:'Otro usuario cambió los saldos mientras procesaba. El recibo no se aplicó; revise y reintente.'},409);
+}
+
+function documentMailBase64(value){const bytes=typeof value==='string'?new TextEncoder().encode(value):value;let raw='';for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(raw);}
+function documentMailMime(message){
+ const boundary='pos365_'+message.key;
+ const wrap=value=>value.match(/.{1,76}/g)?.join('\r\n')||'';
+ return ['From: '+message.from,'To: '+message.to.join(', '),'Subject: =?UTF-8?B?'+documentMailBase64(message.subject)+'?=','Date: '+new Date().toUTCString(),'Message-ID: <'+message.key+'@pos365.document>','MIME-Version: 1.0','Content-Type: multipart/mixed; boundary="'+boundary+'"','',
+ '--'+boundary,'Content-Type: text/plain; charset=UTF-8','Content-Transfer-Encoding: base64','',wrap(documentMailBase64(message.text)),'',
+ '--'+boundary,'Content-Type: application/pdf','Content-Disposition: attachment; filename="'+message.filename+'"','Content-Transfer-Encoding: base64','',wrap(documentMailBase64(message.pdf)),'','--'+boundary+'--',''].join('\r\n');
+}
+async function sendGmailDocument(login,message){
+ const socket=connect({hostname:'smtp.gmail.com',port:465},{secureTransport:'on'});
+ const reader=socket.readable.getReader(),writer=socket.writable.getWriter(),decoder=new TextDecoder(),encoder=new TextEncoder();
+ let buffer='',submitted=false,accepted=false,closed=false;
+ const failure=(text,uncertain=false)=>Object.assign(new Error(text),{uncertain});
+ const close=()=>{if(closed)return;closed=true;try{socket.close();}catch{}};
+ async function bounded(promise){let timer;try{return await Promise.race([promise,new Promise((_,reject)=>{timer=setTimeout(()=>{close();reject(failure('Gmail no respondió a tiempo.',submitted&&!accepted));},20000);})]);}finally{clearTimeout(timer);}}
+ async function line(){for(;;){const end=buffer.indexOf('\r\n');if(end>=0){const value=buffer.slice(0,end);buffer=buffer.slice(end+2);return value;}const item=await bounded(reader.read());if(item.done)throw failure('Se interrumpió la conexión con Gmail.',submitted&&!accepted);buffer+=decoder.decode(item.value,{stream:true});if(buffer.length>65536)throw failure('Respuesta de Gmail no válida.',submitted&&!accepted);}}
+ async function reply(expected){let first=null;for(let i=0;i<100;i++){const response=await line(),match=/^(\d{3})([ -])/.exec(response);if(!match||first&&first!==match[1])throw failure('Respuesta de Gmail no válida.',submitted&&!accepted);first=match[1];if(match[2]===' '){const code=Number(first);if(!expected.includes(code))throw failure(code===535?'Gmail rechazó la contraseña de aplicación. Revise la cuenta en Cargas XML.':code===550||code===553?'Gmail rechazó una dirección de destino. Revise el correo.':'Gmail rechazó el envío. Revise la cuenta y vuelva a intentar.',false);return code;}}throw failure('Respuesta de Gmail demasiado larga.',submitted&&!accepted);}
+ const write=text=>bounded(writer.write(encoder.encode(text)));
+ async function command(text,codes){await write(text+'\r\n');await reply(codes);}
+ try{
+  await bounded(socket.opened);await reply([220]);await command('EHLO pos365.document',[250]);
+  await command('AUTH PLAIN '+documentMailBase64('\0'+login.email+'\0'+login.password),[235]);
+  await command('MAIL FROM:<'+login.email+'>',[250]);
+  for(const recipient of message.to)await command('RCPT TO:<'+recipient+'>',[250,251]);
+  await command('DATA',[354]);
+  const mime=documentMailMime({...message,from:login.email}).replace(/(^|\r\n)\./g,'$1..');
+  // After the final DATA write a disconnect has an unknown delivery outcome. Never auto-resend it.
+  submitted=true;await write(mime+'\r\n.\r\n');await reply([250]);accepted=true;
+  return {accepted:true};
+ }catch(error){if(error.uncertain===undefined)throw failure('No se pudo completar la conexión segura con Gmail.',submitted&&!accepted);throw error;}
+ finally{close();try{reader.releaseLock();writer.releaseLock();}catch{}}
+}
+
+async function documentMailTables(db){
+ await db.batch([
+  db.prepare('CREATE TABLE IF NOT EXISTS document_mail_settings(id INTEGER PRIMARY KEY,account TEXT,enabled INTEGER NOT NULL,updated_by TEXT NOT NULL)'),
+  db.prepare('CREATE TABLE IF NOT EXISTS document_mail_outbox(id TEXT PRIMARY KEY,kind TEXT NOT NULL,document TEXT NOT NULL,version TEXT NOT NULL,recipients TEXT NOT NULL,account TEXT NOT NULL,state TEXT NOT NULL,attempt TEXT,attempts INTEGER NOT NULL DEFAULT 0,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,error TEXT,author TEXT NOT NULL)')
+ ]);
+}
+function documentMailAddresses(value){
+ const list=Array.isArray(value)?value:String(value||'').split(/[,;]/);
+ const result=[...new Set(list.map(v=>String(v).trim().toLowerCase()).filter(Boolean))].sort();
+ if(!result.length||result.length>10||result.some(v=>v.length>254||! /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$/i.test(v)))throw Error('Ingrese de uno a diez correos válidos, separados por coma.');
+ return result;
+}
+async function documentMailConfiguration(db){
+ await documentMailTables(db);
+ const exists=await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pos_gmail_accounts'").first();
+ const accounts=exists?(await db.prepare('SELECT id,email FROM pos_gmail_accounts ORDER BY email').all()).results:[];
+ const saved=await db.prepare('SELECT account,enabled FROM document_mail_settings WHERE id=1').first();
+ const account=saved?accounts.find(a=>a.id===saved.account):accounts.length===1?accounts[0]:null;
+ return {accounts,account:account?.id||'',email:account?.email||'',enabled:saved?Boolean(saved.enabled):accounts.length===1};
+}
+async function documentMailSource(db,kind,id){
+ const {snapshot}=await readBoxSnapshot(db);let document,version;
+ if(kind==='purchase'){
+  document=(snapshot.purchases||[]).find(p=>p.id===id);version=document?.modifiedAt||document?.date;
+ }else if(kind==='internal-invoice'||kind==='internal-return'){
+  document=(await internalDocumentRecords(db)).find(b=>b.number===id&&b.documentKind===(kind==='internal-return'?'return':'invoice'));version=document?.requestDigest||document?.recordedAt;
+ }else if(kind==='cxc-receipt'){
+  await cxcReceiptTables(db);const row=await db.prepare('SELECT * FROM cxc_receipts WHERE id=?').bind(id).first();document=row?cxcReceiptRow(row):null;version=document?.version;
+ }
+ if(!document)throw Error('El documento aún no está confirmado en el servidor. No se envió el correo.');
+ return {document,version:String(version||'1'),snapshot};
+}
+function documentMailPresentation(kind,d,snapshot){
+ const company=snapshot.companyHeader||{},currency=cxcCurrency(d.currency||d.header?.moneda),money=cents=>new Intl.NumberFormat('es-CR',{style:'currency',currency}).format(cents/100).replace(/₡/g,'CRC ');
+ const title=kind==='purchase'?(d.documentKind==='return'?'Devolución de compra':'Compra'):kind==='cxc-receipt'?'Recibo de Cuentas por cobrar':kind==='internal-return'?'Devolución interna':'Factura interna';
+ const number=d.number||d.sequence||d.id,lines=[];
+ const put=(label,value)=>{if(value!==undefined&&value!==null&&value!=='')lines.push(label+': '+String(value));};
+ lines.push(company.tradeName||company.legalName||'POS 365');
+ for(const [label,key]of [['Razón social','legalName'],['Cédula','legalId'],['Teléfono','phone'],['Correo','email'],['Dirección','address']])put(label,company[key]);
+ lines.push('',title+' '+number);put('Estado',d.state||d.status||'Procesado');
+ if(kind==='purchase'){
+  put('Proveedor',d.supplier?.name);put('Cédula',d.supplier?.cedula);put('Factura',d.invoice);put('Fecha de factura',d.invoiceDate);put('Fecha de registro',d.systemDate||d.date);put('Bodega',d.warehouse);put('Moneda',currency);put('Condición',d.credit);put('Comentario',d.comment);lines.push('','Detalle de productos');
+  for(const [i,l]of (d.lines||[]).entries()){lines.push((i+1)+'. '+(l.code||l.barcode||'')+' · '+(l.name||''));for(const [label,key]of [['Cantidad','quantity'],['Cajas','boxes'],['Cant. por caja','unitsPerBox'],['Lote','lot'],['Costo sin IVA','cost'],['Desc. 1 (%)','discount1'],['Desc. 2 (%)','discount2'],['Tarifa IVA (fracción)','vatRate']])put(label,l[key]);put('Descuento de la línea',money(l.discountCents||0));put('Otros cargos de la línea',money(l.otherChargesCents||0));put('Subtotal neto',money(l.netSubtotalCents??l.subtotalCents??0));put('Impuesto de la línea',money(l.vatCents||0));put('Total de la línea',money(l.totalCents||0));}
+  put('Subtotal',money(d.subtotalCents||0));put('Descuento',money(d.discountCents||0));put('Impuesto',money(d.vatCents||0));put('Otros cargos',money(d.otherChargesCents||d.chargesCents||0));put('Total',money(d.totalCents));
+ }else if(kind==='cxc-receipt'){
+  put('Cliente',d.clientName);put('Cédula',d.identification);put('Fecha',d.date);put('Bodega',d.warehouse);put('Moneda',currency);put('Tipo de cambio',d.rate);put('Referencia',d.reference);put('Tipo de recibo',d.kind);put('Método de pago',d.method);put('Cobrador',d.collector);put('Comentario',d.comment);lines.push('','Aplicación a documentos');
+  for(const a of d.allocations||[])lines.push(a.number+' | Original: '+money(a.original)+' | Abono: '+money(a.amount)+' | Saldo después: '+money(a.balanceAfter));
+  put('Monto del recibo',money(d.amount));
+ }else{
+  const h=d.header||{};put('Cliente',h.clienteNombre);put('Cédula',h.cedula);put('Fecha',h.fecha);put('Despacho',h.despacho);put('Bodega',h.bodega);put('Moneda',currency);put('Condición',h.credito);put('Plazo',h.plazo||h.diasCredito);put('Lista de precios',h.listaPrecios||h.lista);put('Marchamo',h.marchamo||h.fob);put('Tipo de cambio',h.cambio);put('Teléfono',h.telefono);put('Correo',h.correo);put('Vendedor',h.vendedor);put('Zona',h.zona);put('Transporte',h.transporte);put('Dirección',h.direccion);put('Comentario',h.comentario);lines.push('','Detalle de productos');
+  for(const [i,l]of(d.lines||[]).entries())lines.push((i+1)+'. '+l.code+' · '+l.name+' | Unidades: '+l.units+' | Cajas: '+l.boxes+' | Precio: '+money(Math.round(l.price*100))+' | IVA: '+(l.rate*100)+'%'+(l.includesVAT?' incluido':' adicional')+(l.lot?' | Lote: '+l.lot:''));
+  put('Subtotal con impuestos',money(d.gross));put('Descuento adicional',money(d.discount));put('Total',money(d.gross-d.discount));
+  for(const t of d.tenders||[])put(t.method,money(t.cents));
+ }
+ put('Usuario',d.user||d.userName);put('Actualizado',d.updatedAt||d.modifiedAt||d.recordedAt||d.date);
+ return {title,number,lines,subject:title+' '+number,filename:'POS365-'+kind+'-'+String(number).replace(/[^A-Za-z0-9_-]/g,'_')+'.pdf'};
+}
+// Multi-page letter PDF, Spanish WinAnsi text. No browser/CDN is needed for email attachments.
+function documentMailPdf(lines){
+ const width=value=>[...value].reduce((n,c)=>n+(" ilI.,:;!|'".includes(c)?2.8:'WM@%'.includes(c)?9.6:'ABCDEFGHKNOPQRSTUVXYZ0123456789'.includes(c)?7:5.8),0);
+ const flattened=lines.flatMap(value=>String(value).replace(/\r/g,'').split('\n').flatMap(line=>{const out=[];while(width(line)>520){let at=1;while(at<line.length&&width(line.slice(0,at+1))<=520)at++;const space=line.lastIndexOf(' ',at);if(space>0)at=space;out.push(line.slice(0,at));line=line.slice(at).trimStart();}out.push(line);return out;}));
+ const hex=value=>Array.from(String(value),c=>(c.charCodeAt(0)<=255?c.charCodeAt(0):c==='–'||c==='—'?45:c==='’'?39:63).toString(16).padStart(2,'0')).join('');
+ const pages=[];for(let i=0;i<flattened.length;i+=47)pages.push(flattened.slice(i,i+47));if(!pages.length)pages.push([]);
+ const objects=['','<< /Type /Catalog /Pages 2 0 R >>','','<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>'];
+ const pageRefs=[];
+ for(const [index,page]of pages.entries()){
+  const id=objects.length,content=id+1;pageRefs.push(id+' 0 R');
+  const stream='0.13 0.27 0.21 rg\nBT /F1 10 Tf 14 TL 40 750 Td\n'+page.map((line,i)=>(i?'T* ':'')+'<'+hex(line)+'> Tj').join('\n')+'\nET\nBT /F1 9 Tf 40 30 Td <'+hex('POS 365 · Página '+(index+1)+' de '+pages.length)+'> Tj ET';
+  objects.push('<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents '+content+' 0 R >>','<< /Length '+stream.length+' >>\nstream\n'+stream+'\nendstream');
+ }
+ objects[2]='<< /Type /Pages /Count '+pages.length+' /Kids ['+pageRefs.join(' ')+'] >>';
+ let pdf='%PDF-1.4\n',offsets=[0];for(let i=1;i<objects.length;i++){offsets.push(pdf.length);pdf+=i+' 0 obj\n'+objects[i]+'\nendobj\n';}
+ const start=pdf.length;pdf+='xref\n0 '+objects.length+'\n0000000000 65535 f \n'+offsets.slice(1).map(n=>String(n).padStart(10,'0')+' 00000 n \n').join('')+'trailer\n<< /Size '+objects.length+' /Root 1 0 R >>\nstartxref\n'+start+'\n%%EOF';return new TextEncoder().encode(pdf);
+}
+async function manageDocumentMail(request,env,email,claims){
+ const db=env.DB,url=new URL(request.url);await documentMailTables(db);
+ if(request.method==='GET'){
+  if(url.searchParams.has('history'))return json({history:(await db.prepare('SELECT id,kind,document,version,recipients,state,attempts,updated_at,error FROM document_mail_outbox ORDER BY updated_at DESC LIMIT 200').all()).results});
+  return json(await documentMailConfiguration(db));
+ }
+ if(request.method!=='POST'||request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
+ const body=await request.json().catch(()=>null);if(!body)return json({error:'Solicitud inválida.'},400);
+ const config=await documentMailConfiguration(db);
+ if(body.action==='settings'){
+  if(typeof body.enabled!=='boolean'||body.enabled&&!config.accounts.some(a=>a.id===body.account))return json({error:'Seleccione una cuenta Gmail guardada en Cargas XML.'},400);
+  await db.prepare('INSERT INTO document_mail_settings(id,account,enabled,updated_by) VALUES(1,?,?,?) ON CONFLICT(id) DO UPDATE SET account=excluded.account,enabled=excluded.enabled,updated_by=excluded.updated_by').bind(body.account||null,Number(body.enabled),email).run();return json(await documentMailConfiguration(db));
+ }
+ if(!['send','pdf'].includes(body.action)||!['purchase','internal-invoice','internal-return','cxc-receipt'].includes(body.kind)||typeof body.id!=='string'||body.id.length>200)return json({error:'Documento inválido.'},400);
+ const source=await documentMailSource(db,body.kind,body.id);
+ if(body.version!=null&&String(body.version)!==source.version)return json({error:'El documento se modificó. Vuelva a consultarlo antes de enviarlo.'},409);
+ const doc=documentMailPresentation(body.kind,source.document,source.snapshot),pdf=documentMailPdf(doc.lines);
+ if(body.action==='pdf')return json({filename:doc.filename,pdf:documentMailBase64(pdf)});
+ if(!config.enabled||!config.account)return json({state:'not-configured',message:'Documento guardado. Seleccione la cuenta de envío en Cargas XML → Cuentas.'});
+ const to=documentMailAddresses(body.to),base=await authDigest(JSON.stringify([body.kind,body.id,source.version,to]));
+ if(body.resend&&!/^[a-f0-9-]{36}$/i.test(body.resend))return json({error:'Reenvío inválido.'},400);
+ const key=body.resend?await authDigest(base+body.resend):base,now=new Date().toISOString();
+ await db.prepare("INSERT OR IGNORE INTO document_mail_outbox(id,kind,document,version,recipients,account,state,created_at,updated_at,author) VALUES(?,?,?,?,?,?,'pending',?,?,?)").bind(key,body.kind,body.id,source.version,JSON.stringify(to),config.account,now,now,email).run();
+ let row=await db.prepare('SELECT * FROM document_mail_outbox WHERE id=?').bind(key).first();
+ if(row.state==='sent')return json({state:'sent',message:'Gmail ya aceptó este documento para esos destinatarios.'});
+ if(row.state==='sending'&&Date.now()-Date.parse(row.updated_at)>180000){await db.prepare("UPDATE document_mail_outbox SET state='uncertain',error=? WHERE id=? AND state='sending' AND updated_at=?").bind('No se pudo confirmar la entrega. Revise Enviados en Gmail antes de reenviar.',key,row.updated_at).run();row=await db.prepare('SELECT * FROM document_mail_outbox WHERE id=?').bind(key).first();}
+ if(row.state==='sending'||row.state==='uncertain')return json({state:row.state,message:row.state==='sending'?'El envío sigue en curso. Consulte el estado sin volver a procesar el documento.':'No se pudo confirmar la entrega. Revise Enviados en Gmail antes de reenviar.'});
+ const attempt=crypto.randomUUID();await db.prepare("UPDATE document_mail_outbox SET state='sending',attempt=?,attempts=attempts+1,account=?,updated_at=?,error=NULL WHERE id=? AND state IN ('pending','failed')").bind(attempt,config.account,now,key).run();
+ row=await db.prepare('SELECT * FROM document_mail_outbox WHERE id=?').bind(key).first();if(row.attempt!==attempt)return json({state:row.state,message:'Otro envío del mismo documento está en curso.'});
+ let accepted=false;
+ try{
+  const login=await savedLogin(config.account,env);
+  await sendGmailDocument(login,{key,to,subject:doc.subject,text:'Adjuntamos '+doc.title.toLowerCase()+' '+doc.number+'.\n\n'+doc.lines.filter(Boolean).slice(0,12).join('\n'),filename:doc.filename,pdf});accepted=true;
+  await db.prepare("UPDATE document_mail_outbox SET state='sent',updated_at=?,error=NULL WHERE id=? AND attempt=?").bind(new Date().toISOString(),key,attempt).run();
+  return json({state:'sent',message:'Documento guardado. Gmail aceptó el correo para su entrega.'});
+ }catch(error){
+  const unknown=error.uncertain||accepted;const state=unknown?'uncertain':'failed',message=unknown?'No se pudo confirmar la entrega. Revise Enviados en Gmail antes de reenviar.':error.message||'No se pudo enviar el correo.';
+  await db.prepare('UPDATE document_mail_outbox SET state=?,updated_at=?,error=? WHERE id=? AND attempt=?').bind(state,new Date().toISOString(),message,key,attempt).run();
+  return json({state,message:'Documento guardado. '+message});
+ }
+}
+
+// receipts-mail-server-end
+// Internal commercial notes. Amounts are integer minor currency units.
+async function commercialNoteTables(db){
+ await db.batch([
+  db.prepare(`CREATE TABLE IF NOT EXISTS commercial_notes(id TEXT PRIMARY KEY,series TEXT NOT NULL,seq INTEGER NOT NULL CHECK(seq BETWEEN 1 AND 9999999999),version INTEGER NOT NULL,payload TEXT NOT NULL,last_operation TEXT NOT NULL UNIQUE,UNIQUE(series,seq))`),
+  db.prepare(`CREATE TABLE IF NOT EXISTS commercial_note_operations(id TEXT PRIMARY KEY,author TEXT NOT NULL,request TEXT NOT NULL,response TEXT NOT NULL)`),
+  db.prepare(`CREATE TABLE IF NOT EXISTS commercial_note_history(note TEXT NOT NULL,version INTEGER NOT NULL,payload TEXT NOT NULL,PRIMARY KEY(note,version))`),
+  db.prepare(`CREATE TABLE IF NOT EXISTS commercial_note_ledger(note TEXT PRIMARY KEY,account TEXT NOT NULL,party TEXT NOT NULL,currency TEXT NOT NULL,invoice TEXT,amount INTEGER NOT NULL,version INTEGER NOT NULL)`),
+  db.prepare(`CREATE TABLE IF NOT EXISTS commercial_note_designs(kind TEXT PRIMARY KEY,version INTEGER NOT NULL,payload TEXT NOT NULL,author TEXT NOT NULL)`)
+ ]);
+}
+function commercialNoteRow(row){return {...JSON.parse(row.payload),id:row.id,version:row.version};}
+function commercialNoteContact(c,type){const flags=Object.fromEntries((c.fields||[]).map(f=>[f[0],f[2]??f[1]]));return c.active!==false&&!c.deleted&&(type==='proveedor'?c.supplier||flags.esProveedor:c.customer||c.client||flags.esCliente||flags.esClienteInterno);}
+async function commercialNoteCatalog(db){
+ const {snapshot,revision}=await readBoxSnapshot(db);
+ const contacts=(snapshot.contactsState?.records||[]),parties={cliente:[],proveedor:[]},invoices=[];
+ for(const type of Object.keys(parties))for(const c of contacts)if(commercialNoteContact(c,type))parties[type].push([String(c.id),c.name||c.code||String(c.id)]);
+ for(const p of snapshot.purchases||[])if(p.status!=='annulled'&&p.supplier?.id)invoices.push({id:'purchase:'+p.id,number:p.invoice||p.id,party:String(p.supplier.id),type:'proveedor',currency:p.currency==='USD'?'USD':'CRC',date:p.invoiceDate||p.receivedDate,total:p.totalCents||0,source:'Compras'});
+ const exists=await db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='internal_invoices'").first();
+ if(exists){const rows=await db.prepare('SELECT payload FROM internal_invoices').all();for(const r of rows.results){const b=JSON.parse(r.payload);if(b.header?.clientId)invoices.push({id:'internal:'+b.number,number:b.number,party:String(b.header.clientId),type:'cliente',currency:(b.header.moneda||b.header.currency)==='USD'?'USD':'CRC',date:(b.header.fecha||b.header.date||'').slice(0,10),total:b.gross-b.discount,source:'Facturación interna'});}}
+ for(const b of snapshot.sales||[]){const party=b.clientId||b.customer?.id||b.header?.clientId;if(party&&b.status!=='annulled')invoices.push({id:'pos:'+b.id,number:b.invoiceNumber||b.number||b.id,party:String(party),type:'cliente',currency:b.currency==='USD'?'USD':'CRC',date:(b.date||'').slice(0,10),total:b.totalCents||0,source:'Facturación POS'});}
+ return {parties,invoices,revision,snapshot};
+}
+function commercialNoteValidation(d){
+ const text=(x,n)=>typeof x==='string'&&x.length<=n;
+ if(!d||!['cliente','proveedor'].includes(d.type)||!['credito','debito'].includes(d.noteType)||!text(d.party,200)||!d.party||!['CRC','USD'].includes(d.currency)||!text(d.warehouse,200)||!d.warehouse||!text(d.reference,300)||!text(d.reason,200)||!d.reason||!text(d.comment,4000)||!text(d.date,10)||!/^\d{4}-\d{2}-\d{2}$/.test(d.date)||!Number.isFinite(Date.parse(d.date))||new Date(d.date).toISOString().slice(0,10)!==d.date||![10,15,30,45,60].includes(d.term)||!Number.isFinite(d.rate)||d.rate<=0||![d.subtotal,d.tax,d.other].every(v=>Number.isSafeInteger(v)&&Math.abs(v)<=1000000000000)||!Number.isSafeInteger(d.subtotal+d.tax+d.other)||[d.subtotal,d.tax,d.other].some(v=>d.noteType==='credito'?v>0:v<0)||!(d.invoice==null||text(d.invoice,200)))return 'Revise los campos, las fechas, los importes y el tipo de nota.';
+ return '';
+}
+async function manageCommercialNotes(request,env,email,claims){
+ const db=env.DB,url=new URL(request.url);await commercialNoteTables(db);
+ if(request.method==='GET'){
+  if(url.searchParams.get('catalog')==='1'){const {snapshot,...catalog}=await commercialNoteCatalog(db);return json({...catalog,user:claims.name||email});}
+  if(url.searchParams.get('history')==='1'){const rows=await db.prepare('SELECT rowid AS cursor,note,version,payload FROM commercial_note_history WHERE rowid>? ORDER BY rowid LIMIT 201').bind(Number(url.searchParams.get('after'))||0).all();return json({history:rows.results.slice(0,200),next:rows.results.length>200?String(rows.results[199].cursor):null});}
+  if(url.searchParams.get('ledger')==='1'){
+   const rows=await db.prepare('SELECT l.*,n.payload FROM commercial_note_ledger l JOIN commercial_notes n ON n.id=l.note ORDER BY l.note').all();
+   const entries=rows.results.map(({payload,...entry})=>{const note=JSON.parse(payload);return {...entry,reference:[note.reference?.trim(),note.invoice?note.invoiceNumber:''].filter(Boolean).join(' - '),partyName:note.partyName||entry.party,state:note.state,originalAmount:note.subtotal+note.tax+note.other};});
+   for(const bill of await internalDocumentRecords(db))if(bill.inventoryPostingVersion===1&&bill.header.credito==='Crédito')entries.push({note:bill.number,account:'CXC',party:String(bill.header.clientId),partyName:bill.header.clienteNombre,currency:bill.header.moneda==='Dólar'?'USD':'CRC',reference:bill.number,amount:bill.gross-bill.discount,originalAmount:bill.gross-bill.discount,state:'Activa',source:bill.documentKind==='return'?'Devolución interna':'Factura interna',date:bill.header.fecha,user:bill.user});
+   entries.push(...await cxcReceiptLedger(db));
+   return json({entries});
+  }
+  if(url.searchParams.get('designs')==='1')return json({designs:(await db.prepare('SELECT * FROM commercial_note_designs').all()).results});
+  const after=url.searchParams.get('after')||'',rows=await db.prepare('SELECT * FROM commercial_notes WHERE id>? ORDER BY id LIMIT 201').bind(after).all();
+  const records=rows.results.slice(0,200).map(commercialNoteRow);
+  return json({records,next:rows.results.length>200?records.at(-1).id:null});
+ }
+ if(request.method!=='POST'||request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
+ const body=await request.json().catch(()=>null);
+ if(!body||! /^[a-f0-9-]{36}$/i.test(body.operation||''))return json({error:'Intento de guardado inválido.'},400);
+ const payload=JSON.stringify(body),seen=await db.prepare('SELECT * FROM commercial_note_operations WHERE id=?').bind(body.operation).first();
+ if(seen)return seen.author===email&&seen.request===payload?json(JSON.parse(seen.response)):json({error:'El intento de guardado corresponde a otros datos.'},409);
+ if(body.action==='design'){
+  const fields=body.fields;
+  if(!['cliente','proveedor'].includes(body.kind)||!Number.isSafeInteger(body.version)||!Array.isArray(fields)||fields.length!==26||new Set(fields.map(f=>f.key)).size!==26||fields.some(f=>typeof f.key!=='string'||![f.x,f.y,f.w,f.size].every(Number.isFinite)||f.x<0||f.y<0||f.x+f.w>215.9||f.y>279.4||f.w<1||f.size<7||f.size>32||!['helvetica','times','courier'].includes(f.font)||!['left','center','right'].includes(f.align)||['visible','bold','italic'].some(k=>typeof f[k]!=='boolean')))return json({error:'Diseño de carta inválido.'},400);
+  const data=JSON.stringify(fields),response=JSON.stringify({ok:true,version:body.version+1});
+  await db.batch([db.prepare('INSERT INTO commercial_note_designs(kind,version,payload,author) SELECT ?,1,?,? WHERE ?=0 ON CONFLICT(kind) DO UPDATE SET version=version+1,payload=excluded.payload,author=excluded.author WHERE version=?').bind(body.kind,data,email,body.version,body.version),db.prepare('INSERT INTO commercial_note_operations(id,author,request,response) SELECT ?,?,?,? WHERE EXISTS(SELECT 1 FROM commercial_note_designs WHERE kind=? AND version=? AND payload=? AND author=?) ON CONFLICT(id) DO NOTHING').bind(body.operation,email,payload,response,body.kind,body.version+1,data,email)]);
+  const saved=await db.prepare('SELECT response FROM commercial_note_operations WHERE id=?').bind(body.operation).first();
+  return saved?json(JSON.parse(saved.response)):json({error:'El diseño cambió en otra sesión. Vuelva a abrir Diseños.'},409);
+ }
+ if(!['inclusion','modificacion','exclusion'].includes(body.action))return json({error:'Operación inválida.'},400);
+ const old=body.id?await db.prepare('SELECT * FROM commercial_notes WHERE id=?').bind(body.id).first():null;
+ if(body.action!=='inclusion'&&(!old||old.version!==body.version||JSON.parse(old.payload).state!=='Activa'))return json({error:'La nota cambió o ya está anulada. Vuelva a consultarla.'},409);
+ const previous=old?commercialNoteRow(old):null,source=body.action==='exclusion'?previous:body.note,error=commercialNoteValidation(source);if(error)return json({error},400);
+ if(previous&&['type','noteType','party','currency'].some(k=>source[k]!==previous[k]))return json({error:'No se puede cambiar destinatario, moneda o tipo de una nota procesada. Anúlela y cree otra.'},400);
+ const catalog=await commercialNoteCatalog(db);
+ if(body.action!=='exclusion'&&!catalog.parties[source.type].some(p=>p[0]===source.party))return json({error:'El cliente o proveedor no existe o está inactivo.'},409);
+ if(body.action!=='exclusion'&&source.invoice&&!catalog.invoices.some(i=>i.id===source.invoice&&i.party===source.party&&i.type===source.type&&i.currency===source.currency))return json({error:'La factura no pertenece al destinatario o a la moneda elegida.'},409);
+ const d=Object.fromEntries(['type','noteType','party','currency','warehouse','reference','reason','comment','date','term','rate','subtotal','tax','other','invoice'].map(k=>[k,source[k]??null]));
+ const now=new Date().toISOString();Object.assign(d,{invoiceNumber:d.invoice?(catalog.invoices.find(i=>i.id===d.invoice)?.number||(previous?.invoice===d.invoice?previous.invoiceNumber:'')||''):'',state:body.action==='exclusion'?'Anulado':'Activa',user:claims.name||email,userId:email,createdBy:previous?.createdBy||email,createdAt:previous?.createdAt||now,processedAt:now,operation:body.action,partyName:catalog.parties[d.type].find(p=>p[0]===d.party)?.[1]||previous?.partyName||d.party});
+ const series=(d.noteType==='credito'?'NC':'ND')+'-'+(d.type==='cliente'?'C':'P'),data=JSON.stringify(d),version=body.action==='inclusion'?1:old.version+1;
+ const writes=[];
+ if(body.action==='inclusion')writes.push(db.prepare(`INSERT INTO commercial_notes(id,series,seq,version,payload,last_operation) SELECT ?||'-'||printf('%010d',COALESCE(MAX(seq),0)+1),?,COALESCE(MAX(seq),0)+1,1,?,? FROM commercial_notes WHERE series=? HAVING COALESCE(MAX(seq),0)<9999999999 AND NOT EXISTS(SELECT 1 FROM commercial_note_operations WHERE id=?)`).bind(series,series,data,body.operation,series,body.operation));
+ else writes.push(db.prepare('UPDATE commercial_notes SET version=version+1,payload=?,last_operation=? WHERE id=? AND version=? AND NOT EXISTS(SELECT 1 FROM commercial_note_operations WHERE id=?)').bind(data,body.operation,old.id,old.version,body.operation));
+ writes.push(db.prepare(`INSERT INTO commercial_note_ledger(note,account,party,currency,invoice,amount,version) SELECT id,?,?,?,?,?,version FROM commercial_notes WHERE last_operation=? ON CONFLICT(note) DO UPDATE SET account=excluded.account,party=excluded.party,currency=excluded.currency,invoice=excluded.invoice,amount=excluded.amount,version=excluded.version`).bind(d.type==='cliente'?'CXC':'CXP',d.party,d.currency,d.invoice,d.state==='Anulado'?0:d.subtotal+d.tax+d.other,body.operation));
+ writes.push(db.prepare('INSERT INTO commercial_note_history(note,version,payload) SELECT id,version,payload FROM commercial_notes WHERE last_operation=? ON CONFLICT(note,version) DO NOTHING').bind(body.operation));
+ writes.push(db.prepare(`INSERT INTO commercial_note_operations(id,author,request,response) SELECT ?,?,?,json_object('ok',json('true'),'record',json_set(payload,'$.id',id,'$.version',version)) FROM commercial_notes WHERE last_operation=? ON CONFLICT(id) DO NOTHING`).bind(body.operation,email,payload,body.operation));
+ writes.push(...await whatsappSqlDocumentWrites(db,whatsappNoteKind(d),'commercial_notes',body.operation,d,catalog.snapshot,email));
+ await db.batch(writes);
+ const result=await db.prepare('SELECT response FROM commercial_note_operations WHERE id=?').bind(body.operation).first();
+ return result?json(JSON.parse(result.response)):json({error:'La nota cambió en otra sesión. Vuelva a consultarla.'},409);
+}
+
 export default { async fetch(request, env) {
   const url=new URL(request.url);
   if(['GET','HEAD'].includes(request.method)&&['/apple-touch-icon.png','/assets/pos-365-logo.png','/pos365.webmanifest','/assets/pos365-inicio-180.png','/assets/pos365-inicio-192.png','/assets/pos365-inicio-512.png'].includes(url.pathname))return env.ASSETS.fetch(request);
@@ -3485,6 +4356,7 @@ export default { async fetch(request, env) {
     response.headers.append('Set-Cookie',setCookie(passwordCookie,'',0));
     return response;
   }
+  if(url.pathname==='/api/whatsapp-device'){try{return await whatsappDeviceRequest(request,env);}catch{return json({error:'No se confirmó la operación del servicio de envío.'},503);}}
   if(url.pathname==='/api/reloj-xml')return autoTick(request,env);
   const claims=await passwordSession(request,env)||await verify(cookie(request,sessionCookie));
   if(!claims)return url.pathname.startsWith('/api/') ? json({error:'Ingresá a POS 365 con Google.'},401) : new Response(null,{status:302,headers:{Location:'/login','Cache-Control':'no-store'}});
@@ -3509,43 +4381,34 @@ export default { async fetch(request, env) {
   if(url.pathname==='/api/dynamic-notice-settings'){try{return await manageDynamicNoticeSettings(request,env,email);}catch{return json({error:'No se confirmó la configuración del aviso. Reintente.'},503);}}
   if(url.pathname==='/api/notices'){try{return await manageNotices(request,env,email,claims);}catch{return json({error:'No se confirmó la operación de Avisos. Puede reintentar.'},503);}}
   if(url.pathname==='/api/lots'){try{return await manageLots(request,env,email);}catch{return json({error:'No se pudieron consultar o guardar los lotes. Intente de nuevo.'},503);}}
-  if(url.pathname==='/api/internal-invoice'){
-    if(request.method!=='POST')return json({error:'Se requiere POST.'},405);
-    if(request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
-    const bill=await request.json().catch(()=>null);
-    if(!bill||!/^\d{8}$/.test(bill.number)||typeof bill.draft!=='string'||bill.draft.length!==36||!bill.header||!Array.isArray(bill.lines)||!bill.lines.length||!Array.isArray(bill.tenders))return json({error:'Revise el número y los artículos de la factura.'},400);
-    if(!validateInvoiceLots(bill))return json({error:'Revise el lote, producto y bodega de la factura.'},400);
-    let gross=0;
-    for(const line of bill.lines){
-      if(!line?.code||![line.units,line.price,line.rate].every(Number.isFinite)||line.price<0||line.rate<0)return json({error:'La factura contiene una línea inválida.'},400);
-      const cents=Math.round((line.units*line.price+Number.EPSILON)*100);
-      gross+=line.includesVAT?cents:cents+Math.round(cents*line.rate);
-    }
-    if(!Number.isSafeInteger(gross)||gross<=0||bill.gross!==gross||!Number.isSafeInteger(bill.discount)||bill.discount<0||bill.discount>gross||!bill.tenders.every(t=>Number.isSafeInteger(t?.cents)&&t.cents>=0)||![bill.rate,bill.dollars].every(n=>Number.isFinite(n)&&n>=0)||(bill.dollars>0&&!bill.rate))return json({error:'Revise el total y los medios de pago.'},400);
-    const paid=bill.tenders.reduce((n,t)=>n+t.cents,Math.round(bill.rate*bill.dollars*100));
-    if(!Number.isSafeInteger(paid)||paid<gross-bill.discount)return json({error:'El pago no cubre el total.'},400);
-    const key=email+'/'+bill.draft,payload=JSON.stringify(bill);
-    await env.DB.prepare('CREATE TABLE IF NOT EXISTS internal_invoices (number INTEGER PRIMARY KEY, draft TEXT NOT NULL UNIQUE, payload TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)').run();
-    const [,saved]=await env.DB.batch([
-      env.DB.prepare('INSERT INTO internal_invoices(number,draft,payload) SELECT number,draft,? FROM internal_invoice_numbers WHERE number=? AND draft=? ON CONFLICT(number) DO NOTHING').bind(payload,Number(bill.number),key),
-      env.DB.prepare('SELECT payload FROM internal_invoices WHERE number=? AND draft=?').bind(Number(bill.number),key)
-    ]);
-    if(saved.results[0]?.payload!==payload)return json({error:'Verifique el número reservado y los datos de la factura.'},409);
-    return json({number:bill.number});
+  if(url.pathname==='/api/commercial-notes'){try{return await manageCommercialNotes(request,env,email,claims);}catch{return json({error:'No se confirmó el guardado de la nota. Reintente con los mismos datos.'},503);}}
+  if(url.pathname==='/api/product-restrictions'){try{return await manageProductRestrictions(request,env,email);}catch{return json({error:'No se confirmó la operación. Reintente con los mismos cambios.'},503);}}
+  if(url.pathname==='/api/article-box-eligibility'){
+   if(request.method!=='POST'||request.headers.get('Origin')!==url.origin||request.headers.get('Content-Type')!=='application/json')return json({},403);
+   try{const body=await request.json();if(!body||typeof body.key!=='string'||body.key.length>200)return json({},400);const {snapshot}=await readBoxArticle(env.DB,body.key);const product=boxArticle(snapshot,body.key)||body.identity;if(!product||boxArticleKey(product)!==body.key)return json({error:'Artículo no identificado.'},409);const pending=!(snapshot.products||[]).some(p=>boxArticleKey(p)===body.key)&&((snapshot.xmlPendingArticles||[]).some(p=>boxArticleKey(p)===body.key)||!boxArticle(snapshot,body.key));const error=boxStockError(product,pending);if(error)return json({error},409);return json({ok:true});}catch(error){return json({error:error.message||'No se pudo verificar la existencia.'},409);}
   }
+  if(url.pathname==='/api/internal-documents'){
+    if(request.method!=='GET')return json({error:'Método no permitido.'},405);
+    try{return json({records:await internalDocumentRecords(env.DB)});}catch{return json({error:'No se pudieron consultar los documentos internos.'},503);}
+  }
+  if(url.pathname==='/api/internal-invoice')return json({error:'Actualice POS 365 para guardar el documento junto con su movimiento de inventario. No se registró esta factura.'},409);
   if(url.pathname==='/api/internal-invoice-number'){
     if(request.method!=='POST')return json({error:'Se requiere POST.'},405);
     if(request.headers.get('Origin')!==url.origin || request.headers.get('Content-Type')!=='application/json')return json({error:'Solicitud no permitida.'},403);
     const body=await request.json().catch(()=>null);
     if(typeof body?.draft!=='string'||!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(body.draft))return json({error:'Borrador inválido.'},400);
+    const isReturn=body.documentKind==='return',table=isReturn?'internal_return_numbers':'internal_invoice_numbers';
     const key=email+'/'+body.draft;
-    await env.DB.prepare('CREATE TABLE IF NOT EXISTS internal_invoice_numbers (number INTEGER PRIMARY KEY CHECK(number BETWEEN 1 AND 99999999), draft TEXT NOT NULL UNIQUE)').run();
+    await env.DB.prepare('CREATE TABLE IF NOT EXISTS '+table+' (number INTEGER PRIMARY KEY CHECK(number BETWEEN 1 AND 99999999), draft TEXT NOT NULL UNIQUE)').run();
     const [,read]=await env.DB.batch([
-      env.DB.prepare('INSERT INTO internal_invoice_numbers(draft) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM internal_invoice_numbers WHERE draft=?)').bind(key,key),
-      env.DB.prepare('SELECT number FROM internal_invoice_numbers WHERE draft=?').bind(key)
+      env.DB.prepare('INSERT INTO '+table+'(draft) SELECT ? WHERE NOT EXISTS (SELECT 1 FROM '+table+' WHERE draft=?)').bind(key,key),
+      env.DB.prepare('SELECT number FROM '+table+' WHERE draft=?').bind(key)
     ]);
-    return json({number:String(read.results[0].number).padStart(8,'0')});
+    return json({number:(isReturn?'D':'')+String(read.results[0].number).padStart(8,'0')});
   }
+  if(url.pathname==='/api/cxc-receipts'){try{return await manageCxcReceipts(request,env,email,claims);}catch{return json({error:'No se confirmó el recibo. Reintente con los mismos datos; no cree otro recibo.'},503);}}
+  if(url.pathname==='/api/whatsapp'){try{return await manageWhatsapp(request,env,email);}catch{return json({error:'No se completó la consulta de WhatsApp. Los documentos guardados se conservan.'},503);}}
+  if(url.pathname==='/api/document-mail'){try{return await manageDocumentMail(request,env,email,claims);}catch{return json({error:'No se completó la solicitud de correo. El documento guardado se conserva.'},503);}}
   if(url.pathname==='/api/gmail-xml')return gmailRequest(request,env);
   if(url.pathname==='/api/user-credential'){try{return await saveCredential(request,env,email);}catch{return json({error:'No se confirmó el cambio de clave. Intente de nuevo.'},503);}}
   if(url.pathname==='/api/cashiers'){try{return await manageCashiers(request,env,email);}catch{return json({error:'No se confirmó el cambio de cajero. Recargue y verifique antes de repetirlo.'},503);}}
@@ -3604,7 +4467,10 @@ export default { async fetch(request, env) {
   // Upload bounded batches first. Only the final transaction publishes a revision.
   if(url.pathname==='/api/save' && request.method==='POST'){
     if(request.headers.get('Origin')!==url.origin || request.headers.get('Content-Type')!=='application/json')return json({},403);
-    const {base,id,count,changes,finish,blockEmail,authUsers,voucherOp}=await request.json();
+    const {base,id,count,changes,finish,blockEmail,authUsers,voucherOp,boxSizeOp,internalBillOp,whatsappOps}=await request.json();
+    if(whatsappOps!==undefined&&(legacy||block||finish!==true||!Array.isArray(whatsappOps)||whatsappOps.length>8))return json({error:'Referencia de envío inválida.'},400);
+    if(internalBillOp!==undefined&&(legacy||block||finish!==true||voucherOp||boxSizeOp||internalDocumentError(internalBillOp)))return json({error:'Documento interno inválido.'},400);
+    if(boxSizeOp!==undefined&&(legacy||block||finish!==true||voucherOp||!boxSizeOp||typeof boxSizeOp.key!=='string'||!boxSizeOp.key||boxSizeOp.key.length>200||!Number.isSafeInteger(boxSizeOp.value)||boxSizeOp.value<1||!Number.isFinite(boxSizeOp.before)||boxSizeOp.before<1))return json({error:'Cambio de cantidad por caja inválido.'},400);
     if(voucherOp!==undefined&&(legacy||block||finish!==true||!validVoucherOperation(voucherOp)))return json({error:'Operación de nota de crédito comercial inválida.'},400);
     if(authUsers!==undefined&&(email!==masterEmail||legacy||finish!==true||block))return json({error:"Solo la cuenta máster puede sincronizar accesos."},403);
     if(blockEmail!==undefined&&(legacy||finish!==true||block||!mayBlock(env,email)))return json({error:'Se requiere permiso para bloquear usuarios.'},403);
@@ -3613,7 +4479,7 @@ export default { async fetch(request, env) {
     try{
       const rev='save:'+id;
       const head=await db.prepare('SELECT revision,parts FROM cedi_head WHERE id=1').first();
-      if(head?.revision===rev)return json({revision:rev,...(voucherOp?{voucher:voucherInfo(await readVoucher(db,voucherOp.code))}:{})});
+      if(head?.revision===rev){if(internalBillOp){await internalDocumentTables(db);const series=internalDocumentSeries(internalBillOp),row=await db.prepare('SELECT payload FROM '+series.table+' WHERE draft=?').bind(email+'/'+internalBillOp.draft).first();if(!row||JSON.parse(row.payload).requestDigest!==await authDigest(JSON.stringify(internalBillOp)))return json({error:'El documento del reintento no coincide con el ya registrado.'},409);}return json({revision:rev,...(voucherOp?{voucher:voucherInfo(await readVoucher(db,voucherOp.code))}:{})});}
       const conflict=()=>json({error:'La base cambió en otra sesión. Revisá la compra antes de repetirla.'},409);
       if(head?.revision!==base)return conflict();
       // Keep staging separate from live parts so retries cannot modify a published revision.
@@ -3625,7 +4491,15 @@ export default { async fetch(request, env) {
         return json({staged:true});
       }
       if(!Number.isInteger(changes)||changes<0||changes>count)return json({},400);
-      const accessWrites=[];let voucherGuard='',voucherBindings=[];
+      const accessWrites=[];let whatsappInternal=null;let voucherGuard='',voucherBindings=[];
+      if(boxSizeOp){try{await guardBoxSave(db,base,key,count,boxSizeOp);}catch(error){return json({error:error.message},409);}}
+      if(internalBillOp){
+        let operation;try{operation=await guardInternalDocumentSave(db,base,key,count,internalBillOp,email);}catch(error){return json({error:error.message,conflicts:error.conflicts},409);}
+        const {table,numbers,number,draft,payload,products}=operation;whatsappInternal=JSON.parse(payload);
+        voucherGuard+=' AND EXISTS(SELECT 1 FROM '+numbers+' WHERE number=? AND draft=?) AND NOT EXISTS(SELECT 1 FROM '+table+' WHERE number=? OR draft=?) AND NOT EXISTS(SELECT 1 FROM product_restrictions r JOIN json_each(?) l ON r.product=l.value WHERE r.client=? AND r.blocked=1)';
+        voucherBindings.push(number,draft,number,draft,JSON.stringify(products),internalBillOp.header.clientId);
+        accessWrites.push(db.prepare('INSERT INTO '+table+'(number,draft,payload) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM cedi_head WHERE id=1 AND revision=?)').bind(number,draft,payload,rev));
+      }
       if(voucherOp){
         await voucherTable(db);const now=Date.now(),old=await readVoucher(db,voucherOp.code);
         if(voucherOp.kind==='issue'){
@@ -3648,6 +4522,7 @@ export default { async fetch(request, env) {
         await db.prepare('CREATE TABLE IF NOT EXISTS cedi_blocked_accounts(email TEXT PRIMARY KEY, blocked_at INTEGER NOT NULL)').run();
         accessWrites.push(db.prepare('INSERT OR IGNORE INTO cedi_blocked_accounts SELECT ?,? WHERE EXISTS(SELECT 1 FROM cedi_head WHERE id=1 AND revision=?)').bind(blockEmail.trim().toLowerCase(),Date.now(),rev));
       }
+      if(whatsappOps?.length||whatsappInternal)accessWrites.push(...await whatsappSnapshotWrites(db,base,key,count,whatsappOps||[],rev,whatsappInternal));
       // Both copies and the head switch run under the same D1 transaction.
       const results=await db.batch([
         db.prepare('INSERT INTO cedi_parts SELECT ?,p.part,p.payload FROM cedi_parts p WHERE p.revision=? AND p.part<? AND NOT EXISTS(SELECT 1 FROM cedi_stage s WHERE s.id=? AND s.part=p.part) AND EXISTS(SELECT 1 FROM cedi_head WHERE id=1 AND revision=?)').bind(rev,base,count,key,base),
@@ -3661,7 +4536,8 @@ export default { async fetch(request, env) {
         const now=await db.prepare('SELECT revision FROM cedi_head WHERE id=1').first();
         if(now?.revision!==rev)return conflict();
       }
-      await noticeTables(db).then(()=>processDynamicNotices(db)).catch(()=>{});
+      // Packaging edits do not change promotion dates. The notice poll handles them independently.
+      if(!boxSizeOp)await noticeTables(db).then(()=>processDynamicNotices(db)).catch(()=>{});
       return json({revision:rev,...(voucherOp?{voucher:voucherInfo(await readVoucher(db,voucherOp.code))}:{})});
     }catch(error){return saveError(error);}
   }

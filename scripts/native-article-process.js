@@ -12,7 +12,9 @@ function sqlUnassignedOption(select){
  if(!option){option=new Option('Sin asignar','Sin asignar');select.add(option);}
  return option;
 }
+let sqlCategoryGeneration=0;
 function applyCategoryDefaults(values={}){
+ sqlCategoryGeneration++;
  for(const name of sqlCategoryNames){
   const select=form.elements[name];if(!select||select.tagName!=='SELECT')continue;
   const unassigned=sqlUnassignedOption(select);unassigned.defaultSelected=true;
@@ -23,7 +25,10 @@ function applyCategoryDefaults(values={}){
   }else select.value=unassigned.value;
  }
 }
-form.addEventListener('reset',()=>setTimeout(()=>applyCategoryDefaults(),0));
+// The reset event fires before the fields reset, so the defaults run just after it. Loading an
+// article resets the form internally and then applies its own categories; the generation check keeps
+// this late default from overwriting them.
+form.addEventListener('reset',()=>{const generation=sqlCategoryGeneration;setTimeout(()=>{if(generation===sqlCategoryGeneration)applyCategoryDefaults();},0);});
 applyCategoryDefaults();
 // Cantidad por paquete is not used: hidden, keeping its value 1 for the saved record.
 {const paquete=form.elements.paquete,label=paquete?.closest('label');if(paquete&&!paquete.value)paquete.value='1';if(label)label.hidden=true;}
@@ -91,7 +96,7 @@ function sqlArticlePayload(){
  if(cabys&&!/^\d{13}$/.test(cabys))throw Error('CABYS debe contener 13 dígitos.');
  if(form.elements.referencia.value.trim()&&(!form.elements.proveedor.value||
       form.elements.proveedor.value==='Sin asignar'))
-   throw Error('Seleccione proveedor para el código de proveedor.');
+   throw Error('Seleccioná un proveedor porque ingresaste un Código proveedor.');
  const codes=[code,barcode,form.elements.sku?.value.trim(),
     ...sqlOriginalExtraCodes()].filter(Boolean);
  const prices=sqlOriginalPriceRows();
@@ -107,6 +112,28 @@ function sqlArticlePayload(){
  return {product,general:captureTrialForm(form),costs:captureTrialForm(costsForm),
          prices:captureTrialForm(priceForm),other,taxRate:sqlArticleRates()};
 }
+// Proveedor list: the original fills it from Contactos (not in SQL yet), so the SQL suppliers
+// registered by Compras are added as options with the same value (SupplierId).
+let sqlSuppliers=[];
+function sqlFillSuppliers(){
+ const select=form.elements.proveedor;if(!select)return;
+ const current=select.value;
+ for(const s of sqlSuppliers){
+  const text=s.id+' · '+s.name;
+  const existing=Array.from(select.options).find(o=>o.value===s.id);
+  if(existing){if(existing.textContent===s.id)existing.textContent=text;continue;}
+  select.add(new Option(text,s.id));
+ }
+ if(current)select.value=current;
+ if(!select.value)select.value='Sin asignar';
+}
+async function sqlLoadSuppliers(){
+ try{const data=await sqlArticleRequest(sqlCatalogUrl+'suppliers');sqlSuppliers=data.items||[];sqlFillSuppliers();}
+ catch(error){console.warn('Proveedores SQL',error);}
+}
+form.elements.proveedor?.addEventListener('focus',sqlFillSuppliers);
+form.elements.proveedor?.addEventListener('mousedown',sqlFillSuppliers);
+sqlLoadSuppliers();
 async function sqlArticleLoad(id){
  const data=await sqlArticleRequest(sqlCatalogUrl+'native/'+id);
  if(!data.product)throw Error('Articulo SQL no encontrado.');
@@ -123,6 +150,7 @@ async function sqlArticleLoad(id){
  // Existing native renderer populates all three tabs and their dependent controls.
  loadTrialProduct(oldStyle);
  applyCategoryDefaults(Object.fromEntries((data.general||[]).filter(f=>sqlCategoryNames.includes(f[0])).map(f=>[f[0],f[1]])));
+ sqlFillSuppliers();
  sqlNativeCurrent=data;
  if(priceForm.elements.sqlTaxRate)
    priceForm.elements.sqlTaxRate.value=t.rate??'';
