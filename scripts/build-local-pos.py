@@ -22,8 +22,24 @@ if(typeof crypto.randomUUID!=='function'){
  };
 }
 </script>"""
+# Compact Handheld picker rows: name and price on top, barcode and supplier reference below, small button.
+# The extra "dialog" element selector outranks the original rules regardless of stylesheet order.
+handheld_compact_css = """<style>
+#articulos-cedi dialog.handheld-lookup [data-price-matches] tr{grid-template-columns:minmax(0,1fr) auto auto;gap:1px 10px;padding:6px 0;align-items:center}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td{display:block;padding:0;line-height:1.3}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td[hidden]{display:none}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td[data-label]::before{content:none}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td:nth-child(4){grid-area:1/1;font-weight:600}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td:nth-child(6){grid-area:1/2;font-weight:600;text-align:right;white-space:nowrap}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td:nth-child(2){grid-area:2/1;font-size:12px;color:#55606b}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td:nth-child(3){grid-area:2/2;font-size:12px;color:#55606b;text-align:right;white-space:nowrap}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td:nth-child(2)::before{content:'Barras '}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td:nth-child(3)::before{content:'Ref. '}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td:last-child{grid-area:1/3/3/4;justify-self:end;align-self:center}
+#articulos-cedi dialog.handheld-lookup [data-price-matches] td:last-child button{min-height:34px;padding:4px 12px;font-size:14px}
+</style>"""
 if '<head>' not in s: raise RuntimeError('No se encontro head')
-s=s.replace('<head>','<head>'+compat,1)
+s=s.replace('<head>','<head>'+compat+handheld_compact_css,1)
 s=s.replace('__CODEX_VISUALIZATION_WIDGET_STATE__','{}')
 def replace(old,new):
  global s
@@ -334,6 +350,8 @@ lookup_span('function buildPrintBatch(models){',' function printReturned(',r'''a
 lookup_replace('const batch=buildPrintBatch(models);','const batch=await buildPrintBatch(models);')
 lookup_replace('const product=findArticleByKey(barcode);const row=body.insertRow();','const product=sqlPrintProducts.get(barcode);const row=body.insertRow();')
 lookup_replace('lookupSequence++;cancelScan();printList.clear();renderPrintList();','lookupSequence++;cancelScan();printList.clear();sqlPrintProducts.clear();renderPrintList();')
+# Compact Handheld result rows (see handheld_compact_css) fit six products per page instead of three cards.
+lookup_replace("const perPage=dialog.classList.contains('handheld-lookup')?3:5;","const perPage=dialog.classList.contains('handheld-lookup')?6:5;")
 lookup_replace("renderPrintList();dialog.showModal();focusPriceQuery();","renderPrintList();dialog.querySelector('#price-print-pending').textContent='Impresión con diseños SQL; confirme medidas y selección de impresora.';dialog.showModal();focusPriceQuery();")
 s=s[:lookup_start]+lookup+s[lookup_end:]
 # Apply the label-tax change only after splicing the lookup block; it is located
