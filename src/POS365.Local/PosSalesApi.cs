@@ -16,16 +16,20 @@ using static CxcApi;
 internal static partial class PosSalesApi
 {
     [GeneratedRegex("^(0[1-9]|[1-9][0-9])$")] private static partial Regex BoxPattern();
+    [GeneratedRegex("^NC[0-9A-F]{24}$")] private static partial Regex VoucherPattern();
     static readonly string[] Methods=["Efectivo","Tarjeta","SINPE Móvil"];
+    const string VoucherMethod="Nota de crédito comercial";
 
     static string Validate(JsonObject r)
     {
         const string bad="Revise los artículos, los montos y el pago de la venta.";
         if(!Guid.TryParse(Str(r["id"]),out _))return "La venta no tiene un identificador válido. Recargue la página.";
         if(!BoxPattern().IsMatch(Str(r["box"])))return "Revise la caja (01 a 99).";
-        if(Truthy(r["voucherCode"])||(SafeInt(r["voucherCents"])??0)!=0)return "El pago con nota de crédito comercial está pendiente de migración a SQL Server.";
+        var voucher=SafeInt(r["voucherCents"])??-1;
+        if(voucher<0||(voucher>0)!=VoucherPattern().IsMatch(Str(r["voucherCode"]))||(voucher==0&&Truthy(r["voucherCode"])))return "Revise la nota de crédito comercial aplicada.";
         if(!IsStr(r["invoiceDate"],10,out var day)||!ValidDate(day)||!IsStr(r["date"],40,out var date)||!date.StartsWith(day+"T",StringComparison.Ordinal))return "Revisá la fecha de la factura.";
-        if(!IsStr(r["warehouse"],200,out _)||!IsStr(r["method"],60,out var method)||!Methods.Contains(method))return bad;
+        if(!IsStr(r["warehouse"],200,out _)||!IsStr(r["method"],60,out var method))return bad;
+        if(voucher==0?!Methods.Contains(method):method!=VoucherMethod&&!Methods.Any(m=>method==m+" + "+VoucherMethod))return bad;
         if(r["lines"] is not JsonArray lines||lines.Count is <1 or >500)return bad;
         long sum=0;
         foreach(var item in lines)
@@ -38,8 +42,10 @@ internal static partial class PosSalesApi
         }
         var exact=SafeInt(r["exactTotalCents"]);var total=SafeInt(r["totalCents"]);var rounding=SafeInt(r["roundingCents"]);
         if(exact!=sum||total is not long tot||tot<0||rounding!=tot-sum||Math.Abs(tot-sum)>250)return "El total cambió. Regresá y revisá el monto.";
-        var received=SafeInt(r["receivedCents"]);var change=SafeInt(r["changeCents"]);
-        if(method=="Efectivo"?received is not long rc||rc<tot||change!=rc-tot||SafeInt(r["cashReceivedCents"])!=rc:received!=tot||change!=0||SafeInt(r["otherPaymentCents"])!=tot)
+        // Cash may give change; card, SINPE and the credit note pay exactly. received = cash + other + note.
+        var received=SafeInt(r["receivedCents"]);var change=SafeInt(r["changeCents"]);var cash=SafeInt(r["cashReceivedCents"])??0;var other=SafeInt(r["otherPaymentCents"])??0;
+        if(voucher>tot)return "La compra debe cubrir el monto completo de la nota.";
+        if(received is not long rc||rc<tot||change!=rc-tot||cash<0||other<0||cash+other+voucher!=rc||(other>0&&change!=0))
             return "El monto recibido debe cubrir el total de la venta.";
         return "";
     }
@@ -57,12 +63,15 @@ internal static partial class PosSalesApi
         group.MapGet("",async Task<IResult> (CancellationToken ct)=>{
             try{
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-                var sales=new List<JsonNode>();
-                await using var cmd=Cmd(db,null,"SELECT Payload FROM dbo.POS365_PosSale ORDER BY CreatedAt,InvoiceNumber");
-                await using var rd=await cmd.ExecuteReaderAsync(ct);
-                while(await rd.ReadAsync(ct))sales.Add(JsonNode.Parse(rd.GetString(0))!);
-                return Results.Ok(new {sales});
-            }catch(SqlException ex){app.Logger.LogWarning("POS sales GET SQL {Number}",ex.Number);return Results.Json(new {error="No se pudieron consultar las ventas en SQL Server. Inicialice el esquema 27."},statusCode:503);}
+                var sales=new List<JsonNode>();var returns=new List<JsonNode>();
+                await using(var cmd=Cmd(db,null,"SELECT Payload FROM dbo.POS365_PosSale ORDER BY CreatedAt,InvoiceNumber"))
+                await using(var rd=await cmd.ExecuteReaderAsync(ct))
+                    while(await rd.ReadAsync(ct))sales.Add(JsonNode.Parse(rd.GetString(0))!);
+                await using(var cmd=Cmd(db,null,"SELECT Payload FROM dbo.POS365_PosReturn ORDER BY CreatedAt,ReturnId"))
+                await using(var rd=await cmd.ExecuteReaderAsync(ct))
+                    while(await rd.ReadAsync(ct))returns.Add(JsonNode.Parse(rd.GetString(0))!);
+                return Results.Ok(new {sales,returns});
+            }catch(SqlException ex){app.Logger.LogWarning("POS sales GET SQL {Number}",ex.Number);return Results.Json(new {error="No se pudieron consultar las ventas en SQL Server. Inicialice el esquema 28."},statusCode:503);}
         });
 
         group.MapPost("",async Task<IResult> (JsonElement raw,HttpContext context,CancellationToken ct)=>{
@@ -129,6 +138,13 @@ internal static partial class PosSalesApi
                         ("@qty",SqlDbType.Decimal,0,Math.Round((decimal)l["quantity"]!.GetValue<double>(),6)),("@total",SqlDbType.BigInt,0,SafeInt(l["totalCents"])!.Value));
                     line.Parameters["@qty"].Precision=19;line.Parameters["@qty"].Scale=6;
                     await line.ExecuteNonQueryAsync(ct);
+                }
+                var voucherCents=SafeInt(receipt["voucherCents"])!.Value;
+                if(voucherCents>0)
+                {
+                    await using var redeem=Cmd(db,tx,"UPDATE dbo.POS365_PosVoucher SET RedeemedSaleId=@sale,RedeemedAt=SYSUTCDATETIME() WHERE Code=@code AND Cents=@cents AND RedeemedSaleId IS NULL AND ExpiresAt>SYSUTCDATETIME()",
+                        ("@sale",SqlDbType.UniqueIdentifier,0,saleId),("@code",SqlDbType.Char,26,Str(receipt["voucherCode"])),("@cents",SqlDbType.BigInt,0,voucherCents));
+                    if(await redeem.ExecuteNonQueryAsync(ct)!=1)return Results.Conflict(new {error="La nota de crédito comercial no está disponible, venció o ya fue utilizada."});
                 }
                 await tx.CommitAsync(ct);
                 return Results.Ok(new {sale=receipt,alreadySaved=false});

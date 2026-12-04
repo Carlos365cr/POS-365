@@ -182,5 +182,6 @@ PerishablesApi.Map(app, cs.ConnectionString);
 NoticesApi.Map(app, cs.ConnectionString);
 CommercialNotesApi.Map(app, cs.ConnectionString);
 PosSalesApi.Map(app, cs.ConnectionString);
+PosReturnsApi.Map(app, cs.ConnectionString);
 app.MapFallback("/api/{**path}", () => Results.Json(new { error = "Funcion del POS pendiente de migracion; no se ha guardado ninguna operacion." }, statusCode: 501));
 app.Run();

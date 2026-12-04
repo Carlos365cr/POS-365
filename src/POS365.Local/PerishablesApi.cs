@@ -5,7 +5,7 @@ using Microsoft.Data.SqlClient;
 // Análisis perecederos in SQL Server (schema 24), one list per kind (vegetal, animal). The report sums
 // the SQL purchase lines of the listed products by the day the purchase was registered in Costa Rica
 // time (UTC-6 all year), with the line total rounded to cents as the original summed totalCents.
-// Sales sum the line totals of the SQL POS sales (schema 27) by invoice day. The screen adds the CABYS tax rate.
+// Sales sum the line totals of the SQL POS sales (schema 27) by invoice day, less the returns (schema 28) by return day. The screen adds the CABYS tax rate.
 internal static class PerishablesApi
 {
     internal sealed record Change(Guid[]? Add,Guid[]? Remove);
@@ -60,7 +60,7 @@ internal static class PerishablesApi
             try{
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
                 await using var cmd=new SqlCommand("""
-                    SELECT p.ProductId,p.Barcode,p.Code,p.Name,ISNULL(c3.Value,N'Sin asignar'),p.Cabys,ISNULL(x.PurchaseCents,0),ISNULL(x.NonCrc,0),ISNULL(v.SalesCents,0)
+                    SELECT p.ProductId,p.Barcode,p.Code,p.Name,ISNULL(c3.Value,N'Sin asignar'),p.Cabys,ISNULL(x.PurchaseCents,0),ISNULL(x.NonCrc,0),ISNULL(v.SalesCents,0)+ISNULL(w.ReturnCents,0)
                     FROM dbo.POS365_PerishableProduct m JOIN dbo.POS365_Product p ON p.ProductId=m.ProductId
                     OUTER APPLY(SELECT TOP(1) NULLIF(LTRIM(RTRIM(f.FieldValue)),N'') Value FROM dbo.POS365_ProductField f
                                 WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'categoria3' ORDER BY f.FieldIndex) c3
@@ -71,6 +71,8 @@ internal static class PerishablesApi
                                 WHERE l.ProductId=p.ProductId AND pu.CreatedAt>=@start AND pu.CreatedAt<@end) x
                     OUTER APPLY(SELECT SUM(sl.TotalCents) SalesCents FROM dbo.POS365_PosSaleLine sl JOIN dbo.POS365_PosSale s ON s.SaleId=sl.SaleId
                                 WHERE sl.ProductId=p.ProductId AND s.Status='completed' AND s.SaleDay>=@from AND s.SaleDay<=@to) v
+                    OUTER APPLY(SELECT SUM(rl.TotalCents) ReturnCents FROM dbo.POS365_PosReturnLine rl JOIN dbo.POS365_PosReturn r ON r.ReturnId=rl.ReturnId
+                                WHERE rl.ProductId=p.ProductId AND r.Status='recorded' AND r.ReturnDay>=@from AND r.ReturnDay<=@to) w
                     WHERE m.Kind=@kind ORDER BY m.AddedAt,m.ProductId
                     """,db);
                 cmd.Parameters.Add("@kind",SqlDbType.VarChar,10).Value=kind;
@@ -115,9 +117,13 @@ internal static class PerishablesApi
                         purchases[rd.GetInt32(0)-1]=rd.GetInt64(1);
                     }
                 await using(var sold=new SqlCommand("""
-                    SELECT MONTH(s.SaleDay),SUM(sl.TotalCents) FROM dbo.POS365_PosSaleLine sl JOIN dbo.POS365_PosSale s ON s.SaleId=sl.SaleId
-                    JOIN dbo.POS365_PerishableProduct m ON m.ProductId=sl.ProductId AND m.Kind=@kind
-                    WHERE s.Status='completed' AND YEAR(s.SaleDay)=@year GROUP BY MONTH(s.SaleDay)
+                    SELECT MONTH(d),SUM(c) FROM(
+                     SELECT s.SaleDay d,sl.TotalCents c FROM dbo.POS365_PosSaleLine sl JOIN dbo.POS365_PosSale s ON s.SaleId=sl.SaleId
+                     JOIN dbo.POS365_PerishableProduct m ON m.ProductId=sl.ProductId AND m.Kind=@kind WHERE s.Status='completed' AND YEAR(s.SaleDay)=@year
+                     UNION ALL
+                     SELECT r.ReturnDay,rl.TotalCents FROM dbo.POS365_PosReturnLine rl JOIN dbo.POS365_PosReturn r ON r.ReturnId=rl.ReturnId
+                     JOIN dbo.POS365_PerishableProduct m ON m.ProductId=rl.ProductId AND m.Kind=@kind WHERE r.Status='recorded' AND YEAR(r.ReturnDay)=@year
+                    ) t GROUP BY MONTH(d)
                     """,db))
                 {
                     sold.Parameters.Add("@kind",SqlDbType.VarChar,10).Value=kind;sold.Parameters.Add("@year",SqlDbType.Int).Value=year;

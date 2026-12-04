@@ -88,7 +88,6 @@ catch(error){feedback.textContent=error.message;return;}
 finally{sqlBusy=false;entry.inert=false;}
 forcedPosProduct=null;
 '''+s[end:]
-replace("if(/^NC[0-9A-F]{24}$/i.test(code)){", "if(/^NC[0-9A-F]{24}$/i.test(code)){feedback.textContent='Notas comerciales pendientes de migración.';return;}\nif(false){")
 start=s.index('function searchPosProducts(){');end=s.index('\nfunction openPosProducts()',start)
 s=s[:start]+'''async function searchPosProducts(){
  const sequence=++sqlSearchSequence;
@@ -106,15 +105,16 @@ s=s[:start]+'''async function searchPosProducts(){
 # Facturación POS sales in SQL Server (schema 27): the original payment flow builds the receipt as before and
 # sends it to /api/pos/sales, which checks the amounts, links each line to a SQL product and gives the box's
 # next invoice number. The sales list is read from SQL so numbering, reports and the returns lookup see them.
-# A lost answer is retried with the same receipt id, so it cannot create a second invoice. Paying with a
-# commercial note and saving returns are not migrated yet and say so without saving anything.
+# A lost answer is retried with the same receipt id, so it cannot create a second invoice. Returns (schema 28)
+# go to /api/pos/returns, which recalculates the amounts from the original sale; a refund by commercial credit
+# note issues the voucher there, and a sale paying with one redeems it in the same transaction.
 replace("trialCompletedSales.push(receipt);\ntry{\n await persistPurchaseConfirmed(undefined,activePosVoucher?{kind:'redeem',code:activePosVoucher.code,recordId:receipt.id,cents:activePosVoucher.cents}:undefined);\n}catch(error){",
  "try{\n Object.assign(receipt,await sqlPosSaleSave(receipt));trialCompletedSales.push(receipt);\n}catch(error){")
 replace("function nextPosInvoiceNumber(sales,box='01'){",r"""let sqlPosPending=null;
 async function sqlPosSalesLoad(){
  const r=await fetch('/api/pos/sales',{cache:'no-store'});const data=await r.json().catch(()=>({}));
  if(!r.ok)throw Error(data.error||'No se pudieron consultar las ventas en SQL Server (HTTP '+r.status+').');
- trialCompletedSales=data.sales;try{refreshPosInvoiceNumber();}catch{}
+ trialCompletedSales=data.sales;trialPosReturns=data.returns||[];try{refreshPosInvoiceNumber();}catch{}
  return trialCompletedSales;
 }
 async function sqlPosSaleSave(receipt){
@@ -133,15 +133,33 @@ async function sqlPosSaleSave(receipt){
 function nextPosInvoiceNumber(sales,box='01'){""")
 replace("paymentDoneDialog.innerHTML='<header><h3 id=\"pos-payment-done-title\">Venta de prueba completada</h3></header><p data-receipt></p><p>Registro local de prueba. Sin cobro bancario ni emisión electrónica.</p>",
  "paymentDoneDialog.innerHTML='<header><h3 id=\"pos-payment-done-title\">Venta guardada en SQL Server</h3></header><p data-receipt></p><p>Documento interno. Sin cobro bancario ni emisión electrónica.</p>")
-replace("if(trialPosReturns.some(r=>r.id===draftId))throw Error('Esta devolución ya fue registrada.');",
- "throw Error('Las devoluciones están pendientes de migración a SQL Server. No se guardó nada.');if(trialPosReturns.some(r=>r.id===draftId))throw Error('Esta devolución ya fue registrada.');")
+replace("trialPosReturns.push(record);const voucher=await persistPurchaseConfirmed(undefined,method==='voucher'?{kind:'issue',code:draftCode,recordId:draftId,cents:record.refundCents}:undefined);",
+ "const saved=await sqlPosReturnSave(record);Object.assign(record,saved.record);trialPosReturns.push(record);const voucher=saved.voucher;")
+replace("function posVoucherLookup(code){\n","function posVoucherLookup(code){return sqlPosVoucherLookup(code);\n")
+replace("function parsePosRefundAmount(value){",r"""async function sqlPosReturnSave(record){
+ let r;
+ try{r=await fetch('/api/pos/returns',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(record)});}
+ catch(e){throw Error('No hubo respuesta de SQL Server. Vuelva a confirmar: no se duplicará la devolución.');}
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'SQL Server no respondió (HTTP '+r.status+').');
+ return data;
+}
+async function sqlPosVoucherLookup(code){
+ let r;
+ try{r=await fetch('/api/pos/vouchers?'+new URLSearchParams({code}),{cache:'no-store'});}
+ catch(e){throw Error('No se recibió respuesta del servidor.');}
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'No se pudo consultar la nota.');
+ return data;
+}
+function parsePosRefundAmount(value){""")
 # 1.97 added more optional parameters (boxSizeOp, internalBillOp, whatsappOps); any list is accepted.
 snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=false,blockEmail,voucherOp[^)]*\)\{',s)
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
 replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
-replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Las ventas se guardan en SQL Server (sin pago con nota comercial ni devoluciones) y no mueven inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
+replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Las ventas, devoluciones y notas de crédito comercial se guardan en SQL Server y no mueven inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
 # Disable clear while a lookup is in flight, so delayed responses cannot refill a cleared cart.
