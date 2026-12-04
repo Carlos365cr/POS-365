@@ -110,7 +110,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -798,6 +798,41 @@ replace("""async function persistPayment(record){
 replace("if(!existing&&payments.length>=20){throw new Error('Esta demostración admite hasta 20 abonos de prueba.');}","")
 replace("restore(cxpHost?.widgetState);renderMain();renderPayments();","payments=structuredClone(sqlCxpData.payments);renderMain();renderPayments();")
 replace("main.textContent='Cargando saldos CXP…';try{await refreshCommercialLedger();render();","main.textContent='Cargando saldos CXP…';try{await refreshCommercialLedger();await sqlCxpLoad();render();")
+# FMG in SQL Server (schema 22): the product list lives in POS365_FmgProduct, the picker searches
+# the SQL catalog and the report sums the SQL purchases of those products (/api/fmg). The original
+# header, picker dialog and removal dialog are kept; only the data paths are replaced.
+fmg_a=s.index('function installFmgProducts(main){')
+fmg_end=' refreshFmgProducts=refresh;refresh();\n}'
+fmg_b=s.index(fmg_end,fmg_a)+len(fmg_end)
+fmg_old=s[fmg_a:fmg_b]
+fmg_head=fmg_old[:fmg_old.index(" let applied=")]
+fmg_p0=fmg_old.index(" const picker=document.createElement('dialog');")
+fmg_picker=fmg_old[fmg_p0:fmg_old.index("let selected=new Set(),page=0;\n",fmg_p0)]
+fmg_r0=fmg_old.index(" const remove=document.createElement('dialog');")
+fmg_remove=fmg_old[fmg_r0:fmg_old.index("q('[data-fmg-delete]').onclick=",fmg_r0)]
+s=s[:fmg_a]+fmg_head+r"""let applied={from:q('[data-fmg-from]').value,to:today,query:''},busy=false,marked=new Set(),list=[];
+ const api=async(path,body)=>{const r=await fetch('/api/fmg/'+path,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});const data=await r.json().catch(()=>({}));if(!r.ok)throw Error(data.error||'FMG no respondió (HTTP '+r.status+').');return data;};
+ function updateListDelete(){q('[data-fmg-delete]').disabled=busy||!marked.size;}
+ function paintList(){const body=q('[data-fmg-list]');body.replaceChildren();for(const product of list){const tr=body.insertRow(),td=tr.insertCell(),check=document.createElement('input');check.type='checkbox';check.checked=marked.has(product.id);check.disabled=busy;check.setAttribute('aria-label','Marcar '+product.name);check.onchange=()=>{check.checked?marked.add(product.id):marked.delete(product.id);updateListDelete();};td.append(check);for(const value of [product.code,product.supplierCode||'—',product.name])tr.insertCell().textContent=value;}if(!body.children.length){const td=body.insertRow().insertCell();td.colSpan=4;td.textContent='No hay códigos incluidos en FMG.';}updateListDelete();}
+ function paint(result){paintList();const body=q('[data-fmg-report]');body.replaceChildren();for(const item of result.rows){const tr=body.insertRow();for(const value of [item.supplierCode||'Sin código proveedor',item.name,Number(item.quantity).toLocaleString('es-CR',{maximumFractionDigits:6}),formatPosProductMoney(item.totalCents/100,'Colón'),item.invoice,item.supplier])tr.insertCell().textContent=value;}
+  if(!result.rows.length){const td=body.insertRow().insertCell();td.colSpan=6;td.textContent=list.length?'No hay compras de estos productos en el período consultado.':'Usá Incluir para seleccionar productos.';}
+  q('[data-fmg-total]').textContent='Total compra con IVA: '+formatPosProductMoney(result.totalCents/100,'Colón');status.textContent=list.length+' productos incluidos · '+result.rows.length+' registros por producto y factura.';
+ }
+ const report=(from,to,query)=>api('report?'+new URLSearchParams({from,to,q:query}));
+ async function refresh(){try{list=(await api('products')).items;paint(await report(applied.from,applied.to,applied.query));}catch(error){paintList();status.textContent=error.message;}}
+ q('form').onsubmit=async e=>{e.preventDefault();const from=q('[data-fmg-from]').value,to=q('[data-fmg-to]').value,query=q('[data-fmg-query]').value;try{const result=await report(from,to,query);applied={from,to,query};paint(result);}catch(error){status.textContent=error.message;}};
+"""+fmg_picker+r"""let selected=new Set(),page=0,pickerSeq=0,pickerData=null,pickerTimer;
+ function pickerButtons(){const pages=pickerData?.pages||1;picker.querySelector('[data-count]').textContent=pickerData?pickerData.total+' productos · Página '+(page+1)+' de '+pages:'Buscando en SQL Server…';picker.querySelector('[data-prev]').disabled=busy||page===0;picker.querySelector('[data-next]').disabled=busy||page+1>=pages;picker.querySelector('[data-close]').disabled=busy;picker.querySelector('[data-select]').disabled=busy||!selected.size;picker.querySelector('[data-select]').textContent='Seleccionar'+(selected.size?' ('+selected.size+')':'');}
+ function paintPicker(){const body=picker.querySelector('tbody');body.replaceChildren();const included=new Set(list.map(p=>p.id));for(const p of pickerData?.items||[]){const tr=body.insertRow(),td=tr.insertCell(),check=document.createElement('input');check.type='checkbox';check.checked=included.has(p.id)||selected.has(p.id);check.disabled=busy||included.has(p.id);check.setAttribute('aria-label','Marcar '+p.name);check.onchange=()=>{check.checked?selected.add(p.id):selected.delete(p.id);pickerButtons();};td.append(check);for(const value of [p.code,p.supplierCode||'—',p.name])tr.insertCell().textContent=value;}pickerButtons();}
+ async function renderPicker(){const seq=++pickerSeq;try{const data=await api('catalog?'+new URLSearchParams({code:picker.querySelector('[data-code]').value,name:picker.querySelector('[data-name]').value,page}));if(seq!==pickerSeq)return;pickerData=data;page=data.page;paintPicker();}catch(error){if(seq===pickerSeq)picker.querySelector('[data-count]').textContent=error.message;}}
+ q('[data-fmg-include]').onclick=()=>{selected.clear();page=0;pickerData=null;picker.querySelector('[data-code]').value='';picker.querySelector('[data-name]').value='';paintPicker();renderPicker();picker.showModal();picker.querySelector('[data-code]').focus();};
+ for(const input of picker.querySelectorAll('input[type=search]')){input.oninput=()=>{page=0;clearTimeout(pickerTimer);pickerTimer=setTimeout(renderPicker,250);};input.onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();page=0;clearTimeout(pickerTimer);renderPicker();}};}
+ picker.querySelector('[data-prev]').onclick=()=>{page--;renderPicker();};picker.querySelector('[data-next]').onclick=()=>{page++;renderPicker();};picker.querySelector('[data-close]').onclick=()=>{if(!busy)picker.close();};picker.oncancel=e=>{if(busy)e.preventDefault();};
+ async function saveList(change,onSaved){busy=true;panel.querySelectorAll('input,button').forEach(el=>el.disabled=true);pickerButtons();try{list=(await api('products',change)).items;marked.clear();onSaved();try{paint(await report(applied.from,applied.to,applied.query));}catch(error){status.textContent='Lista guardada. '+error.message;}}catch(error){status.textContent='No se confirmó el guardado de FMG: '+error.message;}finally{busy=false;panel.querySelectorAll('input,button').forEach(el=>el.disabled=false);paintList();paintPicker();}}
+ picker.querySelector('[data-select]').onclick=async()=>{if(busy)return;const included=new Set(list.map(p=>p.id)),additions=[...selected].filter(id=>!included.has(id));if(additions.length)await saveList({add:additions},()=>picker.close());};
+"""+fmg_remove+r"""q('[data-fmg-delete]').onclick=()=>{if(!busy&&marked.size)remove.showModal();};remove.querySelector('[data-no]').onclick=()=>{if(!busy)remove.close();};remove.oncancel=e=>{if(busy)e.preventDefault();};remove.querySelector('[data-yes]').onclick=async()=>{if(busy||!marked.size)return;remove.querySelectorAll('button').forEach(b=>b.disabled=true);await saveList({remove:[...marked]},()=>remove.close());remove.querySelectorAll('button').forEach(b=>b.disabled=false);};
+ refreshFmgProducts=refresh;refresh();
+}"""+s[fmg_b:]
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -806,7 +841,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
