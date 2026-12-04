@@ -32,13 +32,18 @@ public static class CatalogApi
     public static void Map(WebApplication app,string connectionString)
     {
         // Shared read model for the original provider-code and dynamics screens.
-        app.MapGet("/api/catalog/modules", (int? page)=>Guard(async()=>{
+        app.MapGet("/api/catalog/modules", (int? page,int? size)=>Guard(async()=>{
             int n=page??1;if(n<1||n>100000)throw new ArgumentException("Página inválida.");
+            // Loading 18k products 100 at a time took ~77 s; the screens ask for 2000 per page (~5 s total).
+            int s=size??100;if(s<1||s>2000)throw new ArgumentException("Tamaño de página inválido.");
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
+            // SQL Server 2014 has no JSON functions: identifiers come back as FOR XML and the
+            // promotions object is extracted in C#. OtherJson is only sent when it holds promotions,
+            // so product photos stored there are not transferred for every catalog row.
             await using var cmd=Cmd(db,null,"""
                 SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Version,e.GeneralJson,e.PricesJson,
-                       JSON_QUERY(e.OtherJson,'$.promotions'),r.Amount,r.Currency,
-                       (SELECT i.Identifier AS code FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId ORDER BY i.Identifier FOR JSON PATH),
+                       CASE WHEN CHARINDEX(N'"promotions"',e.OtherJson)>0 THEN e.OtherJson END,r.Amount,r.Currency,
+                       CAST((SELECT i.Identifier AS c FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId ORDER BY i.Identifier FOR XML PATH(''),TYPE) AS nvarchar(max)),
                        supplier.SupplierId,supplier.SupplierName
                 FROM dbo.POS365_Product p
                 LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId
@@ -47,19 +52,31 @@ public static class CatalogApi
                     WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'proveedor'
                     ORDER BY f.FieldIndex) provider
                 LEFT JOIN dbo.POS365_PurchaseSupplier supplier ON supplier.SupplierId=provider.FieldValue
-                ORDER BY p.Code,p.ProductId OFFSET @offset ROWS FETCH NEXT 101 ROWS ONLY
-                """,("@offset",(n-1)*100));
+                ORDER BY p.Code,p.ProductId OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
+                """,("@offset",(n-1)*s),("@take",s+1));
             await using var rd=await cmd.ExecuteReaderAsync();var items=new List<object>();
             while(await rd.ReadAsync()){
                 JsonElement Fields(int i,string fallback)=>JsonSerializer.Deserialize<JsonElement>(rd.IsDBNull(i)?fallback:rd.GetString(i));
-                var codes=Fields(10,"[]").EnumerateArray().Select(x=>x.GetProperty("code").GetString()).ToArray();
+                JsonElement Promotions(int i){
+                    // Same result JSON_QUERY gave: the promotions object, or {} when absent or not an object.
+                    if(!rd.IsDBNull(i)){
+                        try{
+                            using var other=JsonDocument.Parse(rd.GetString(i));
+                            if(other.RootElement.ValueKind==JsonValueKind.Object&&other.RootElement.TryGetProperty("promotions",out var p)&&p.ValueKind==JsonValueKind.Object)
+                                return p.Clone();
+                        }catch(JsonException){}
+                    }
+                    return JsonSerializer.Deserialize<JsonElement>("{}");
+                }
+                var codes=rd.IsDBNull(10)?Array.Empty<string>():
+                    System.Xml.Linq.XElement.Parse("<r>"+rd.GetString(10)+"</r>").Elements("c").Select(x=>x.Value).ToArray();
                 items.Add(new {id=rd.GetGuid(0),code=rd.GetString(1),barcode=rd.GetString(2),name=rd.GetString(3),
                     version=Convert.ToBase64String((byte[])rd[4]),general=Fields(5,"[]"),prices=Fields(6,"[]"),
-                    promotions=Fields(7,"{}"),price=rd.IsDBNull(8)?(decimal?)null:rd.GetDecimal(8),
+                    promotions=Promotions(7),price=rd.IsDBNull(8)?(decimal?)null:rd.GetDecimal(8),
                     currency=rd.IsDBNull(9)?"Colón":rd.GetString(9),codes,
                     supplierId=rd.IsDBNull(11)?"":rd.GetString(11),supplierName=rd.IsDBNull(12)?"":rd.GetString(12)});
             }
-            return Results.Ok(new {items=items.Take(100),hasMore=items.Count>100});
+            return Results.Ok(new {items=items.Take(s),hasMore=items.Count>s});
         })).RequireAuthorization(p=>p.RequireRole("Admin"));
 
         // A dynamics edit updates only the promotion fields, with optimistic concurrency.

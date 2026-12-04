@@ -8,7 +8,7 @@ async function sqlModulesRequest(url,options={}){
 async function sqlModulesRead(){
  const products=[];
  for(let page=1;;page++){
-  const data=await sqlModulesRequest('/api/catalog/modules?page='+page);
+  const data=await sqlModulesRequest('/api/catalog/modules?page='+page+'&size=2000');
   products.push(...data.items.map(p=>({...p,details:{general:p.general,prices:p.prices,promotions:p.promotions||{}}})));
   if(!data.hasMore)return products;
   if(page===100000)throw Error('El catálogo excede el límite de consulta.');
