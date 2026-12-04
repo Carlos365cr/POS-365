@@ -168,5 +168,6 @@ PurchaseRegistrationApi.Map(app, cs.ConnectionString);
 PrintDesignApi.Map(app, cs.ConnectionString);
 CashOutApi.Map(app, cs.ConnectionString);
 ContactsApi.Map(app, cs.ConnectionString);
+CategoriesApi.Map(app, cs.ConnectionString);
 app.MapFallback("/api/{**path}", () => Results.Json(new { error = "Funcion del POS pendiente de migracion; no se ha guardado ninguna operacion." }, statusCode: 501));
 app.Run();

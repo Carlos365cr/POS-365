@@ -110,7 +110,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -575,6 +575,34 @@ window.sqlContactsSync=async()=>{
  }catch(e){message.textContent='No se pudieron cargar los contactos desde SQL Server: '+e.message;}
 })();
 })();""")
+# Categorías in SQL Server (schema 14): the directory loads from /api/categories, and saving waits
+# for the server, which also renames or reclassifies the products that use the category.
+replace("let categoryViewRefresh=()=>{};","""let categoryViewRefresh=()=>{};
+async function sqlCategoryLoad(){
+ try{
+  const r=await fetch('/api/categories',{cache:'no-store'});const data=await r.json().catch(()=>({}));
+  if(!r.ok)throw Error(data.error||'HTTP '+r.status);
+  categoryDirectory=data.items;refreshCategoryChoices();
+ }catch(e){console.warn('Categorías SQL',e);}
+}
+async function sqlCategorySave(operation,origin,next){
+ const r=await fetch('/api/categories/save',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({operation,id:(origin||next).id,revision:origin?.revision||0,category:next})});
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'No se guardó la categoría en SQL Server (HTTP '+r.status+').');
+ const values=categoryLevels.map(level=>form.elements['categoria'+level].value);
+ categoryDirectory=data.items;refreshCategoryChoices();
+ categoryLevels.forEach((level,i)=>{const select=form.elements['categoria'+level];if([...select.options].some(o=>o.value===values[i]))select.value=values[i];});
+ return data.category;
+}""")
+replace("""   await persistPurchaseConfirmed();
+   fill(next);notice.textContent=next?'Categoría guardada.':'Categoría eliminada.';""","""   const sqlSaved=await sqlCategorySave(op,origin,next);
+   fill(sqlSaved);notice.textContent=sqlSaved?'Categoría guardada en SQL Server.':'Categoría eliminada en SQL Server.';""")
+replace("if(op==='Exclusion'&&!applied){refusal","if(op==='Exclusion'){refusal")
+replace("""installCatalog(root.querySelector('.categories-view'));
+installCategorySearch();""","""installCatalog(root.querySelector('.categories-view'));
+installCategorySearch();
+sqlCategoryLoad();""")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -583,7 +611,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
