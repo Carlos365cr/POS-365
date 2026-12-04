@@ -43,7 +43,7 @@ internal static class RestrictionsApi
         return new {client,revision,entries,history=history.Take(100).Select(h=>h.Row),next=history.Count>100?history[99].Id:(int?)null};
     }
     // An internal client is an active, saved contact whose "esClienteInterno" box is checked.
-    static async Task<bool> InternalClient(SqlConnection db,SqlTransaction tx,string client,CancellationToken ct)
+    internal static async Task<bool> InternalClient(SqlConnection db,SqlTransaction tx,string client,CancellationToken ct)
     {
         await using var cmd=new SqlCommand("SELECT RecordJson FROM dbo.POS365_Contact WHERE ContactId=@id AND IsActive=1 AND Status='saved'",db,tx);
         cmd.Parameters.Add("@id",SqlDbType.NVarChar,100).Value=client;

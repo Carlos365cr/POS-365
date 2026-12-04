@@ -158,7 +158,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Cerrar sesión','Usuarios y permisos','Facturación interna'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Las ventas, devoluciones y notas de crédito comercial se guardan en SQL Server y no mueven inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -1131,6 +1131,55 @@ replace("function cashierRequest(body){","""function sqlCashierRequest(body){
 function cashierRequest(body){if(window.parent===window)return sqlCashierRequest(body);""")
 replace("status.textContent='Solo la cuenta máster administra los cajeros. El ojo muestra únicamente la nueva clave que está escribiendo.';",
  "status.textContent='Solo un administrador administra los cajeros. El ojo muestra únicamente la nueva clave que está escribiendo.';")
+# Facturación interna 1.97 in SQL Server (schema 41), part 1: the number of each invoice (00000001) or
+# return (D00000001) comes from /api/internal-documents/number; Procesar sends the document to
+# /api/internal-documents, which checks it as 1.97 did (amounts, payment, internal client, article codes,
+# restricted products) and moves the stock of the warehouse. The articles come from SQL by code (Enter/Tab),
+# in F2 · Buscar artículo and for Extraer compra; the Historial de movimientos of Artículos reads the documents.
+replace("const lookupInvoiceScan=resolveArticleCodes,invoiceScanKey=articleRecordKey;","""const lookupInvoiceScan=resolveArticleCodes,invoiceScanKey=articleRecordKey;
+ const sqlInternalFetched=new Set();let sqlPickerSeq=0,sqlPickerTimer=0;
+ async function sqlInternalApi(path,options){
+  let r;try{r=await fetch('/api/internal-documents'+path,{cache:'no-store',...options});}catch{throw Error('Sin conexión con el servidor. No se guardó nada.');}
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){const e=Error(d.error||'SQL Server no respondió (HTTP '+r.status+').');e.conflicts=d.conflicts;throw e;}
+  return d;
+ }
+ async function sqlInternalProducts(params){const d=await sqlInternalApi('/products?'+new URLSearchParams(params));for(const p of d.items)savedTrialProducts.set(p.barcode||p.id,p);return d.items;}
+ async function sqlInternalSave(data){
+  try{await sqlInternalApi('',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)});}
+  catch(error){if(Array.isArray(error.conflicts)&&error.conflicts.length)throw Error(error.message+' Líneas: '+error.conflicts.map(c=>c.item+' ('+c.code+' '+c.name+')').join(', '));throw error;}
+  sqlInternalFetched.clear();
+ }""")
+replace("  window.parent.postMessage({type:'pos365-invoice-number',draft,documentKind:kind},new URL(document.baseURI).origin,[channel.port2]);",
+ "  if(window.parent===window){sqlInternalApi('/number',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({draft,documentKind:kind})}).then(d=>finish((kind==='return'?/^D\\d{8}$/:/^\\d{8}$/).test(d.number)?d.number:null),()=>finish(null));return;}\n  window.parent.postMessage({type:'pos365-invoice-number',draft,documentKind:kind},new URL(document.baseURI).origin,[channel.port2]);")
+replace("function prepare(){const f=dialog.querySelector('form');refreshBillingUser();",
+ "function prepare(){const f=dialog.querySelector('form');if(window.parent===window&&!billingSession)fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{if(u?.username&&!billingSession){billingSession={email:String(u.username).toLowerCase(),name:u.displayName||u.username};refreshBillingUser();}}).catch(()=>{});refreshBillingUser();")
+replace("try{await persistPurchaseConfirmed(undefined,undefined,undefined,data);}catch(error){",
+ "try{if(window.parent===window)await sqlInternalSave(data);else await persistPurchaseConfirmed(undefined,undefined,undefined,data);}catch(error){")
+replace("scanBody.addEventListener('keydown',event=>{\n  if(event.target.name!=='linea0'||","""scanBody.addEventListener('keydown',async event=>{
+  if(window.parent!==window||event.sqlReplay||event.target.name!=='linea0'||!['Enter','Tab'].includes(event.key)||event.shiftKey)return;
+  const input=event.target,code=input.value.trim();if(!code||sqlInternalFetched.has(code))return;
+  event.preventDefault();event.stopImmediatePropagation();if(event.repeat)return;
+  try{await sqlInternalProducts({code});sqlInternalFetched.add(code);}catch(error){invoiceStatus.textContent=error.message;return;}
+  const replay=new KeyboardEvent('keydown',{key:event.key,bubbles:true,cancelable:true});replay.sqlReplay=true;input.dispatchEvent(replay);
+ },true);
+ scanBody.addEventListener('keydown',event=>{
+  if(event.target.name!=='linea0'||""")
+replace("function searchPicker(){renderPicker();}","""function searchPicker(){
+  renderPicker();if(window.parent!==window)return;
+  clearTimeout(sqlPickerTimer);const term=searchBox.value.trim(),seq=++sqlPickerSeq;if(term.length<2)return;
+  sqlPickerTimer=setTimeout(async()=>{
+   qPicker('[data-count]').textContent='Buscando en SQL Server…';
+   try{const items=await sqlInternalProducts({q:term});if(seq!==sqlPickerSeq||!articlePicker.open)return;const known=new Set(available.map(p=>String(invoiceScanKey(p))));for(const p of items)if(!known.has(String(invoiceScanKey(p))))available.push(p);renderPicker();}
+   catch(error){if(seq===sqlPickerSeq)qPicker('[data-count]').textContent=error.message;}
+  },300);
+ }""")
+replace("dialog.querySelector('[data-ii-extract]').onclick=()=>{if(!requireInvoiceClient())return;extractPage=0;",
+ "dialog.querySelector('[data-ii-extract]').onclick=async()=>{if(!requireInvoiceClient())return;if(window.parent===window)await window.sqlPurchasesLoad?.();extractPage=0;")
+replace("function extractPurchase(purchase){if(!requireInvoiceClient())return;",
+ "async function extractPurchase(purchase){if(!requireInvoiceClient())return;if(window.parent===window){const ids=[...new Set((purchase.lines||[]).map(l=>String(l.lotProductKey||'')).filter(k=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(k)))];try{if(ids.length)await sqlInternalProducts({ids:ids.join(',')});}catch(error){eq('[data-status]').textContent=error.message;return;}}")
+replace("if(!sharedPurchaseStorage||window.parent===window)return internalMovementRecords;",
+ "if(window.parent===window){const r=await fetch('/api/internal-documents',{cache:'no-store'});const d=await r.json().catch(()=>({}));if(!r.ok||!Array.isArray(d.records))throw Error(d.error||'Historial interno no disponible.');internalMovementRecords=d.records;return internalMovementRecords;}\n if(!sharedPurchaseStorage)return internalMovementRecords;")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -1145,7 +1194,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Cerrar sesión','Usuarios y permisos','Facturación interna']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}

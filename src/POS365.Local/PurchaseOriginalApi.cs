@@ -36,7 +36,7 @@ internal static partial class PurchaseOriginalApi
     }
 
     // The article as the 1.97 screen keeps it in its catalog.
-    static async Task<List<JsonObject>> Products(SqlConnection db,string filter,(string,object?)[] args,CancellationToken ct,int top=100)
+    internal static async Task<List<JsonObject>> Products(SqlConnection db,string filter,(string,object?)[] args,CancellationToken ct,int top=100)
     {
         var list=new List<JsonObject>();
         await using var cmd=Cmd(db,null,"SELECT TOP("+top+") "+"""

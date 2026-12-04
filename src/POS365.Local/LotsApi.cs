@@ -48,6 +48,16 @@ internal static class LotsApi
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))
                     while(await rd.ReadAsync(ct))
                         adjustments.Add(new {productKey=rd.GetString(0),warehouse=rd.GetString(1),lot=rd.GetString(2),code=rd.GetString(3),name=rd.GetString(4),quantity=rd.GetDecimal(5)});
+                // Facturación interna: the units of each lot taken out by invoices (returns put them back), as in 1.97.
+                var sales=new List<object>();
+                await using(var cmd=new SqlCommand("""
+                    IF OBJECT_ID(N'dbo.POS365_InternalDocumentLine') IS NOT NULL
+                    SELECT CONVERT(nvarchar(36),ProductId),Warehouse,Lot,MAX(Code),MAX(Name),SUM(Units) FROM dbo.POS365_InternalDocumentLine
+                    WHERE Lot<>N'' GROUP BY ProductId,Warehouse,Lot
+                    """,db))
+                await using(var rd=await cmd.ExecuteReaderAsync(ct))
+                    while(await rd.ReadAsync(ct))
+                        sales.Add(new {productKey=rd.GetString(0).ToLowerInvariant(),warehouse=rd.GetString(1),lot=rd.GetString(2),code=rd.GetString(3),name=rd.GetString(4),quantity=rd.GetDecimal(5)});
                 var history=new List<object>();
                 await using(var cmd=new SqlCommand("""
                     SELECT TOP(200) MovementId,Kind,Source,Target,Quantity,Reason,Author,CreatedAt FROM dbo.POS365_LotMovement
@@ -57,7 +67,7 @@ internal static class LotsApi
                     while(await rd.ReadAsync(ct))
                         history.Add(new {id=rd.GetString(0),kind=rd.GetString(1),source=rd.GetString(2),target=rd.GetString(3),quantity=rd.GetDecimal(4),
                             reason=rd.GetString(5),author=rd.GetString(6),date=rd.GetDateTime(7).ToString("yyyy-MM-dd HH:mm:ss")});
-                return Results.Ok(new {purchases=purchases.Values.Select(p=>new {header=p.Header,lines=p.Lines}),sales=Array.Empty<object>(),adjustments,history});
+                return Results.Ok(new {purchases=purchases.Values.Select(p=>new {header=p.Header,lines=p.Lines}),sales,adjustments,history});
             }catch(SqlException ex){app.Logger.LogWarning("Lots GET SQL {Number}",ex.Number);return Results.Json(new {error="No se pudieron consultar los lotes. Inicialice el esquema 17."},statusCode:503);}
         });
         group.MapPost("",async Task<IResult> (Movement body,HttpContext context,CancellationToken ct)=>{
