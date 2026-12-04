@@ -110,7 +110,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -769,6 +769,35 @@ replace("function documentServiceRequest(service,body,query={}){\n",r"""async fu
 function documentServiceRequest(service,body,query={}){
  if(window.parent===window)return Promise.reject(Object.assign(Error('Función pendiente de migración a SQL Server.'),{httpStatus:501}));
 """)
+# CXP in SQL Server (schema 21): the credit purchases are the invoices, payments are real records
+# (no 20-payment demo limit) and the server writes the linked Control de salidas entry and the
+# purchase balance in the same transaction, replacing the original's snapshot and syncCxpCashOut.
+replace("function installCxpModule(){\n",r"""let sqlCxpData={invoices:[],providers:[],payments:[]};
+async function sqlCxpLoad(){
+ const r=await fetch('/api/cxp-payments',{cache:'no-store'});const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||(r.status===403?'Solo un administrador puede usar CXP.':'No se pudieron consultar los saldos CXP (HTTP '+r.status+').'));
+ sqlCxpData=data;
+}
+function installCxpModule(){
+""")
+replace("const invoices=trialPurchases.filter(p=>p.status!=='annulled'&&p.credit && p.credit!=='Contado').map(p=>({id:p.id,supplier:p.supplier.id,warehouse:p.warehouse,account:(isPurchaseReturn(p)?p.sequence+' · ':'')+p.invoice,date:p.invoiceDate,due:'—',original:p.totalCents/100,balance:p.totalCents/100}));",
+ "const invoices=sqlCxpData.invoices;")
+replace("const cxpProviders=Array.from(new Map(trialPurchases.filter(p=>p.status!=='annulled'&&p.credit && p.credit!=='Contado').map(p=>[p.supplier.id,p.supplier.name])).entries());",
+ "const cxpProviders=sqlCxpData.providers.map(p=>[p.id,p.name]);")
+replace("""async function persistPayment(record){
+ const cashBefore=structuredClone(cashOutEntries),contactsBefore=structuredClone(cashOutContacts),stateBefore=structuredClone(savedCxpState);
+ try{syncCxpCashOut(record);savedCxpState={supplier:'',selected:{},payments:structuredClone(payments),document:'',date:cashOutToday(),comment:'',cash:'0,00'};await persistPurchaseConfirmed(undefined,undefined,undefined,undefined,[{kind:'cxp-payment',id:record.id}]);}
+ catch(error){cashOutEntries=cashBefore;cashOutContacts=contactsBefore;savedCxpState=stateBefore;throw error;}
+}""","""async function persistPayment(record){
+ const known=sqlCxpData.payments.find(p=>p.id===record.id),action=record.status==='annulled'?'annul':known?'modify':'include';
+ const r=await fetch('/api/cxp-payments',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action,id:known?.id||null,revision:known?.revision||0,supplier:record.supplier,document:record.document,date:record.date,comment:record.comment,cash:Math.round(record.cash*100),allocations:Object.entries(record.allocations).map(([invoice,amount])=>({invoice,amount:Math.round(amount*100)}))})});
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'No se confirmó el abono en SQL Server (HTTP '+r.status+').');
+ sqlCxpData.payments=data.payments;Object.assign(record,data.payments.find(p=>p.id===data.id));payments=structuredClone(data.payments);
+}""")
+replace("if(!existing&&payments.length>=20){throw new Error('Esta demostración admite hasta 20 abonos de prueba.');}","")
+replace("restore(cxpHost?.widgetState);renderMain();renderPayments();","payments=structuredClone(sqlCxpData.payments);renderMain();renderPayments();")
+replace("main.textContent='Cargando saldos CXP…';try{await refreshCommercialLedger();render();","main.textContent='Cargando saldos CXP…';try{await refreshCommercialLedger();await sqlCxpLoad();render();")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -777,7 +806,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
@@ -795,8 +824,8 @@ document.addEventListener('DOMContentLoaded',()=>{
  for(const b of props){b.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}).catch(()=>{b.disabled=true;});}
  const btn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Cargas XML');
  if(btn){btn.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{btn.disabled=!u?.admin;}).catch(()=>{btn.disabled=true;});}
- const sqlModuleButtons=[...menu.querySelectorAll('button')].filter(b=>['Código proveedor','Dinámicas','Diseños','Control de salidas'].includes(name(b)));
- const sqlModuleShortcuts=[...shell.querySelectorAll('[data-home-target]')].filter(b=>['Código proveedor','Dinámicas','Diseños','Control de salidas'].includes(b.dataset.homeTarget));
+ const sqlModuleButtons=[...menu.querySelectorAll('button')].filter(b=>['Código proveedor','Dinámicas','Diseños','Control de salidas','CXP'].includes(name(b)));
+ const sqlModuleShortcuts=[...shell.querySelectorAll('[data-home-target]')].filter(b=>['Código proveedor','Dinámicas','Diseños','Control de salidas','CXP'].includes(b.dataset.homeTarget));
  for(const b of [...sqlModuleButtons,...sqlModuleShortcuts])b.disabled=true;
  fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{for(const b of [...sqlModuleButtons,...sqlModuleShortcuts]){b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}}).catch(()=>{});
  const purchaseBtn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Compras');

@@ -5,17 +5,17 @@ using Microsoft.Data.SqlClient;
 
 internal static class CashOutApi
 {
-    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal sealed record Request(string? Operation, Guid? Id, int Revision, string? ContactName, string? Identification, string? Reference, string? Rubro, string? ExitType, string? Comment, string? PaymentDate, string? Amount);
     internal sealed record Entry(Guid Id,string Sequence,string SystemDate,string PaymentDate,string ContactName,string Identification,string Reference,string Rubro,string ExitType,string Comment,long AmountCents,string Status,int Revision,DateTime CreatedAt,DateTime UpdatedAt,DateTime? AnnulledAt,string CreatedBy,string UpdatedBy,List<History> History)
     {
         public string ContactId => "cash-"+Identification+"-"+ContactName;
     }
     internal sealed record History(DateTime ChangedAt,string ChangedBy,string ContactName,string Identification,string Reference,string Rubro,string ExitType,string Comment,long AmountCents,string PaymentDate,string Status);
-    const string Columns="Id,[Sequence],SystemDate,PaymentDate,ContactName,Identification,Reference,Rubro,ExitType,Comment,AmountCents,Status,Revision,CreatedAt,UpdatedAt,AnnulledAt,CreatedBy,UpdatedBy,HistoryJson";
-    static string Day(DateTime d)=>d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+    internal const string Columns="Id,[Sequence],SystemDate,PaymentDate,ContactName,Identification,Reference,Rubro,ExitType,Comment,AmountCents,Status,Revision,CreatedAt,UpdatedAt,AnnulledAt,CreatedBy,UpdatedBy,HistoryJson";
+    internal static string Day(DateTime d)=>d.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
     static DateTime Utc(DateTime d)=>DateTime.SpecifyKind(d,DateTimeKind.Utc);
-    static Entry Read(SqlDataReader r)=>new(r.GetGuid(0),r.GetString(1),Day(r.GetDateTime(2)),Day(r.GetDateTime(3)),r.GetString(4),r.GetString(5),r.GetString(6),r.GetString(7),r.GetString(8),r.GetString(9),r.GetInt64(10),r.GetString(11),r.GetInt32(12),Utc(r.GetDateTime(13)),Utc(r.GetDateTime(14)),r.IsDBNull(15)?null:Utc(r.GetDateTime(15)),r.GetString(16),r.GetString(17),JsonSerializer.Deserialize<List<History>>(r.GetString(18),Json)??new());
+    internal static Entry Read(SqlDataReader r)=>new(r.GetGuid(0),r.GetString(1),Day(r.GetDateTime(2)),Day(r.GetDateTime(3)),r.GetString(4),r.GetString(5),r.GetString(6),r.GetString(7),r.GetString(8),r.GetString(9),r.GetInt64(10),r.GetString(11),r.GetInt32(12),Utc(r.GetDateTime(13)),Utc(r.GetDateTime(14)),r.IsDBNull(15)?null:Utc(r.GetDateTime(15)),r.GetString(16),r.GetString(17),JsonSerializer.Deserialize<List<History>>(r.GetString(18),Json)??new());
     static void P(SqlCommand c,string name,SqlDbType type,object? value,int size=0)
     {
         var p=size==0?c.Parameters.Add(name,type):c.Parameters.Add(name,type,size);p.Value=value??DBNull.Value;
@@ -69,6 +69,9 @@ internal static class CashOutApi
                     await using var read=new SqlCommand("SELECT "+Columns+" FROM dbo.POS365_CashOut WHERE Id=@id",db,tx);P(read,"@id",SqlDbType.UniqueIdentifier,req.Id);
                     await using var rd=await read.ExecuteReaderAsync(ct);if(await rd.ReadAsync(ct))previous=Read(rd);
                     if(previous is null||previous.Status!="active"||previous.Revision!=req.Revision)return Results.Conflict(new {error="La salida cambió o ya está anulada. Actualice las salidas antes de continuar."});
+                    // An entry created by a CXP payment follows that payment (schema 21).
+                    await using var linked=new SqlCommand("SELECT PaymentId FROM dbo.POS365_CxpPayment WHERE CashOutId=@id",db,tx);P(linked,"@id",SqlDbType.UniqueIdentifier,req.Id);
+                    if(await linked.ExecuteScalarAsync(ct) is string cxpPayment)return Results.Conflict(new {error="Esta salida viene del abono CXP "+cxpPayment+". Modifíquela o anúlela desde CXP."});
                 }
                 Entry record;
                 if(previous is null){
