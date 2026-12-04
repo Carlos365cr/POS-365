@@ -15,8 +15,8 @@ using MimeKit;
 // Envío de documentos por Gmail in SQL Server (schema 33), a port of manageDocumentMail of version 1.97.
 // The account comes from Cargas XML -> Cuentas (its app password, protected on this server). Each document
 // version and list of recipients is sent once: the outbox row keeps Gmail's answer, and a lost connection after
-// the message was handed over is "por confirmar", never re-sent on its own. Recibos CXC and Compras are in SQL;
-// Facturación interna is not migrated yet, so its documents answer that no mail was sent.
+// the message was handed over is "por confirmar", never re-sent on its own. Recibos CXC, Compras and the
+// invoices and returns of Facturación interna (schema 41) are read from SQL.
 internal static partial class DocumentMailApi
 {
     static readonly string[] Kinds=["purchase","internal-invoice","internal-return","cxc-receipt"];
@@ -82,7 +82,19 @@ internal static partial class DocumentMailApi
             }
         }
         else if(kind is "internal-invoice" or "internal-return")
-            throw new MailFailure("Facturación interna aún no está en SQL Server. No se envió el correo.",false);
+        {
+            // The saved invoice (00000001) or return (D00000001); its version is the digest of the request, as in 1.97.
+            var prefix=kind=="internal-return"?"D":"";
+            if(id.Length==prefix.Length+8&&id.StartsWith(prefix,StringComparison.Ordinal)&&int.TryParse(id[prefix.Length..],NumberStyles.None,CultureInfo.InvariantCulture,out var number))
+            {
+                await using var cmd=Cmd(db,"SELECT Payload FROM dbo.POS365_InternalDocument WHERE Kind=@k AND Number=@n",("@k",kind=="internal-return"?"D":"F"),("@n",number));
+                if(await cmd.ExecuteScalarAsync(ct) is string payload&&JsonNode.Parse(payload) is JsonObject bill)
+                {
+                    bill["documentKind"]=kind=="internal-return"?"return":"invoice";document=bill;
+                    version=CxcApi.Or(bill["requestDigest"],bill["recordedAt"]);if(version.Length==0)version="1";
+                }
+            }
+        }
         if(document is null)throw new MailFailure("El documento aún no está confirmado en el servidor. No se envió el correo.",false);
         return (new JsonObject{["document"]=document,["companyHeader"]=await WhatsappApi.CompanyHeader(db,null,ct)},version);
     }

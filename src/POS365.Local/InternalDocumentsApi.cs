@@ -10,7 +10,8 @@ using Microsoft.Data.SqlClient;
 // Facturación interna 1.97 in SQL Server (schema 41), a port of /api/internal-invoice-number,
 // internalDocumentError and guardInternalDocumentSave. POST /number reserves the next number for the draft of
 // the user; POST saves the invoice or return after the same checks as 1.97 (amounts, payment, internal client,
-// articles and their codes, restricted products) and moves the stock of the warehouse in the same transaction.
+// articles and their codes, restricted products), moves the stock of the warehouse and queues the WhatsApp copy
+// in the same transaction. Envío por Gmail reads the saved documents (DocumentMailApi).
 // GET lists the documents (Historial de movimientos). /products searches the SQL articles for the screen.
 internal static partial class InternalDocumentsApi
 {
@@ -233,6 +234,10 @@ internal static partial class InternalDocumentsApi
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
                 await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.ReadCommitted,ct);
                 var record=await Save(db,tx,bill,user,ct);
+                // Envío por WhatsApp: a copy for the client's mobiles when Facturas or Devoluciones internas are on.
+                var header=(JsonObject)record["header"]!;
+                await WhatsappApi.TryEnqueue(app.Logger,db,tx,Str(record["documentKind"])=="return"?"internal-return":"internal-invoice",Str(record["number"]),null,record,
+                    Str(header["clientId"]),"",Str(header["clienteNombre"]),user,ct);
                 await tx.CommitAsync(ct);
                 return Results.Text(new JsonObject{["record"]=record}.ToJsonString(),"application/json");
             }
