@@ -345,9 +345,37 @@ const secure=location.protocol==='https:' || location.protocol==='http:';
 let savedAccounts=[];
 const picker=window.document.createElement('select');picker.setAttribute('aria-label','Cuenta para cargar XML');
 accountBox.before(picker);
-const note=window.document.createElement('p');note.textContent='Seleccione una cuenta o agregue una nueva. Sincronización automática pendiente.';if(location.protocol==='http:'){note.textContent+=' HTTP de pruebas: use datos y credenciales desechables.';}
+const note=window.document.createElement('p');note.textContent='Seleccione una cuenta o agregue una nueva. La sincronización automática corre en el servidor aunque esta pantalla esté cerrada.';if(location.protocol==='http:'){note.textContent+=' HTTP de pruebas: use datos y credenciales desechables.';}
 accountBox.after(note);
 addAccount.disabled=!secure;saveAccount.disabled=true;
+// Sincronizar cada N minutos (schema 33): the server reads the saved Gmail accounts on its own timer, as the
+// 1.97 cloud cron did; this screen only turns it on or off and shows the last round of each account.
+const interval=main.querySelector('[data-sync-minutes]'),toggle=main.querySelector('[data-sync-toggle]'),syncStatus=main.querySelector('[data-sync-status]');
+let enabledMinutes=0,lastManualTo=null,lastSyncSeen='';
+const syncDate=new Intl.DateTimeFormat('es-CR',{weekday:'long',day:'numeric',month:'long',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23',timeZone:'America/Costa_Rica'});
+function showPlan(plan){
+ const stamps=plan.completed||[];
+ main.querySelector('[data-sync-completed]').textContent=stamps.length?'Última sincronización: '+stamps.map(account=>(stamps.length>1?account.email+' · ':'')+(account.completed_at?syncDate.format(account.completed_at)+' · Cantidad de XML: '+(account.xml_count??'Sin registro'):'Pendiente')).join(' | '):'';
+ enabledMinutes=plan.minutes;
+ if(enabledMinutes)interval.value=String(enabledMinutes);
+ interval.disabled=Boolean(enabledMinutes);
+ toggle.setAttribute('aria-checked',String(Boolean(enabledMinutes)));
+ toggle.title=enabledMinutes?'Desactivar sincronización':'Activar sincronización';
+ syncStatus.textContent=plan.notice||'';
+ // New XML saved by the server appear in the table without reloading the screen.
+ const seen=JSON.stringify(stamps);if(lastSyncSeen&&seen!==lastSyncSeen&&!busy)refreshSql();lastSyncSeen=seen;
+}
+async function loadPlan(){try{showPlan(await api('/api/purchases/inbox/sync'));}catch(e){syncStatus.textContent=e.message;}}
+toggle.onclick=async()=>{
+ toggle.disabled=true;
+ try{showPlan(await api('/api/purchases/inbox/sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({minutes:enabledMinutes?0:Number(interval.value),since:lastManualTo})}));}
+ catch(e){syncStatus.textContent=e.message;}
+ finally{toggle.disabled=false;}
+};
+interval.disabled=false;toggle.disabled=false;
+window.setInterval(()=>{if(!main.hidden&&!window.document.hidden)loadPlan();},60000);
+installDocumentMailSettings(main,accountBox);
+for(const x of main.querySelectorAll('.document-mail-settings button,.document-mail-settings input,.document-mail-settings select'))x.disabled=false;
 function accountButton(label,fn){const b=window.document.createElement('button');b.type='button';b.textContent=label;b.onclick=fn;return b;}
 function accountInput(row,label,type,value=''){const l=window.document.createElement('label');l.textContent=label;const i=window.document.createElement('input');i.type=type;i.value=value;i.autocomplete=type==='password'?'new-password':'off';l.append(i);row.append(l);return i;}
 async function loadAccounts(){
@@ -363,6 +391,7 @@ async function loadAccounts(){
  }
  if(savedAccounts.some(a=>a.id===selected))picker.value=selected;else if(savedAccounts.length===1)picker.value=savedAccounts[0].id;
  mail.disabled=busy||!picker.value;
+ main.dispatchEvent(new Event('gmail-accounts-updated'));
 }
 picker.onchange=()=>{mail.disabled=busy||!picker.value;};
 addAccount.onclick=()=>{
@@ -435,12 +464,13 @@ mail.onclick=async()=>{if(busy||!picker.value)return;const accountId=picker.valu
  let offset=0,inserted=0,duplicate=0,ignored=0,errors=0;
  for(let batch=0;batch<100;batch++){const d=await api('/api/purchases/inbox/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({from:from.value,to:to.value,offset,accountId})});inserted+=d.inserted;duplicate+=d.duplicate;ignored+=d.ignored;errors+=d.errors;if(!d.remaining)break;if(d.nextOffset<=offset||batch===99)throw Error('Consulta parcial; reduzca el rango.');offset=d.nextOffset;}
  status.textContent='Nuevos: '+inserted+' | Duplicados: '+duplicate+' | Ignorados: '+ignored+' | Errores: '+errors;
+ lastManualTo=[to.value,cashOutToday()].sort()[0];
  }catch(e){status.textContent=e.message;}finally{await refreshSql();busy=false;picker.disabled=false;mail.disabled=!picker.value;}};
 refreshXmlInbox=()=>{if(!main.hidden)refreshSql();};
 '''+(root/'scripts/native-purchases.js').read_text(encoding='utf-8')+r'''
 
 for(const other of menu.querySelectorAll('.menu-item')){if(other===item)continue;const previous=other.onclick;other.onclick=function(...args){main.hidden=true;item.classList.remove('selected');item.removeAttribute('aria-current');return previous?.apply(this,args);};}
-item.onclick=()=>{showConfiguration(false);for(const view of Array.from(root.children).filter(view=>view.tagName==='MAIN'))view.hidden=view!==main;menu.querySelectorAll('.menu-item').forEach(b=>{b.classList.remove('selected');b.removeAttribute('aria-current');});main.hidden=false;item.classList.add('selected');item.setAttribute('aria-current','page');refreshSql();loadAccounts().catch(e=>{status.textContent=e.message;mail.disabled=true;});};
+item.onclick=()=>{showConfiguration(false);for(const view of Array.from(root.children).filter(view=>view.tagName==='MAIN'))view.hidden=view!==main;menu.querySelectorAll('.menu-item').forEach(b=>{b.classList.remove('selected');b.removeAttribute('aria-current');});main.hidden=false;item.classList.add('selected');item.setAttribute('aria-current','page');refreshSql();loadPlan();loadAccounts().catch(e=>{status.textContent=e.message;mail.disabled=true;});};
  purchasesMenu.onclick=()=>spShow();
  for(const other of menu.querySelectorAll('.menu-item')){if(other===purchasesMenu)continue;const previous=other.onclick;other.onclick=function(...args){sqlPurchaseMain.hidden=true;return previous?.apply(this,args);};}
 
@@ -716,12 +746,24 @@ replace("function commercialRequest(query={},body){return new Promise(",
 function commercialRequest(query={},body){if(window.parent===window)return sqlCommercialRequest(query,body);return new Promise(""")
 replace("noteRoot.commercialExport=(filename,mime,content)=>window.parent.postMessage({type:'cedi-cash-export',filename,mime,content},'*');",
  "noteRoot.commercialExport=(filename,mime,content)=>{if(window.parent!==window){window.parent.postMessage({type:'cedi-cash-export',filename,mime,content},'*');return;}const bytes=Uint8Array.from(atob(content),c=>c.charCodeAt(0)),url=URL.createObjectURL(new Blob([bytes],{type:mime})),a=document.createElement('a');a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);};")
+replace("{action:'pdf',...descriptor});window.parent.postMessage({type:'cedi-cash-export',filename:result.filename,mime:'application/pdf',content:result.pdf},'*');","{action:'pdf',...descriptor});sqlMailPdf(result);")
 replace("function documentServiceRequest(service,body,query={}){\n",r"""async function sqlCxcRequest(body,query={}){
  const params=new URLSearchParams(query).toString();
  const r=await fetch('/api/cxc-receipts'+(params?'?'+params:''),body===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
  const data=await r.json().catch(()=>({}));
  if(!r.ok)throw Object.assign(Error(data.error||'CXC no respondió (HTTP '+r.status+').'),{httpStatus:r.status});
  return data;
+}
+async function sqlDocumentMailRequest(body,query={}){
+ let r;try{r=await fetch('/api/document-mail'+(query&&query.history?'?history=1':''),body?{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});}catch{throw Error('No se recibió confirmación. Consulte el estado o reintente sin volver a procesar el documento.');}
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Object.assign(Error(data.error||'El envío por Gmail no respondió (HTTP '+r.status+').'),{httpStatus:r.status});
+ return data;
+}
+function sqlMailPdf(result){
+ if(window.parent!==window){window.parent.postMessage({type:'cedi-cash-export',filename:result.filename,mime:'application/pdf',content:result.pdf},'*');return;}
+ const bytes=Uint8Array.from(atob(result.pdf),c=>c.charCodeAt(0)),url=URL.createObjectURL(new Blob([bytes],{type:'application/pdf'})),a=document.createElement('a');
+ a.href=url;a.download=result.filename;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);
 }
 async function sqlWhatsappRequest(body,query={}){
  const params=new URLSearchParams();for(const [key,value]of Object.entries(query||{}))if(['view','id','state','q','cursor'].includes(key)&&typeof value==='string'&&value.length<=250)params.set(key,value);
@@ -732,6 +774,7 @@ async function sqlWhatsappRequest(body,query={}){
 }
 function documentServiceRequest(service,body,query={}){
  if(window.parent===window&&service==='pos365-whatsapp')return sqlWhatsappRequest(body,query);
+ if(window.parent===window&&service==='pos365-document-mail')return sqlDocumentMailRequest(body,query);
  if(window.parent===window)return Promise.reject(Object.assign(Error('Función pendiente de migración a SQL Server.'),{httpStatus:501}));
 """)
 # CXP in SQL Server (schema 21): the credit purchases are the invoices, payments are real records

@@ -1,0 +1,238 @@
+using System.Data;
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+using MailKit;
+using MailKit.Net.Smtp;
+using MailKit.Security;
+using Microsoft.AspNetCore.DataProtection;
+using Microsoft.Data.SqlClient;
+using MimeKit;
+
+// Envío de documentos por Gmail in SQL Server (schema 33), a port of manageDocumentMail of version 1.97.
+// The account comes from Cargas XML -> Cuentas (its app password, protected on this server). Each document
+// version and list of recipients is sent once: the outbox row keeps Gmail's answer, and a lost connection after
+// the message was handed over is "por confirmar", never re-sent on its own. Recibos CXC and Compras are in SQL;
+// Facturación interna is not migrated yet, so its documents answer that no mail was sent.
+internal static partial class DocumentMailApi
+{
+    static readonly string[] Kinds=["purchase","internal-invoice","internal-return","cxc-receipt"];
+    [GeneratedRegex(@"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$",RegexOptions.IgnoreCase)] private static partial Regex Address();
+    [GeneratedRegex(@"^[a-f0-9-]{36}$",RegexOptions.IgnoreCase)] private static partial Regex Uuid();
+    const string Unconfirmed="No se pudo confirmar la entrega. Revise Enviados en Gmail antes de reenviar.";
+
+    sealed class MailFailure(string message,bool uncertain):Exception(message){public bool Uncertain{get;}=uncertain;}
+    sealed record Account(Guid Id,string Email);
+    sealed record Configuration(List<Account> Accounts,Account? Selected,bool Enabled);
+
+    static SqlCommand Cmd(SqlConnection db,string sql,params (string Name,object? Value)[] args)
+    {
+        var c=new SqlCommand(sql,db);
+        foreach(var (name,value) in args)c.Parameters.AddWithValue(name,value??DBNull.Value);
+        return c;
+    }
+    static string Iso(DateTime utc)=>DateTime.SpecifyKind(utc,DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",CultureInfo.InvariantCulture);
+    static string Digest(string text)=>Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+
+    static async Task<Configuration> Config(SqlConnection db,CancellationToken ct)
+    {
+        var accounts=new List<Account>();
+        await using(var cmd=Cmd(db,"SELECT AccountId,Email FROM dbo.POS365_MailAccount ORDER BY Email"))
+        await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            while(await rd.ReadAsync(ct))accounts.Add(new(rd.GetGuid(0),rd.GetString(1)));
+        Guid? saved=null;bool? enabled=null;
+        await using(var cmd=Cmd(db,"SELECT AccountId,Enabled FROM dbo.POS365_DocumentMailSetting WHERE Id=1"))
+        await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            if(await rd.ReadAsync(ct)){saved=rd.IsDBNull(0)?null:rd.GetGuid(0);enabled=rd.GetBoolean(1);}
+        // Without a saved choice, a single account is used and sending is on (as in the original).
+        var account=enabled is null?(accounts.Count==1?accounts[0]:null):accounts.FirstOrDefault(a=>a.Id==saved);
+        return new(accounts,account,enabled??accounts.Count==1);
+    }
+    static object ConfigJson(Configuration c)=>new{accounts=c.Accounts.Select(a=>new{id=a.Id,email=a.Email}),account=c.Selected?.Id.ToString()??"",email=c.Selected?.Email??"",enabled=c.Enabled};
+
+    static List<string> Addresses(JsonNode? value)
+    {
+        IEnumerable<string> list=value is JsonArray a?a.Select(v=>v?.ToString()??""):Regex.Split(value is JsonValue s&&s.GetValueKind()==JsonValueKind.String?s.GetValue<string>():"","[,;]");
+        var result=list.Select(v=>v.Trim().ToLowerInvariant()).Where(v=>v.Length>0).Distinct().Order(StringComparer.Ordinal).ToList();
+        if(result.Count==0||result.Count>10||result.Any(v=>v.Length>254||!Address().IsMatch(v)))throw new MailFailure("Ingrese de uno a diez correos válidos, separados por coma.",false);
+        return result;
+    }
+
+    // documentMailSource: the confirmed document and its version.
+    static async Task<(JsonObject Payload,string Version)> Source(SqlConnection db,string kind,string id,CancellationToken ct)
+    {
+        JsonObject? document=null;string version="1";
+        if(kind=="cxc-receipt")
+        {
+            await using var cmd=Cmd(db,"SELECT Version,Payload FROM dbo.POS365_CxcReceipt WHERE Id=@id",("@id",id));
+            await using var rd=await cmd.ExecuteReaderAsync(ct);
+            if(await rd.ReadAsync(ct)){document=CxcApi.Row(id,rd.GetInt32(0),rd.GetString(1));version=rd.GetInt32(0).ToString(CultureInfo.InvariantCulture);}
+        }
+        else if(kind=="purchase"&&Guid.TryParse(id,out var purchase))
+        {
+            var found=await WhatsappApi.PurchaseDocument(db,null,purchase,ct);
+            if(found.Document is not null){document=found.Document;version=found.Version;}
+        }
+        else if(kind is "internal-invoice" or "internal-return")
+            throw new MailFailure("Facturación interna aún no está en SQL Server. No se envió el correo.",false);
+        if(document is null)throw new MailFailure("El documento aún no está confirmado en el servidor. No se envió el correo.",false);
+        return (new JsonObject{["document"]=document,["companyHeader"]=await WhatsappApi.CompanyHeader(db,null,ct)},version);
+    }
+
+    // sendGmailDocument: SMTP over TLS with the app password. After the message is handed to Gmail a cut connection
+    // has an unknown outcome, so it is reported as uncertain and never sent again automatically.
+    static async Task Send(string email,string password,string key,List<string> to,string subject,string text,string filename,byte[] pdf,CancellationToken ct)
+    {
+        var message=new MimeMessage();
+        message.From.Add(MailboxAddress.Parse(email));
+        foreach(var address in to)message.To.Add(MailboxAddress.Parse(address));
+        message.Subject=subject;message.MessageId=key+"@pos365.document";
+        var body=new BodyBuilder{TextBody=text};
+        body.Attachments.Add(filename,pdf,new ContentType("application","pdf"));
+        message.Body=body.ToMessageBody();
+        using var smtp=new SmtpClient{Timeout=20000};
+        var submitted=false;
+        try
+        {
+            await smtp.ConnectAsync("smtp.gmail.com",465,SecureSocketOptions.SslOnConnect,ct);
+            await smtp.AuthenticateAsync(email,password,ct);
+            submitted=true;
+            await smtp.SendAsync(message,ct);
+            try{await smtp.DisconnectAsync(true,ct);}catch(Exception ex) when(ex is not OperationCanceledException){}
+        }
+        catch(AuthenticationException){throw new MailFailure("Gmail rechazó la contraseña de aplicación. Revise la cuenta en Cargas XML.",false);}
+        catch(SmtpCommandException ex)
+        {
+            throw new MailFailure(ex.ErrorCode==SmtpErrorCode.RecipientNotAccepted||(int)ex.StatusCode is 550 or 553
+                ?"Gmail rechazó una dirección de destino. Revise el correo."
+                :"Gmail rechazó el envío. Revise la cuenta y vuelva a intentar.",false);
+        }
+        catch(Exception ex) when(ex is not OperationCanceledException)
+        {
+            throw new MailFailure(submitted?Unconfirmed:"No se pudo completar la conexión segura con Gmail.",submitted);
+        }
+    }
+
+    internal static void Map(WebApplication app,string cs)
+    {
+        var protector=app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("POS365.PurchaseMail.v1");
+        var group=app.MapGroup("/api/document-mail").RequireAuthorization();
+        group.MapGet("",async(string? history,string? address,HttpContext ctx,CancellationToken ct)=>{
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            // The supplier's Correo in Contactos, to fill the recipient of a purchase (record.supplier.email of the original).
+            if(address is not null)
+            {
+                if(!Guid.TryParse(address,out var purchase))return Results.Ok(new{address=""});
+                await using var find=Cmd(db,"""
+                    SELECT TOP(2) c.RecordJson FROM dbo.POS365_Purchase p JOIN dbo.POS365_Contact c
+                      ON REPLACE(REPLACE(c.Cedula,N' ',N''),N'-',N'') COLLATE DATABASE_DEFAULT=REPLACE(REPLACE(p.SupplierId,N' ',N''),N'-',N'') COLLATE DATABASE_DEFAULT
+                    WHERE p.PurchaseId=@id
+                    """,("@id",purchase));
+                var found=new List<string>();
+                await using(var row=await find.ExecuteReaderAsync(ct))while(await row.ReadAsync(ct))found.Add(row.GetString(0));
+                var email="";
+                if(found.Count==1&&JsonNode.Parse(found[0]) is JsonObject c&&c["fields"] is JsonArray fields)
+                    foreach(var f in fields)if(f is JsonArray field&&field.Count>1&&field[0]?.ToString()=="correo"){email=field[1]?.ToString()??"";break;}
+                return Results.Ok(new{address=email});
+            }
+            if(history is null)return Results.Ok(ConfigJson(await Config(db,ct)));
+            if(!ctx.User.IsInRole("Admin"))return Results.Json(new{error="Solo un administrador puede ver los envíos."},statusCode:403);
+            var rows=new List<object>();
+            await using var cmd=Cmd(db,"SELECT TOP(200) Id,Kind,Document,DocVersion,Recipients,State,Attempts,UpdatedAt,Error FROM dbo.POS365_DocumentMailOutbox ORDER BY UpdatedAt DESC");
+            await using var rd=await cmd.ExecuteReaderAsync(ct);
+            while(await rd.ReadAsync(ct))
+                rows.Add(new{id=rd.GetString(0),kind=rd.GetString(1),document=rd.GetString(2),version=rd.GetString(3),recipients=rd.GetString(4),state=rd.GetString(5),
+                    attempts=rd.GetInt32(6),updated_at=Iso(rd.GetDateTime(7)),error=rd.IsDBNull(8)?null:rd.GetString(8)});
+            return Results.Ok(new{history=rows});
+        });
+        group.MapPost("",async(HttpContext ctx,CancellationToken ct)=>{
+            JsonObject? body;
+            try{body=await JsonNode.ParseAsync(ctx.Request.Body,cancellationToken:ct) as JsonObject;}catch(JsonException){body=null;}
+            if(body is null)return Results.BadRequest(new{error="Solicitud inválida."});
+            var user=ctx.User.Identity?.Name??"";var action=body["action"]?.ToString();
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            var config=await Config(db,ct);
+            if(action=="settings")
+            {
+                if(!ctx.User.IsInRole("Admin"))return Results.Json(new{error="Solo un administrador puede cambiar el envío."},statusCode:403);
+                if(body["enabled"] is not JsonValue e||e.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False))return Results.BadRequest(new{error="Seleccione una cuenta Gmail guardada en Cargas XML."});
+                var enabled=e.GetValue<bool>();Guid? chosen=Guid.TryParse(body["account"]?.ToString(),out var g)&&config.Accounts.Any(a=>a.Id==g)?g:null;
+                if(enabled&&chosen is null)return Results.BadRequest(new{error="Seleccione una cuenta Gmail guardada en Cargas XML."});
+                await using(var save=Cmd(db,"""
+                    IF EXISTS(SELECT 1 FROM dbo.POS365_DocumentMailSetting WHERE Id=1)
+                     UPDATE dbo.POS365_DocumentMailSetting SET AccountId=@account,Enabled=@enabled,UpdatedAt=SYSUTCDATETIME(),UpdatedBy=@user WHERE Id=1;
+                    ELSE INSERT dbo.POS365_DocumentMailSetting(Id,AccountId,Enabled,UpdatedBy) VALUES(1,@account,@enabled,@user);
+                    """,("@account",chosen),("@enabled",enabled),("@user",user)))
+                    await save.ExecuteNonQueryAsync(ct);
+                return Results.Ok(ConfigJson(await Config(db,ct)));
+            }
+            var kind=body["kind"]?.ToString()??"";var id=body["id"] is JsonValue iv&&iv.GetValueKind()==JsonValueKind.String?iv.GetValue<string>():"";
+            if(action is not ("send" or "pdf")||!Kinds.Contains(kind)||id.Length==0||id.Length>200)return Results.BadRequest(new{error="Documento inválido."});
+            if(kind=="purchase"&&!ctx.User.IsInRole("Admin"))return Results.Json(new{error="Solo un administrador puede enviar compras."},statusCode:403);
+            JsonObject payload;string version;
+            try{(payload,version)=await Source(db,kind,id,ct);}
+            catch(MailFailure ex){return Results.BadRequest(new{error=ex.Message});}
+            if(body["version"] is JsonNode v&&v.GetValueKind()!=JsonValueKind.Null&&v.ToString()!=version)
+                return Results.Conflict(new{error="El documento se modificó. Vuelva a consultarlo antes de enviarlo."});
+            var doc=WhatsappApi.Present(kind,payload);var pdf=WhatsappApi.Pdf(doc.Lines);
+            if(action=="pdf")return Results.Ok(new{filename=doc.Filename,pdf=Convert.ToBase64String(pdf)});
+            if(!config.Enabled||config.Selected is null)return Results.Ok(new{state="not-configured",message="Documento guardado. Seleccione la cuenta de envío en Cargas XML → Cuentas."});
+            List<string> to;
+            try{to=Addresses(body["to"]);}catch(MailFailure ex){return Results.BadRequest(new{error=ex.Message});}
+            var resend=body["resend"]?.ToString();
+            if(resend is not null&&!Uuid().IsMatch(resend))return Results.BadRequest(new{error="Reenvío inválido."});
+            var key=Digest(JsonSerializer.Serialize(new object[]{kind,id,version,to}));if(resend is not null)key=Digest(key+resend);
+            var account=config.Selected;
+            await using(var insert=Cmd(db,"""
+                IF NOT EXISTS(SELECT 1 FROM dbo.POS365_DocumentMailOutbox WITH(UPDLOCK,HOLDLOCK) WHERE Id=@id)
+                 INSERT dbo.POS365_DocumentMailOutbox(Id,Kind,Document,DocVersion,Recipients,AccountId,State,CreatedAt,UpdatedAt,Author)
+                 VALUES(@id,@kind,@doc,@version,@to,@account,'pending',SYSUTCDATETIME(),SYSUTCDATETIME(),@user);
+                -- A send that never answered for three minutes is left as uncertain.
+                UPDATE dbo.POS365_DocumentMailOutbox SET State='uncertain',Error=@unconfirmed
+                 WHERE Id=@id AND State='sending' AND UpdatedAt<DATEADD(second,-180,SYSUTCDATETIME());
+                """,("@id",key),("@kind",kind),("@doc",id),("@version",version),("@to",JsonSerializer.Serialize(to)),("@account",account.Id),("@user",user),("@unconfirmed",Unconfirmed)))
+                await insert.ExecuteNonQueryAsync(ct);
+            var attempt=Guid.NewGuid();
+            await using(var claim=Cmd(db,"UPDATE dbo.POS365_DocumentMailOutbox SET State='sending',Attempt=@attempt,Attempts=Attempts+1,AccountId=@account,UpdatedAt=SYSUTCDATETIME(),Error=NULL WHERE Id=@id AND State IN('pending','failed')",
+                ("@attempt",attempt),("@account",account.Id),("@id",key)))
+                if(await claim.ExecuteNonQueryAsync(ct)!=1)
+                {
+                    await using var read=Cmd(db,"SELECT State FROM dbo.POS365_DocumentMailOutbox WHERE Id=@id",("@id",key));
+                    var state=(string)(await read.ExecuteScalarAsync(ct))!;
+                    return Results.Ok(new{state,message=state switch{
+                        "sent"=>"Gmail ya aceptó este documento para esos destinatarios.",
+                        "sending"=>"El envío sigue en curso. Consulte el estado sin volver a procesar el documento.",
+                        _=>Unconfirmed}});
+                }
+            string finalState,message;string? error=null;
+            try
+            {
+                string password;
+                await using(var read=Cmd(db,"SELECT ProtectedPassword FROM dbo.POS365_MailAccount WHERE AccountId=@id",("@id",account.Id)))
+                {
+                    if(await read.ExecuteScalarAsync(ct) is not string secret)throw new MailFailure("La cuenta de envío ya no existe. Revise Cargas XML.",false);
+                    try{password=protector.Unprotect(secret);}
+                    catch(CryptographicException){throw new MailFailure("No se pudo descifrar la cuenta de envío. Quítela y guárdela de nuevo en Cargas XML.",false);}
+                }
+                var text="Adjuntamos "+doc.Title.ToLowerInvariant()+" "+doc.Number+".\n\n"+string.Join("\n",doc.Lines.Where(l=>l.Length>0).Take(12));
+                await Send(account.Email,password,key,to,doc.Title+" "+doc.Number,text,doc.Filename,pdf,ct);
+                finalState="sent";message="Documento guardado. Gmail aceptó el correo para su entrega.";
+            }
+            catch(MailFailure ex)
+            {
+                finalState=ex.Uncertain?"uncertain":"failed";error=ex.Uncertain?Unconfirmed:ex.Message;message="Documento guardado. "+error;
+            }
+            catch(OperationCanceledException)
+            {
+                finalState="uncertain";error=Unconfirmed;message="Documento guardado. "+Unconfirmed;
+            }
+            await using(var save=Cmd(db,"UPDATE dbo.POS365_DocumentMailOutbox SET State=@state,UpdatedAt=SYSUTCDATETIME(),Error=@error WHERE Id=@id AND Attempt=@attempt",
+                ("@state",finalState),("@error",error),("@id",key),("@attempt",attempt)))
+                await save.ExecuteNonQueryAsync(CancellationToken.None);
+            return Results.Ok(new{state=finalState,message});
+        });
+    }
+}

@@ -111,7 +111,7 @@ internal static partial class WhatsappApi
         return new JsonObject{["id"]=id,["name"]=fallbackName,["mobile"]="",["active"]=false};
     }
     // Only the company fields the copy shows (the header also holds the logo).
-    static async Task<JsonObject> CompanyHeader(SqlConnection db,SqlTransaction? tx,CancellationToken ct)
+    internal static async Task<JsonObject> CompanyHeader(SqlConnection db,SqlTransaction? tx,CancellationToken ct)
     {
         var header=new JsonObject();
         await using var cmd=Cmd(db,tx,"SELECT Json FROM dbo.POS365_AppState WHERE StateKey='companyHeader'");
@@ -194,21 +194,23 @@ internal static partial class WhatsappApi
         // The linked Control de salidas copy goes too when its own switch is on.
         await EnqueueCashOut(logger,db,tx,cashOut,ct);
     }
-    internal static async Task EnqueuePurchase(ILogger logger,SqlConnection db,SqlTransaction tx,Guid id,CancellationToken ct)
+    // The purchase as the original Compras record, for the WhatsApp copy and for Envío por Gmail.
+    internal static async Task<(JsonObject? Document,string Supplier,string Name,string Version)> PurchaseDocument(SqlConnection db,SqlTransaction? tx,Guid id,CancellationToken ct)
     {
-        JsonObject? d=null;string supplier="",name="",currency="CRC";
-        await using(var read=Cmd(db,tx,"SELECT SupplierId,SupplierName,Reference,IssuedAt,Currency,PaymentType,Total,CreatedBy,Warehouse,OtherCharges,CreditDays FROM dbo.POS365_Purchase WHERE PurchaseId=@id",("@id",id)))
+        JsonObject? d=null;string supplier="",name="",currency="CRC",version="";
+        await using(var read=Cmd(db,tx,"SELECT SupplierId,SupplierName,Reference,IssuedAt,Currency,PaymentType,Total,CreatedBy,Warehouse,OtherCharges,CreditDays,CreatedAt FROM dbo.POS365_Purchase WHERE PurchaseId=@id",("@id",id)))
         await using(var rd=await read.ExecuteReaderAsync(ct))
             if(await rd.ReadAsync(ct))
             {
                 supplier=rd.GetString(0);name=rd.GetString(1);currency=rd.GetString(4).Trim()=="USD"?"USD":"CRC";
+                var created=DateTime.SpecifyKind(rd.GetDateTime(11),DateTimeKind.Utc);version=created.Ticks.ToString(CultureInfo.InvariantCulture);
                 d=new JsonObject{["id"]=id.ToString(),["number"]=rd.GetString(2),["supplier"]=new JsonObject{["id"]=supplier,["name"]=name,["cedula"]=supplier},
                     ["invoice"]=rd.GetString(2),["invoiceDate"]=rd.GetFieldValue<DateTimeOffset>(3).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),
-                    ["systemDate"]=DateTime.UtcNow.AddHours(-6).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),["warehouse"]=rd.GetString(8),["currency"]=currency,
+                    ["systemDate"]=created.AddHours(-6).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),["warehouse"]=rd.GetString(8),["currency"]=currency,
                     ["credit"]=rd.GetString(5)=="Credit"?"Crédito "+rd.GetInt32(10)+" días":"Contado",["totalCents"]=(long)Math.Round(rd.GetDecimal(6)*100m,MidpointRounding.AwayFromZero),
                     ["otherChargesCents"]=(long)Math.Round(rd.GetDecimal(9)*100m,MidpointRounding.AwayFromZero),["user"]=rd.GetString(7),["state"]="Procesado"};
             }
-        if(d is null)return;
+        if(d is null)return (null,"","","");
         static long C(decimal v)=>(long)Math.Round(v*100m,MidpointRounding.AwayFromZero);
         var lines=new JsonArray();long subtotal=0,discount=0,vat=0;
         await using(var read=Cmd(db,tx,"SELECT ISNULL(p.Code,N''),ISNULL(p.Barcode,N''),ISNULL(p.Name,N''),l.Quantity,l.UnitCost,l.Discount,l.Tax,l.Total,l.NetAmount,l.GrossAmount,l.Lot FROM dbo.POS365_PurchaseLine l LEFT JOIN dbo.POS365_Product p ON p.ProductId=l.ProductId WHERE l.PurchaseId=@id ORDER BY l.LineNumber",("@id",id)))
@@ -221,6 +223,12 @@ internal static partial class WhatsappApi
                     ["lot"]=rd.IsDBNull(10)?null:rd.GetString(10),["discountCents"]=C(disc),["netSubtotalCents"]=C(rd.GetDecimal(8)),["vatCents"]=C(tax),["totalCents"]=C(rd.GetDecimal(7))});
             }
         d["lines"]=lines;d["subtotalCents"]=subtotal;d["discountCents"]=discount;d["vatCents"]=vat;
+        return (d,supplier,name,version);
+    }
+    internal static async Task EnqueuePurchase(ILogger logger,SqlConnection db,SqlTransaction tx,Guid id,CancellationToken ct)
+    {
+        var (d,supplier,name,_)=await PurchaseDocument(db,tx,id,ct);
+        if(d is null)return;
         await TryEnqueue(logger,db,tx,"purchase",id.ToString(),null,d,supplier,supplier,name,Str(d["user"]),ct);
     }
 

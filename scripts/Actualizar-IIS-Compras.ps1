@@ -63,7 +63,7 @@ try {
         $cmd.CommandText = 'SELECT ISNULL(MAX(Version),0) FROM dbo.POS365_SchemaVersion'
         $version = [int]$cmd.ExecuteScalar()
         if ($version -lt 8) { throw 'El esquema del sitio es anterior a la version 8. Inicialice esta base antes de publicar Compras.' }
-        foreach ($migration in @(@{Version=9;File='009_purchases.sql'},@{Version=10;File='010_purchase_posting.sql'},@{Version=11;File='011_print_designs.sql'},@{Version=12;File='012_cash_out.sql'},@{Version=13;File='013_contacts.sql'},@{Version=14;File='014_categories.sql'},@{Version=15;File='015_warehouses.sql'},@{Version=16;File='016_fix_accents.sql'},@{Version=17;File='017_lots.sql'},@{Version=18;File='018_product_restrictions.sql'},@{Version=19;File='019_app_state.sql'},@{Version=20;File='020_cxc_receipts.sql'},@{Version=21;File='021_cxp_payments.sql'},@{Version=22;File='022_fmg_products.sql'},@{Version=23;File='023_theft_risk.sql'},@{Version=24;File='024_perishables.sql'},@{Version=25;File='025_notices.sql'},@{Version=26;File='026_commercial_notes.sql'},@{Version=27;File='027_pos_sales.sql'},@{Version=28;File='028_pos_returns.sql'},@{Version=29;File='029_pos_closings.sql'},@{Version=30;File='030_dynamic_notices.sql'},@{Version=31;File='031_whatsapp.sql'},@{Version=32;File='032_product_weight.sql'})) {
+        foreach ($migration in @(@{Version=9;File='009_purchases.sql'},@{Version=10;File='010_purchase_posting.sql'},@{Version=11;File='011_print_designs.sql'},@{Version=12;File='012_cash_out.sql'},@{Version=13;File='013_contacts.sql'},@{Version=14;File='014_categories.sql'},@{Version=15;File='015_warehouses.sql'},@{Version=16;File='016_fix_accents.sql'},@{Version=17;File='017_lots.sql'},@{Version=18;File='018_product_restrictions.sql'},@{Version=19;File='019_app_state.sql'},@{Version=20;File='020_cxc_receipts.sql'},@{Version=21;File='021_cxp_payments.sql'},@{Version=22;File='022_fmg_products.sql'},@{Version=23;File='023_theft_risk.sql'},@{Version=24;File='024_perishables.sql'},@{Version=25;File='025_notices.sql'},@{Version=26;File='026_commercial_notes.sql'},@{Version=27;File='027_pos_sales.sql'},@{Version=28;File='028_pos_returns.sql'},@{Version=29;File='029_pos_closings.sql'},@{Version=30;File='030_dynamic_notices.sql'},@{Version=31;File='031_whatsapp.sql'},@{Version=32;File='032_product_weight.sql'},@{Version=33;File='033_mail_sync_documents.sql'})) {
             if ($version -lt $migration.Version) {
                 # The .sql files are UTF-8 without BOM; Windows PowerShell 5.1 would read them as ANSI and break accents.
                 $cmd.CommandText = Get-Content -LiteralPath (Join-Path $root ('sql\'+$migration.File)) -Raw -Encoding UTF8
@@ -72,7 +72,7 @@ try {
         }
         $cmd.CommandText = 'SELECT ISNULL(MAX(Version),0) FROM dbo.POS365_SchemaVersion'
         $version = [int]$cmd.ExecuteScalar()
-        if ($version -lt 32) { throw 'La migracion del esquema 32 no ha terminado.' }
+        if ($version -lt 33) { throw 'La migracion del esquema 33 no ha terminado.' }
         Write-Host "Base del sitio: POS365_DEV | Esquema: $version"
     } finally { $db.Dispose() }
     $wasStarted = (Get-WebAppPoolState -Name $pool).Value -in @('Started','Starting')
@@ -90,6 +90,12 @@ try {
         }
         $copyVerified = $true
         Write-Host 'Compras SQL: interfaz publicada y SHA256 verificado.' -ForegroundColor Green
+        # Cargas XML -> Sincronizar cada N minutos runs on a timer inside the site (schema 33):
+        # the pool must not stop when nobody uses it, nor recycle on its own every 29 hours.
+        Set-ItemProperty "IIS:\AppPools\$pool" -Name processModel.idleTimeout -Value ([TimeSpan]::Zero)
+        Set-ItemProperty "IIS:\AppPools\$pool" -Name recycling.periodicRestart.time -Value ([TimeSpan]::Zero)
+        Set-ItemProperty "IIS:\AppPools\$pool" -Name startMode -Value 'AlwaysRunning'
+        Set-ItemProperty "IIS:\Sites\$Sitio" -Name applicationDefaults.preloadEnabled -Value $true
     } finally {
         if ($copyVerified -or $wasStarted) {
             try {
@@ -100,6 +106,13 @@ try {
                 Write-Warning ('No fue posible restaurar el pool: ' + $_.Exception.Message)
             }
         }
+    }
+    # First request: starts the site now so the Cargas XML timer runs without waiting for someone to log in.
+    $binding = (Get-WebBinding -Name $Sitio | Select-Object -First 1)
+    if ($binding) {
+        $port = ($binding.bindingInformation -split ':')[1]
+        $scheme = $binding.protocol
+        try { [void](Invoke-WebRequest -Uri ($scheme + '://localhost:' + $port + '/login.html') -UseBasicParsing -TimeoutSec 60) } catch { Write-Warning ('El sitio no respondio a la primera visita: ' + $_.Exception.Message) }
     }
     Write-Host 'Inicie sesion como administrador y actualice el navegador con Ctrl+F5.'
     if ($AllowHttpTests) { Write-Warning 'HTTP sin cifrado: solo datos y credenciales desechables, acceso restringido a IP de prueba.' }

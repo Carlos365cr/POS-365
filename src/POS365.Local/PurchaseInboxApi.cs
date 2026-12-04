@@ -22,7 +22,7 @@ public static class PurchaseInboxApi
     static string Value(XElement? node,string name) => Child(node,name)?.Value.Trim() ?? "";
     static string Required(string s,int max) =>
         s.Length>0 && s.Length<=max ? s : throw new FormatException("Campo XML requerido o demasiado largo.");
-    static async Task<string> Store(string cs,byte[] bytes,string receiver,CancellationToken ct)
+    internal static async Task<string> Store(string cs,byte[] bytes,string receiver,CancellationToken ct)
     {
         if(bytes.Length>5_000_000) throw new FormatException("XML demasiado grande.");
         using var stream=new MemoryStream(bytes);
@@ -66,7 +66,7 @@ public static class PurchaseInboxApi
         cmd.Parameters.Add("@hash",SqlDbType.Binary,32).Value=hash;
         return await cmd.ExecuteNonQueryAsync(ct)==1?"inserted":"duplicate";
     }
-    static IEnumerable<byte[]> XmlParts(MimeMessage message)
+    internal static IEnumerable<byte[]> XmlParts(MimeMessage message)
     {
         foreach(var part in message.BodyParts.OfType<MimePart>())
         {
@@ -158,6 +158,7 @@ public static class PurchaseInboxApi
             return await next(context);
         });
         MapAccounts(group,app,cs);
+        MailSyncApi.Map(app,group,cs);
         group.MapGet("/",async(CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
             await using var cmd=new SqlCommand("SELECT TOP(500) DocumentKey,DocumentType,SupplierId,SupplierName,IssuedAt,Currency,Total,Status FROM dbo.POS365_PurchaseInbox ORDER BY ReceivedAt DESC",db);
