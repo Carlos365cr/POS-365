@@ -204,7 +204,7 @@ async function saveSqlArticle(event){
     throw Error('Hay un artículo cargado. Seleccione Inclusión o busque el artículo a modificar.');
   if(articlePhotoBusy)throw Error('Espere a que finalice la imagen.');
   const payload=sqlArticlePayload();
-  if(!confirm((mode==='modificacion'?'Modificar':'Crear')+
+  if(!await pos365Confirm((mode==='modificacion'?'Modificar':'Crear')+
     ' '+payload.product.code+' en POS365_DEV con TODOS los campos de General, Costos y Precios?'))return;
   const result=await sqlArticleRequest(sqlCatalogUrl+'native/'+payload.product.id,{
     method:'PUT',headers:{'Content-Type':'application/json'},

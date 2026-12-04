@@ -21,6 +21,25 @@ if(typeof crypto.randomUUID!=='function'){
  return h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);
  };
 }
+// In-page confirmation instead of window.confirm(): embedded browsers (such as the desktop app's
+// side pane) cancel native dialogs silently, which made Procesar and other saves do nothing.
+window.pos365Confirm=function(message,options){
+ options=options||{};
+ return new Promise(function(resolve){
+  const d=document.createElement('dialog');d.className='cabys-dialog pos365-confirm';d.style.maxWidth='min(480px,92vw)';
+  d.setAttribute('aria-labelledby','pos365-confirm-title');
+  d.innerHTML='<header><h3 id="pos365-confirm-title"></h3></header><p style="white-space:pre-line;margin:12px 0"></p>'+
+   '<footer style="display:flex;gap:8px;justify-content:flex-end"><button type="button" data-no></button><button type="button" data-yes></button></footer>';
+  d.querySelector('h3').textContent=options.title||'Confirmar';
+  d.querySelector('p').textContent=message;
+  const yes=d.querySelector('[data-yes]'),no=d.querySelector('[data-no]');
+  yes.textContent=options.ok||'Aceptar';no.textContent=options.cancel||'Cancelar';
+  yes.onclick=function(){d.close('yes');};no.onclick=function(){d.close('no');};
+  d.addEventListener('close',function(){d.remove();resolve(d.returnValue==='yes');});
+  (document.getElementById('articulos-cedi')||document.body).append(d);
+  d.showModal();yes.focus();
+ });
+};
 </script>"""
 # Compact Handheld picker rows: name and price on top, barcode and supplier reference below, small button.
 # The extra "dialog" element selector outranks the original rules regardless of stylesheet order.
@@ -176,7 +195,7 @@ sql_payment_bridge = r"""
      if(lastDraftRequest?.fingerprint!==fingerprint)
        lastDraftRequest={fingerprint,requestId:crypto.randomUUID()};
      body.requestId=lastDraftRequest.requestId;
-     if(!confirm('Guardar BORRADOR SQL de prueba? Total: '+total.toFixed(2)+'; subtotal: '+subtotal.toFixed(2)+'; IVA calculado con tarifa SQL '+rate+'%: '+tax.toFixed(2)+'. No hay validacion fiscal oficial, pago real ni inventario.'))return;
+     if(!await pos365Confirm('Guardar BORRADOR SQL de prueba? Total: '+total.toFixed(2)+'; subtotal: '+subtotal.toFixed(2)+'; IVA calculado con tarifa SQL '+rate+'%: '+tax.toFixed(2)+'. No hay validacion fiscal oficial, pago real ni inventario.'))return;
      const response=await fetch('/api/pos/drafts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
      const data=await response.json().catch(()=>({}));
      if(!response.ok)throw Error(data.error||'No se confirmo el borrador.');
@@ -396,7 +415,7 @@ async function loadAccounts(){
  const o=window.document.createElement('option');o.value=a.id;o.textContent=a.email;picker.append(o);
  const row=window.document.createElement('div');row.className='xml-account-row';
  const title=window.document.createElement('span');title.textContent=a.email+' | Receptor: '+a.receiverId;row.append(title);
- const remove=accountButton('Quitar',async()=>{if(!secure||!confirm('¿Quitar esta cuenta de correo?'))return;try{await api('/api/purchases/inbox/accounts/'+encodeURIComponent(a.id),{method:'DELETE'});await loadAccounts();}catch(e){status.textContent=e.message;}});remove.disabled=!secure;row.append(remove);accountBox.append(row);
+ const remove=accountButton('Quitar',async()=>{if(!secure||!await pos365Confirm('¿Quitar esta cuenta de correo?',{ok:'Quitar'}))return;try{await api('/api/purchases/inbox/accounts/'+encodeURIComponent(a.id),{method:'DELETE'});await loadAccounts();}catch(e){status.textContent=e.message;}});remove.disabled=!secure;row.append(remove);accountBox.append(row);
  }
  if(savedAccounts.some(a=>a.id===selected))picker.value=selected;else if(savedAccounts.length===1)picker.value=savedAccounts[0].id;
  mail.disabled=busy||!picker.value;

@@ -115,7 +115,7 @@ async function propLoad(){
 }
 async function propBatch(field,value,rows){
  if(propBusy||!rows.length)return;if(rows.length>5000){propMessage('Seleccione máximo 5000 artículos por operación.');return;}
- if(!confirm('¿Aplicar '+field+' a '+rows.length+' artículos?'))return;
+ if(!await pos365Confirm('¿Aplicar '+field+' a '+rows.length+' artículos?',{ok:'Aplicar'}))return;
  propBusy=true;main.inert=true;
  try{const result=await propApi('properties/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({field,value,items:rows.map(p=>({id:p.id,version:p.version}))})});propSelected.clear();await propLoad();propMessage(result.updated+' artículos actualizados en SQL.');}
  catch(e){propMessage('No se completó: '+e.message);}finally{propBusy=false;main.inert=false;propControls();}
