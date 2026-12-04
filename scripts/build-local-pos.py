@@ -158,7 +158,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Las ventas, devoluciones y notas de crédito comercial se guardan en SQL Server y no mueven inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -865,6 +865,30 @@ replace(" function settings(body){return new Promise((resolve,reject)=>{const ch
  " function settings(body){return body?Promise.reject(Error('El aviso de dinámicas aún no está migrado a SQL Server.')):Promise.resolve({enabled:false,mayConfigure:false});}control.title='Pendiente de migración a SQL Server';")
 replace("function readExpiryHistory(day){return new Promise((resolve,reject)=>{const channel=new MessageChannel(),timer=setTimeout(()=>{channel.port1.close();reject(Error('La consulta tardó demasiado. Reintente.'));},20000);channel.port1.onmessage=e=>{clearTimeout(timer);channel.port1.close();e.data.ok?resolve(e.data.data):reject(Error(e.data.data?.error||'No se pudo consultar.'));};window.parent.postMessage({type:'pos365-dynamic-notice-history',day},'*',[channel.port2]);});}",
  "function readExpiryHistory(day){return Promise.resolve({day,model:{kind:'dynamic-expiry',day,company:'POS 365',products:[]},recipients:[]});}")
+# Cierre de cajas from SQL Server (schema 29): the closing screen reads the SQL POS sales and returns and
+# saves closings through /api/closings instead of the cloud bridge; the server checks the documents and
+# calculates the totals. The report prints from the browser (80 mm ticket or letter).
+replace("function api(body,id){return new Promise((resolve,reject)=>{const c=new MessageChannel(),timer=setTimeout(()=>{c.port1.close();reject(Error('No se confirmó la operación. Reintente.'));},45000);",
+ r"""async function api(body,id){
+ let r;
+ try{r=await fetch('/api/closings'+(id?'?'+new URLSearchParams({id}):''),body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});}
+ catch(e){throw Error('No se confirmó la operación. Reintente.');}
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Object.assign(Error(data.error||'No se pudo completar.'),{status:r.status});
+ return data;
+}
+function closingCloudApi(body,id){return new Promise((resolve,reject)=>{const c=new MessageChannel(),timer=setTimeout(()=>{c.port1.close();reject(Error('No se confirmó la operación. Reintente.'));},45000);""")
+replace("function print(model){window.parent.postMessage({type:'pos365-print-closing',model},'*');",
+ r"""function sqlPrintClosing(model){
+ const ticket=model.format==='ticket',frame=document.createElement('iframe');frame.style.cssText='position:fixed;width:0;height:0;border:0;right:0;bottom:0';document.body.append(frame);
+ const d=frame.contentDocument;d.open();d.write('<!doctype html><html><head><meta charset="utf-8"><title>Cierre de cajas</title><style>body{font:12px Arial,sans-serif;margin:0;padding:4px;'+(ticket?'width:72mm':'')+'}h1{font-size:15px;text-align:center;margin:0 0 4px}p.t{text-align:center;margin:0 0 8px;font-weight:bold}h2{font-size:12px;border-bottom:1px solid #000;margin:10px 0 4px}div.r{display:flex;justify-content:space-between;gap:8px}@page{'+(ticket?'size:80mm auto;margin:4mm':'size:letter;margin:15mm')+'}</style></head><body></body></html>');d.close();
+ const add=(tag,text,cls)=>{const e=d.createElement(tag);e.textContent=text;if(cls)e.className=cls;d.body.append(e);};
+ add('h1',model.company);add('p',model.title,'t');
+ for(const section of model.sections){add('h2',section.title);for(const [k,v] of section.rows){const row=d.createElement('div'),a=d.createElement('span'),b=d.createElement('span');row.className='r';a.textContent=k;b.textContent=v;row.append(a,b);d.body.append(row);}}
+ add('p','Observaciones: '+(model.note||'Sin observaciones'));
+ frame.contentWindow.focus();frame.contentWindow.print();setTimeout(()=>frame.remove(),60000);
+}
+function print(model){if(window.parent===window){try{sqlPrintClosing(model);status.textContent='Se solicitó impresión. El navegador puede mostrar su diálogo de impresión.';}catch(e){status.textContent='No se pudo abrir la impresión. El cierre está guardado; puede reimprimirlo desde el historial.';}return;}window.parent.postMessage({type:'pos365-print-closing',model},'*');""")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -873,7 +897,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
