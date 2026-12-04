@@ -91,7 +91,7 @@ internal static partial class ClosingsApi
             ["netSales"]=sales-refunds,["cashNet"]=cash-cashRefund,["breakdownDifference"]=sales-subtotal-vat-rounding};
     }
 
-    static async Task<string> Company(SqlConnection db,SqlTransaction? tx,CancellationToken ct)
+    internal static async Task<string> Company(SqlConnection db,SqlTransaction? tx,CancellationToken ct)
     {
         await using var cmd=new SqlCommand("SELECT Json FROM dbo.POS365_AppState WHERE StateKey='companyHeader'",db,tx);
         if(await cmd.ExecuteScalarAsync(ct) is not string json)return "";

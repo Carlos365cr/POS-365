@@ -45,15 +45,25 @@ internal static class NoticesApi
             if(Me(context) is not Guid me)return Results.Forbid();
             try{
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+                // The automatic dynamics notice (schema 30) is delivered here, as the original did on every inbox read.
+                // A failure there must not hide the manual notices.
+                try{await DynamicNoticesApi.Process(db,ct);}
+                catch(Exception ex) when (ex is not OperationCanceledException){app.Logger.LogWarning(ex,"Dynamic notices not processed");}
                 await using var cmd=new SqlCommand("""
-                    SELECT TOP(20) n.NoticeId,n.SenderName,n.Message,n.CreatedAt,r.ShownAt,r.RecipientName
-                    FROM dbo.POS365_NoticeReceipt r JOIN dbo.POS365_Notice n ON n.NoticeId=r.NoticeId
-                    WHERE r.RecipientId=@me AND r.AckAt IS NULL ORDER BY n.CreatedAt,n.NoticeId
+                    SELECT TOP(20) Id,SenderName,Message,CreatedAt,ShownAt,RecipientName FROM (
+                     SELECT LOWER(CAST(n.NoticeId AS varchar(36))) Id,n.SenderName,CAST(n.Message AS nvarchar(max)) Message,n.CreatedAt,r.ShownAt,r.RecipientName
+                     FROM dbo.POS365_NoticeReceipt r JOIN dbo.POS365_Notice n ON n.NoticeId=r.NoticeId
+                     WHERE r.RecipientId=@me AND r.AckAt IS NULL
+                     UNION ALL
+                     SELECT d.NoticeId,N'Dinámicas',d.Message,d.CreatedAt,r.ShownAt,r.RecipientName
+                     FROM dbo.POS365_DynamicNoticeReceipt r JOIN dbo.POS365_DynamicNotice d ON d.NoticeId=r.NoticeId
+                     WHERE r.RecipientId=@me AND r.AckAt IS NULL
+                    ) x ORDER BY CreatedAt,Id
                     """,db);
                 cmd.Parameters.Add("@me",SqlDbType.UniqueIdentifier).Value=me;
                 var pending=new List<object>();
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))
-                    while(await rd.ReadAsync(ct))pending.Add(new {id=rd.GetGuid(0).ToString(),sender_name=rd.GetString(1),message=rd.GetString(2),created_at=Ms(rd,3),shown_at=Ms(rd,4),recipient_name=rd.GetString(5)});
+                    while(await rd.ReadAsync(ct))pending.Add(new {id=rd.GetString(0),sender_name=rd.GetString(1),message=rd.GetString(2),created_at=Ms(rd,3),shown_at=Ms(rd,4),recipient_name=rd.GetString(5)});
                 return Results.Ok(new {pending});
             }catch(SqlException ex){return Unavailable(app,"inbox",ex);}
         });
@@ -111,6 +121,18 @@ internal static class NoticesApi
                     }
                     await tx.CommitAsync(ct);
                     return Results.Ok(new {enabled});
+                }
+                if(body.Action is "shown" or "ack"&&body.Id is {Length:>9 and <=80} dynamicId&&dynamicId.StartsWith("dynamics:",StringComparison.Ordinal))
+                {
+                    // Receipts of the automatic dynamics notice (schema 30).
+                    await using var cmd=new SqlCommand(body.Action=="ack"
+                        ?"UPDATE dbo.POS365_DynamicNoticeReceipt SET ShownAt=ISNULL(ShownAt,SYSUTCDATETIME()),AckAt=ISNULL(AckAt,SYSUTCDATETIME()) OUTPUT inserted.ShownAt,inserted.AckAt WHERE NoticeId=@id AND RecipientId=@me"
+                        :"UPDATE dbo.POS365_DynamicNoticeReceipt SET ShownAt=ISNULL(ShownAt,SYSUTCDATETIME()) OUTPUT inserted.ShownAt,inserted.AckAt WHERE NoticeId=@id AND RecipientId=@me",db);
+                    cmd.Parameters.Add("@id",SqlDbType.VarChar,80).Value=dynamicId;
+                    cmd.Parameters.Add("@me",SqlDbType.UniqueIdentifier).Value=me;
+                    await using var rd=await cmd.ExecuteReaderAsync(ct);
+                    if(!await rd.ReadAsync(ct))return Results.NotFound(new {error="Aviso no disponible para este usuario."});
+                    return Results.Ok(new {ok=true,shown_at=Ms(rd,0),ack_at=Ms(rd,1)});
                 }
                 if(body.Action is "shown" or "ack")
                 {
