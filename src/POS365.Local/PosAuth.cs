@@ -171,7 +171,7 @@ public static class PosAuth
             Guid userId; string display;byte[] salt,hash;bool admin,active;int fails;DateTime? locked;
             await using(var rd=await cmd.ExecuteReaderAsync())
             {
-                if(!await rd.ReadAsync())return Results.Unauthorized();
+                if(!await rd.ReadAsync()||rd.IsDBNull(2)||rd.IsDBNull(3))return Results.Unauthorized();
                 userId=rd.GetGuid(0);display=rd.GetString(1);salt=(byte[])rd[2];hash=(byte[])rd[3];
                 admin=rd.GetBoolean(4);active=rd.GetBoolean(5);fails=rd.GetInt32(6);
                 locked=rd.IsDBNull(7)?null:rd.GetDateTime(7);

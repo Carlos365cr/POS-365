@@ -23,7 +23,7 @@ internal static class NoticesApi
     static async Task<List<(Guid Id,string Name)>> Directory(SqlConnection db,SqlTransaction? tx,CancellationToken ct)
     {
         var users=new List<(Guid,string)>();
-        await using var cmd=new SqlCommand("SELECT UserId,CASE WHEN LTRIM(RTRIM(DisplayName))<>N'' THEN LTRIM(RTRIM(DisplayName)) ELSE Username END FROM dbo.POS365_User WHERE IsActive=1 ORDER BY 2",db,tx);
+        await using var cmd=new SqlCommand("SELECT UserId,CASE WHEN LTRIM(RTRIM(DisplayName))<>N'' THEN LTRIM(RTRIM(DisplayName)) ELSE Username END FROM dbo.POS365_User WHERE IsActive=1 AND Username IS NOT NULL ORDER BY 2",db,tx);
         await using var rd=await cmd.ExecuteReaderAsync(ct);
         while(await rd.ReadAsync(ct))users.Add((rd.GetGuid(0),rd.GetString(1)));
         return users;

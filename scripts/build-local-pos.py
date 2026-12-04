@@ -1085,6 +1085,41 @@ replace("for(const select of [...categoryLevels.map(l=>form.elements['categoria'
 # so the rest of the table is visible on small screens.
 replace('#articulos-cedi .property-scroll th:first-child,#articulos-cedi .property-scroll td:first-child{position:sticky;left:0;z-index:3;background:var(--soft);min-width:130px}#articulos-cedi .property-scroll th:nth-child(3),#articulos-cedi .property-scroll td:nth-child(3){position:sticky;left:180px;z-index:3;background:var(--paper);min-width:240px}',
  '#articulos-cedi .property-scroll th:first-child,#articulos-cedi .property-scroll td:first-child{position:sticky;left:0;z-index:3;background:var(--soft);width:56px;min-width:56px;max-width:56px;box-sizing:border-box;text-align:center}#articulos-cedi .property-scroll td:first-child input[type=checkbox]{width:20px;height:20px;min-height:0;margin:0}#articulos-cedi .property-scroll th:nth-child(3),#articulos-cedi .property-scroll td:nth-child(3){position:sticky;left:56px;z-index:3;background:var(--paper);min-width:240px;max-width:320px;box-shadow:1px 0 0 var(--line)}#articulos-cedi .property-scroll th:first-child,#articulos-cedi .property-scroll th:nth-child(3){z-index:4}@media(max-width:700px){#articulos-cedi .property-scroll th:nth-child(3),#articulos-cedi .property-scroll td:nth-child(3){min-width:140px;max-width:150px;white-space:normal}}')
+# Usuarios y permisos 1.97 -> Usuarios from SQL Server (schema 39): perfiles and the users (name, last name,
+# profile, e-mail, phone, Usuario de acceso) load from /api/user-directory and each change sends the records
+# that changed; the server answers with both lists. A clave is set by an administrator (/api/auth/users/{id}/password).
+replace("try{await persistPurchaseConfirmed(blockEmail);refresh();status.textContent='Cambio guardado.';return true;}",
+ "try{const saved=await sqlDirectorySave(oldUsers,nextUsers,oldProfiles,nextProfiles);userDirectory=saved.users;profileDirectory=saved.profiles;refresh();status.textContent='Cambio guardado.';return true;}")
+replace("function savePassword(userId,secret){","function savePassword(userId,secret){if(window.parent===window)return sqlDirectoryPassword(userId,secret);")
+replace("password.placeholder='Nueva clave o vacío para conservar';",
+ "password.placeholder='Nueva clave o vacío para conservar';fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{password.disabled=u?.admin!==true;}).catch(()=>{});")
+replace("credentialNote.textContent='La cuenta máster puede crear o cambiar la clave. Mínimo 12 caracteres.';",
+ "credentialNote.textContent='Un administrador puede crear o cambiar la clave. Mínimo 12 caracteres. Sin usuario de acceso y clave, la persona no puede entrar al sistema.';")
+replace("refreshUserDirectory=refreshProfileDirectory=refresh;refresh();\n}","""refreshUserDirectory=refreshProfileDirectory=refresh;refresh();
+}
+async function sqlDirectoryRequest(body){
+ let r;
+ try{r=await fetch('/api/user-directory',body?{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});}
+ catch{throw Error('Sin conexión con el servidor. No se guardó el cambio.');}
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'No se pudo guardar en SQL Server (HTTP '+r.status+').');
+ return data;
+}
+function sqlDirectorySave(oldUsers,nextUsers,oldProfiles,nextProfiles){
+ const changed=(before,after)=>{const saved=new Map(before.map(r=>[r.id,JSON.stringify(r)]));return after.filter(r=>saved.get(r.id)!==JSON.stringify(r));};
+ return sqlDirectoryRequest({users:changed(oldUsers,nextUsers),profiles:changed(oldProfiles,nextProfiles)});
+}
+async function sqlDirectoryPassword(userId,secret){
+ let r;
+ try{r=await fetch('/api/auth/users/'+encodeURIComponent(userId)+'/password',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:secret})});}
+ catch{throw Error('Sin conexión con el servidor.');}
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'No se guardó la clave (HTTP '+r.status+').');
+}
+window.sqlDirectoryLoad=async()=>{
+ try{const data=await sqlDirectoryRequest();profileDirectory=data.profiles;userDirectory=data.users;refreshProfileDirectory();refreshUserDirectory();window.dispatchEvent(new Event('pos365-directory-loaded'));}
+ catch(e){console.warn('Usuarios y permisos',e);}
+};""")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -1104,9 +1139,9 @@ document.addEventListener('DOMContentLoaded',()=>{
  }
  const users=[...menu.querySelectorAll('button')].find(b=>name(b)==='Usuarios y permisos');
  const logout=[...menu.querySelectorAll('button')].find(b=>name(b)==='Cerrar sesión');
- if(users){users.disabled=true;users.addEventListener('click',e=>{e.preventDefault();e.stopImmediatePropagation();location.href='/usuarios.html';},true);}
+ if(users)users.disabled=true;for(const i of [1,2]){const tab=document.getElementById('users-permissions-view-tab-'+i);if(tab){tab.disabled=true;tab.title='Pendiente de migración a SQL Server';}}
  if(logout){logout.disabled=false;logout.addEventListener('click',async e=>{e.preventDefault();e.stopImmediatePropagation();try{const r=await fetch('/api/auth/logout',{method:'POST',credentials:'same-origin'});if(!r.ok)throw Error('No se pudo cerrar la sesión');location.replace('/login');}catch(err){alert(err.message);}},true);}
- fetch('/api/auth/me',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('Sesión no disponible');return r.json();}).then(u=>{shell.dataset.businessName='POS365_DEV';shell.dataset.signedInUser=u.username||'';if(users)users.disabled=!u.admin;}).catch(()=>{if(users)users.disabled=true;});
+ fetch('/api/auth/me',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('Sesión no disponible');return r.json();}).then(u=>{shell.dataset.businessName='POS365_DEV';shell.dataset.signedInUser=u.username||'';if(users)users.disabled=!u.admin;if(u.admin)window.sqlDirectoryLoad?.();}).catch(()=>{if(users)users.disabled=true;});
  const props=[...menu.querySelectorAll('button')].filter(b=>['Propiedad artículo','Propiedad de artículo'].includes(name(b))||['Propiedad artículo','Propiedad de artículo'].includes(b.textContent.trim()));
  for(const b of props){b.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}).catch(()=>{b.disabled=true;});}
  const btn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Cargas XML');

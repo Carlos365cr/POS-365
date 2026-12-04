@@ -171,6 +171,7 @@ PurchaseOriginalApi.Map(app, cs.ConnectionString);
 PrintDesignApi.Map(app, cs.ConnectionString);
 CashOutApi.Map(app, cs.ConnectionString);
 ContactsApi.Map(app, cs.ConnectionString);
+UserDirectoryApi.Map(app, cs.ConnectionString);
 CategoriesApi.Map(app, cs.ConnectionString);
 WarehousesApi.Map(app, cs.ConnectionString);
 LotsApi.Map(app, cs.ConnectionString);

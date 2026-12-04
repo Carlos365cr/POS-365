@@ -15,7 +15,7 @@ public static class PosUserManagement
             var list = new List<object>();
             await using var db = new SqlConnection(connectionString);
             await db.OpenAsync();
-            await using var cmd = new SqlCommand("SELECT UserId,Username,DisplayName,IsAdmin,IsActive,FailedAttempts,LockedUntil,CreatedUtc FROM dbo.POS365_User ORDER BY Username",db);
+            await using var cmd = new SqlCommand("SELECT UserId,ISNULL(Username,N''),DisplayName,IsAdmin,IsActive,FailedAttempts,LockedUntil,CreatedUtc FROM dbo.POS365_User WHERE IsDeleted=0 ORDER BY Username",db);
             await using var r = await cmd.ExecuteReaderAsync();
             while(await r.ReadAsync()) list.Add(new {
                 userId=r.GetGuid(0),username=r.GetString(1),displayName=r.GetString(2),
@@ -44,7 +44,7 @@ public static class PosUserManagement
                 if(Convert.ToInt32(await count.ExecuteScalarAsync())<=1)
                     return Results.BadRequest(new {error="Debe permanecer al menos un administrador activo."});
             }
-            await using var cmd=new SqlCommand("UPDATE dbo.POS365_User SET DisplayName=@n,IsAdmin=@a,IsActive=@active,UpdatedUtc=SYSUTCDATETIME() WHERE UserId=@id",db,tx);
+            await using var cmd=new SqlCommand("UPDATE dbo.POS365_User SET DisplayName=@n,IsAdmin=@a,IsActive=@active,UpdatedUtc=SYSUTCDATETIME() WHERE UserId=@id AND IsDeleted=0",db,tx);
             cmd.Parameters.Add("@n",SqlDbType.NVarChar,150).Value=name;
             cmd.Parameters.Add("@a",SqlDbType.Bit).Value=input.IsAdmin;
             cmd.Parameters.Add("@active",SqlDbType.Bit).Value=input.IsActive;
