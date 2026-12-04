@@ -3,6 +3,33 @@ let sqlNativeCurrent=null,sqlNativeBusy=false;
 // The original form resets its inputs on No procesar; clear the SQL editing token too.
 for(const target of [form,costsForm,priceForm])
  target.addEventListener('reset',()=>{sqlNativeCurrent=null;});
+// Categoría 1–4: with nothing assigned they always show "Sin asignar" (after Procesar, No procesar or
+// loading an article), never a blank list or the first option, which Procesar would then save.
+// A category stored in SQL that is not in the list is added to it, so loading never loses it.
+const sqlCategoryNames=['categoria1','categoria2','categoria3','categoria4'];
+function sqlUnassignedOption(select){
+ let option=[...select.options].find(o=>o.value.trim().toLocaleLowerCase('es')==='sin asignar');
+ if(!option){option=new Option('Sin asignar','Sin asignar');select.add(option);}
+ return option;
+}
+function applyCategoryDefaults(values={}){
+ for(const name of sqlCategoryNames){
+  const select=form.elements[name];if(!select||select.tagName!=='SELECT')continue;
+  const unassigned=sqlUnassignedOption(select);unassigned.defaultSelected=true;
+  const value=String(values[name]??'').trim();
+  if(value && value.toLocaleLowerCase('es')!=='sin asignar'){
+   if(![...select.options].some(o=>o.value===value))select.add(new Option(value,value));
+   select.value=value;
+  }else select.value=unassigned.value;
+ }
+}
+form.addEventListener('reset',()=>setTimeout(()=>applyCategoryDefaults(),0));
+applyCategoryDefaults();
+// Cantidad por paquete is not used: hidden, keeping its value 1 for the saved record.
+{const paquete=form.elements.paquete,label=paquete?.closest('label');if(paquete&&!paquete.value)paquete.value='1';if(label)label.hidden=true;}
+// Especificaciones › Unidad: g, mg, ml and und already exist; "Hojas" reads "hoja" like the other
+// units. The stored value stays 'hojas', so articles that already use it are unchanged.
+{const sheet=form.elements.unidadVolumen?.querySelector('option[value="hojas"]');if(sheet)sheet.textContent='hoja';}
 for(const option of form.querySelectorAll('input[name="articuloOperacion"]'))
  option.addEventListener('change',()=>{if(option.checked&&option.value==='inclusion')sqlNativeCurrent=null;});
 const sqlCatalogUrl='/api/catalog/';
@@ -95,6 +122,7 @@ async function sqlArticleLoad(id){
      photo:data.other?.photo||null,photoSuspended:data.other?.photoSuspended===true};
  // Existing native renderer populates all three tabs and their dependent controls.
  loadTrialProduct(oldStyle);
+ applyCategoryDefaults(Object.fromEntries((data.general||[]).filter(f=>sqlCategoryNames.includes(f[0])).map(f=>[f[0],f[1]])));
  sqlNativeCurrent=data;
  if(priceForm.elements.sqlTaxRate)
    priceForm.elements.sqlTaxRate.value=t.rate??'';
@@ -211,8 +239,15 @@ async function saveSqlArticle(event){
     body:JSON.stringify(payload)
   });
   if(!result.extendedSaved)throw Error('El servidor no confirmó todos los campos.');
-  sqlNativeCurrent={...payload,product:result.product};
   document.dispatchEvent(new CustomEvent('pos365:product-changed',{detail:{id:result.product.id,source:'articulos'}}));
+  // Ready for the next article: empty form on the General tab, cursor in Buscar artículo, and the
+  // same operation (Inclusión or Modificación) still selected. clearTrialArticle() resets to Inclusión.
+  clearTrialArticle();
+  applyCategoryDefaults();
+  sqlNativeCurrent=null;
+  if(mode!=='inclusion')setArticleOperation(mode);
+  root.querySelector('#art-buscar').value='';
+  focusArticleSearch();
   sqlArticleStatus('Artículo '+result.product.code+' guardado correctamente en SQL Server. Puede buscarlo en facturación.');
  }catch(error){sqlArticleStatus('No se guardó: '+error.message,true);}
  finally{sqlNativeBusy=false;}
