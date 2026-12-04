@@ -91,6 +91,8 @@ internal static class CashOutApi
                 P(save,"@name",SqlDbType.NVarChar,record.ContactName,500);P(save,"@ident",SqlDbType.NVarChar,record.Identification,200);P(save,"@reference",SqlDbType.NVarChar,record.Reference,200);P(save,"@rubro",SqlDbType.NVarChar,record.Rubro,100);P(save,"@type",SqlDbType.NVarChar,record.ExitType,200);P(save,"@comment",SqlDbType.NVarChar,record.Comment,4000);
                 P(save,"@cents",SqlDbType.BigInt,record.AmountCents);P(save,"@status",SqlDbType.VarChar,record.Status,10);P(save,"@revision",SqlDbType.Int,record.Revision);P(save,"@created",SqlDbType.DateTime2,record.CreatedAt);P(save,"@updated",SqlDbType.DateTime2,record.UpdatedAt);P(save,"@annulled",SqlDbType.DateTime2,record.AnnulledAt);P(save,"@creator",SqlDbType.NVarChar,record.CreatedBy,256);P(save,"@user",SqlDbType.NVarChar,record.UpdatedBy,256);P(save,"@history",SqlDbType.NVarChar,JsonSerializer.Serialize(record.History,Json),-1);P(save,"@old",SqlDbType.Int,req.Revision);
                 if(await save.ExecuteNonQueryAsync(ct)!=1)return Results.Conflict(new {error="No se registró el cambio."});
+                // Envío por WhatsApp (schema 31): the copy is queued with the entry.
+                await WhatsappApi.EnqueueCashOut(app.Logger,db,tx,record.Id,ct);
                 await tx.CommitAsync(ct);return Results.Ok(record);
             }catch(SqlException ex){app.Logger.LogWarning("CashOut POST SQL {Number}",ex.Number);return Results.Json(new {error="No se confirmó el registro SQL. Actualice las salidas antes de reintentar."},statusCode:503);}
         });

@@ -207,6 +207,8 @@ internal static class CxpApi
                         P(add,"@id",SqlDbType.VarChar,id,12);P(add,"@p",SqlDbType.UniqueIdentifier,Guid.Parse(a.Invoice!));P(add,"@a",SqlDbType.BigInt,a.Amount);
                         await add.ExecuteNonQueryAsync(ct);
                     }
+                // Envío por WhatsApp (schema 31): the payment and its Control de salidas copies are queued with it.
+                await WhatsappApi.EnqueueCxpPayment(app.Logger,db,tx,id,ct);
                 var payments=await Payments(db,tx,ct);
                 await tx.CommitAsync(ct);
                 return Results.Ok(new {id,payments});

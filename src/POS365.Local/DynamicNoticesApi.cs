@@ -48,8 +48,9 @@ internal static partial class DynamicNoticesApi
         var code=currency switch{"Dólar"=>"USD","Euro"=>"EUR","Yen"=>"JPY",_=>"CRC"};
         int places=code=="JPY"?0:2;
         var value=Math.Round(decimal.Parse(amount.ToString("R",CultureInfo.InvariantCulture),NumberStyles.Float,CultureInfo.InvariantCulture),places,MidpointRounding.AwayFromZero);
-        var text=value.ToString(places==0?"#,0":"#,0.00",CultureInfo.InvariantCulture).Replace(","," ").Replace('.',',');
-        return code=="CRC"?"₡"+text:code+" "+text;
+        var sign=value<0?"-":"";
+        var text=Math.Abs(value).ToString(places==0?"#,0":"#,0.00",CultureInfo.InvariantCulture).Replace(","," ").Replace('.',',');
+        return sign+(code=="CRC"?"₡"+text:code+" "+text);
     }
     // toLocaleString('es-CR') of a discount: up to three decimals with a decimal comma.
     static string Percent(double value)=>Math.Round((decimal)value,3,MidpointRounding.AwayFromZero).ToString("0.###",CultureInfo.InvariantCulture).Replace('.',',');

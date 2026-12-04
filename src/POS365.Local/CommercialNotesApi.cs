@@ -282,6 +282,9 @@ internal static partial class CommercialNotesApi
                     """,("@id",SqlDbType.VarChar,20,id),("@account",SqlDbType.Char,3,type=="cliente"?"CXC":"CXP"),("@party",SqlDbType.NVarChar,200,party),("@currency",SqlDbType.Char,3,currency),
                     ("@invoice",SqlDbType.NVarChar,200,invoice),("@amount",SqlDbType.BigInt,0,state=="Anulado"?0L:amount),("@version",SqlDbType.Int,0,version),("@payload",SqlDbType.NVarChar,-1,data)))
                     await ledger.ExecuteNonQueryAsync(ct);
+                // Envío por WhatsApp (schema 31): the note copy is queued with it.
+                await WhatsappApi.TryEnqueue(app.Logger,db,tx,"note-"+(type=="cliente"?"client":"supplier")+"-"+(noteType=="credito"?"credit":"debit"),id,version.ToString(CultureInfo.InvariantCulture),
+                    Record(id,version,data),party,"",Str(d["partyName"]),user,ct);
                 return await Finish(new JsonObject{["ok"]=true,["record"]=Record(id,version,data)}.ToJsonString());
             }catch(SqlException ex){return Unavailable(app,"POST",ex);}
         });

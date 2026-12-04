@@ -72,7 +72,7 @@ export class DocumentSender {
  close(){this.db.close();}
 }
 export function remoteClient(config){
- const url=new URL(config.server);if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash||!/^\/[\/]?$/.test(url.pathname))throw Error('Use la dirección HTTPS de POS 365, sin rutas adicionales.');
+ const url=new URL(config.server),sameComputer=url.protocol==='http:'&&['localhost','127.0.0.1','[::1]'].includes(url.hostname);if((url.protocol!=='https:'&&!sameComputer)||url.username||url.password||url.search||url.hash||!/^\/[\/]?$/.test(url.pathname))throw Error('Use la dirección HTTPS de POS 365, sin rutas adicionales.');
  if(!/^[a-f0-9]{64}$/.test(config.token||''))throw Error('La clave de conexión no es válida.');
  return async body=>{const response=await fetch(new URL('/api/whatsapp-device',url),{method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),headers:{'Content-Type':'application/json',Authorization:'Bearer '+config.token},body:JSON.stringify(body)});if(!response.ok)throw Object.assign(Error('El servidor no confirmó la operación.'),{status:response.status});return response.json();};
 }

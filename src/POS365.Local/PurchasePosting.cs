@@ -132,6 +132,8 @@ internal static class PurchasePosting
         }
         if(h.Payment=="Credit")await Run(db,tx,"INSERT dbo.POS365_PurchasePayable(PurchaseId,SupplierId,Currency,OriginalAmount,Balance,DueDate) VALUES(@id,@supplier,@currency,@total,@total,@due)",ct,("@id",id),("@supplier",h.SupplierId),("@currency",h.Currency),("@total",h.Total),("@due",h.Date.Date.AddDays(h.Days)));
         if(h.Key is not null)await Run(db,tx,"UPDATE dbo.POS365_PurchaseInbox SET Status=N'Registered' WHERE DocumentKey=@key AND Status=N'Pending'; IF @@ROWCOUNT<>1 THROW 51000,'XML no pendiente',1;",ct,("@key",h.Key));
+        // Envío por WhatsApp (schema 31): the purchase copy is queued with it.
+        await WhatsappApi.EnqueuePurchase(ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("WhatsApp"),db,tx,id,ct);
         return id;
     }
     static decimal JsonNumber(JsonNode? node)

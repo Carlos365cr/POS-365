@@ -7,8 +7,10 @@ export function serverConfig(env = process.env, read = filename => fs.readFileSy
   const server = String(env.POS365_URL || '').trim();
   let url;
   try { url = new URL(server); } catch { throw Error('Falta configurar la dirección HTTPS de POS 365 en el servidor.'); }
-  if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
-    throw Error('Configure la dirección HTTPS de POS 365 sin rutas ni credenciales.');
+  // Plain HTTP is accepted only for POS 365 on this same PC (the sender runs beside the IIS site).
+  const sameComputer = url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+  if ((url.protocol !== 'https:' && !sameComputer) || url.username || url.password || url.search || url.hash || url.pathname !== '/') {
+    throw Error('Configure la dirección HTTPS de POS 365 (o http://localhost en esta PC) sin rutas ni credenciales.');
   }
   const secretFile = env.POS365_WHATSAPP_TOKEN_FILE;
   if (secretFile && !path.isAbsolute(secretFile)) throw Error('El archivo de conexión debe tener una ruta absoluta.');

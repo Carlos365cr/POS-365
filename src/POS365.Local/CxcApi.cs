@@ -290,6 +290,8 @@ internal static partial class CxcApi
                     save.Parameters.Add("@response",SqlDbType.NVarChar,-1).Value=response;
                     await save.ExecuteNonQueryAsync(ct);
                 }
+                // Envío por WhatsApp (schema 31): the receipt copy is queued with it.
+                await WhatsappApi.TryEnqueue(app.Logger,db,tx,"cxc-receipt",receiptId,version.ToString(CultureInfo.InvariantCulture),record,clientId,Str(record["identification"]),Str(record["clientName"]),user,ct);
                 await tx.CommitAsync(ct);
                 return Results.Content(response,"application/json");
             }catch(SqlException ex){app.Logger.LogWarning("CXC POST SQL {Number}",ex.Number);return Results.Json(new {error="No se confirmó el recibo. Reintente con los mismos datos; no cree otro recibo."},statusCode:503);}

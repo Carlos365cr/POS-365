@@ -158,7 +158,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Las ventas, devoluciones y notas de crédito comercial se guardan en SQL Server y no mueven inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -723,7 +723,15 @@ replace("function documentServiceRequest(service,body,query={}){\n",r"""async fu
  if(!r.ok)throw Object.assign(Error(data.error||'CXC no respondió (HTTP '+r.status+').'),{httpStatus:r.status});
  return data;
 }
+async function sqlWhatsappRequest(body,query={}){
+ const params=new URLSearchParams();for(const [key,value]of Object.entries(query||{}))if(['view','id','state','q','cursor'].includes(key)&&typeof value==='string'&&value.length<=250)params.set(key,value);
+ let r;try{r=await fetch('/api/whatsapp?'+params.toString(),body?{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});}catch{throw Error('Sin conexión con el servicio de documentos. La cola confirmada se conserva.');}
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Object.assign(Error(data.error||'WhatsApp no respondió (HTTP '+r.status+').'),{httpStatus:r.status});
+ return data;
+}
 function documentServiceRequest(service,body,query={}){
+ if(window.parent===window&&service==='pos365-whatsapp')return sqlWhatsappRequest(body,query);
  if(window.parent===window)return Promise.reject(Object.assign(Error('Función pendiente de migración a SQL Server.'),{httpStatus:501}));
 """)
 # CXP in SQL Server (schema 21): the credit purchases are the invoices, payments are real records
@@ -895,6 +903,15 @@ replace("function print(model){window.parent.postMessage({type:'pos365-print-clo
  frame.contentWindow.focus();frame.contentWindow.print();setTimeout(()=>frame.remove(),60000);
 }
 function print(model){if(window.parent===window){try{sqlPrintClosing(model);status.textContent='Se solicitó impresión. El navegador puede mostrar su diálogo de impresión.';}catch(e){status.textContent='No se pudo abrir la impresión. El cierre está guardado; puede reimprimirlo desde el historial.';}return;}window.parent.postMessage({type:'pos365-print-closing',model},'*');""")
+# Envío por WhatsApp from SQL Server (schema 31): the PDF copy downloads here (no parent frame) and the queue
+# check every minute also runs on this page; the sender program of this PC sends the copies.
+replace("if(action==='pdf'){window.parent.postMessage({type:'cedi-cash-export',filename:result.filename,mime:'application/pdf',content:result.pdf},'*');return;}",
+ "if(action==='pdf'){if(window.parent!==window){window.parent.postMessage({type:'cedi-cash-export',filename:result.filename,mime:'application/pdf',content:result.pdf},'*');return;}const bytes=Uint8Array.from(atob(result.pdf),c=>c.charCodeAt(0)),url=URL.createObjectURL(new Blob([bytes],{type:'application/pdf'})),a=document.createElement('a');a.href=url;a.download=result.filename;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);return;}")
+# The key of the sender program of this PC is created by scripts\Instalar-WhatsApp.ps1; a new key here disconnects it.
+replace("config?.configured?'Se reemplazará la clave anterior de conexión. Los documentos y el historial se conservan.'",
+ "config?.configured?'Se reemplazará la clave anterior de conexión y el programa de envío de esta PC dejará de funcionar hasta que el técnico ejecute Instalar-WhatsApp.ps1 -NuevaClave. Los documentos y el historial se conservan.'")
+replace("let pumping=false;const pump=async()=>{if(pumping||!navigator.onLine||window.parent===window)return;",
+ "let pumping=false;const pump=async()=>{if(pumping||!navigator.onLine)return;")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -903,7 +920,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}

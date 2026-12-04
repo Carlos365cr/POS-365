@@ -102,6 +102,8 @@ app.Use(async (context,next) =>
     var publicPath=p.Equals("/login",StringComparison.OrdinalIgnoreCase) ||
         p.Equals("/login.html",StringComparison.OrdinalIgnoreCase) ||
         p.Equals("/api/auth/login",StringComparison.OrdinalIgnoreCase) ||
+        // The WhatsApp sender of this PC authenticates with its own key inside the endpoint (schema 31).
+        (HttpMethods.IsPost(context.Request.Method) && p.Equals("/api/whatsapp-device",StringComparison.OrdinalIgnoreCase)) ||
         ((HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)) &&
          p.Equals("/assets/pos-365-logo.png",StringComparison.OrdinalIgnoreCase));
     var authenticated=context.User.Identity?.IsAuthenticated==true;
@@ -185,5 +187,6 @@ PosSalesApi.Map(app, cs.ConnectionString);
 PosReturnsApi.Map(app, cs.ConnectionString);
 ClosingsApi.Map(app, cs.ConnectionString);
 DynamicNoticesApi.Map(app, cs.ConnectionString);
+WhatsappApi.Map(app, cs.ConnectionString);
 app.MapFallback("/api/{**path}", () => Results.Json(new { error = "Funcion del POS pendiente de migracion; no se ha guardado ninguna operacion." }, statusCode: 501));
 app.Run();
