@@ -504,7 +504,7 @@ function sqlHookPurchaseCodes(){
 }
 window.sqlPurchasesLoad=async()=>{
  sqlHookPurchaseCodes();sqlPurchaseFetched.clear();
- try{const d=await sqlPurchaseApi('/api/purchases/original');trialPurchases=d.records;refreshPurchaseLedger();window.sqlShowPurchaseSequence?.();}
+ try{const d=await sqlPurchaseApi('/api/purchases/original');trialPurchases=d.records;const o=await sqlPurchaseApi('/api/purchases/original/orders');purchaseOrders=o.orders;refreshPurchaseLedger();window.sqlShowPurchaseSequence?.();}
  catch(error){sqlPurchaseStatus('No se pudieron cargar las compras registradas: '+error.message);}
 };
 // Modificación sends the version it started from, so a change made meanwhile by someone else is not overwritten.
@@ -519,6 +519,15 @@ window.sqlPurchaseSave=async(record,base)=>{
  }
 };
 window.sqlPurchaseAnnul=async record=>{const d=await sqlPurchaseApi('/api/purchases/original/annul',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:record.id,version:record.modifiedAt||record.date})});sqlPurchaseFetched.clear();return d.record;};
+// Orden de compra: the server gives the OC-00001 number and keeps the draft.
+window.sqlPurchaseOrderSave=async order=>{const d=await sqlPurchaseApi('/api/purchases/original/orders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(order)});return d.order;};
+// The articles of an order's draft come from SQL before it is placed on the screen.
+window.sqlPurchaseDraftPrefetch=async draft=>{
+ const guid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,ids=new Set(),codes=new Set();
+ for(const row of draft?.rows||[]){if(guid.test(row.productKey||''))ids.add(row.productKey);else{const code=(row.values||[]).find(value=>value[0]==='Código')?.[1];if(code&&String(code).trim())codes.add(String(code).trim());}}
+ if(ids.size)await sqlPurchaseProducts({ids:[...ids].join(',')});
+ for(const code of codes)await sqlPurchaseProducts({code});
+};
 // The articles of a saved purchase or return come from SQL before it opens in Modificación.
 window.sqlPurchasePrefetch=async record=>{const ids=[...new Set((record.lines||[]).map(line=>String(line.lotProductKey||'')).filter(key=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)))];if(ids.length)await sqlPurchaseProducts({ids:ids.join(',')});};
 function searchPurchaseProducts(){
@@ -531,7 +540,6 @@ replace("const totals=['subtotalCents','discountCents','otherChargesCents','vatC
  "window.sqlShowPurchaseSequence=()=>displayProcessSequence();\nconst totals=['subtotalCents','discountCents','otherChargesCents','vatCents','totalCents'];\nfunction sequence(){")
 replace("const orderMode=main.querySelector('[name=compraProceso][value=orden]').checked;\n",
  "const orderMode=main.querySelector('[name=compraProceso][value=orden]').checked;\n"
- "if(orderMode)throw Error('Las órdenes de compra llegan en la siguiente entrega de Compras SQL. No se guardó nada.');\n"
  "if(currentPurchaseXml)throw Error('Por ahora las compras con XML se ingresan desde Cargas XML → Ingresar compras. No se guardó nada.');\n")
 purchase_a=s.index('// Reuse a confirmed manual payment instead of creating a second cash outflow.')
 purchase_b=s.index("documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:record.id,version:record.modifiedAt||record.date},record.supplier.email||'',true);\n",purchase_a)
@@ -556,6 +564,13 @@ assert s.count("  const updates=purchaseAnnulmentUpdates(record);\n")==1
 s=s[:a]+"  trialPurchases[index]=await window.sqlPurchaseAnnul(record);\n"+s[b:]
 replace("if(selectionMode==='modify'){if(view){view.remove();view=null;}purchasesMain.hidden=false;loadPurchaseForModification(record);popup.close();return;}",
  "if(selectionMode==='modify'){if(!/^[CD]-\\d+$/.test(String(record.sequence))){popup.querySelector('[data-count]').textContent='Las compras ingresadas desde Cargas XML todavía no se modifican en esta pantalla.';return;}if(view){view.remove();view=null;}purchasesMain.hidden=false;popup.close();const opening=purchasesMain.querySelector('[data-purchase-status]');opening.textContent='Cargando artículos del documento…';window.sqlPurchasePrefetch(record).then(()=>loadPurchaseForModification(record)).catch(error=>{opening.textContent='No se pudo abrir el documento: '+error.message;});return;}")
+
+# Schema 37: Proceso → Orden de compra saves OC-00001 in SQL and Buscar órdenes loads its articles from SQL.
+replace("try{trialHasEdits=true;await persistPurchaseConfirmed();}\n catch(error){purchaseOrders.pop();",
+ "try{Object.assign(order,await window.sqlPurchaseOrderSave(order));}\n catch(error){purchaseOrders.pop();")
+replace("status.textContent='Orden de compra '+sequence+' guardada como pendiente.';","status.textContent='Orden de compra '+order.sequence+' guardada como pendiente.';")
+replace("select.onclick=()=>{\n   restorePurchaseDraft(structuredClone(order.draft));",
+ "select.onclick=async()=>{\n   select.disabled=true;try{await window.sqlPurchaseDraftPrefetch(order.draft);}catch(error){status.textContent='No se pudo cargar la orden: '+error.message;select.disabled=false;return;}\n   restorePurchaseDraft(structuredClone(order.draft));")
 
 # Original main layouts and promotion rules, adapted to SQL catalog and transactional edits.
 a=s.index("const dynamicsMenu=document.createElement('button');")

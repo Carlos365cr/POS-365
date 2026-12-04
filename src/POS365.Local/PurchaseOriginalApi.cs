@@ -163,6 +163,39 @@ internal static partial class PurchaseOriginalApi
                 return Results.Ok(new{record=saved});
             });
         });
+        // Órdenes de compra: the list for Buscar órdenes and Procesar with Proceso = Orden de compra.
+        group.MapGet("/orders",async(CancellationToken ct)=>{
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            var orders=new JsonArray();
+            await using var cmd=Cmd(db,null,"SELECT [Sequence],Draft,Invoice,Supplier,Warehouse,Currency,TotalCents FROM dbo.POS365_PurchaseOrder ORDER BY [Sequence]");
+            await using var rd=await cmd.ExecuteReaderAsync(ct);
+            while(await rd.ReadAsync(ct))
+                orders.Add(new JsonObject{["sequence"]=rd.GetString(0),["draft"]=JsonNode.Parse(rd.GetString(1)),["invoice"]=rd.GetString(2),["supplier"]=rd.GetString(3),["warehouse"]=rd.GetString(4),["currency"]=rd.GetString(5),["totalCents"]=rd.GetInt64(6)});
+            return Results.Ok(new{orders});
+        });
+        group.MapPost("/orders",async(HttpContext ctx,CancellationToken ct)=>{
+            if(ctx.Request.ContentLength>4_000_000)return Results.BadRequest(new{error="La orden es demasiado grande."});
+            JsonObject? order;
+            try{order=await JsonNode.ParseAsync(ctx.Request.Body,cancellationToken:ct) as JsonObject;}catch(JsonException){order=null;}
+            if(order is null||order["draft"] is not JsonObject draft||draft["header"] is not JsonArray||draft["rows"] is not JsonArray rows||rows.Count is 0 or >1000)return Results.BadRequest(new{error="Agregá al menos un artículo a la orden."});
+            var invoice=Str(order["invoice"]).Trim();var supplier=Str(order["supplier"]).Trim();var warehouse=Str(order["warehouse"]).Trim();var currency=Str(order["currency"]).Trim();
+            if(invoice.Length>200||supplier.Length is 0 or >250||warehouse.Length is 0 or >100||currency.Length is 0 or >20)return Results.BadRequest(new{error="Revisá proveedor, bodega y moneda de la orden."});
+            long total;try{total=Cents(order["totalCents"],"total de la orden");}catch(ArgumentException ex){return Results.BadRequest(new{error=ex.Message});}
+            return await Guard(app,async()=>{
+                await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+                await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
+                int next;
+                await using(var seq=Cmd(db,tx,"SELECT ISNULL(MAX(CONVERT(int,RIGHT([Sequence],5))),0)+1 FROM dbo.POS365_PurchaseOrder WITH(UPDLOCK,HOLDLOCK)"))next=Convert.ToInt32(await seq.ExecuteScalarAsync(ct));
+                if(next>99999)throw new ArgumentException("Se agotaron los números de orden.");
+                var sequence="OC-"+next.ToString("D5",CultureInfo.InvariantCulture);
+                draft["linkedOrder"]=null;
+                await using(var save=Cmd(db,tx,"INSERT dbo.POS365_PurchaseOrder([Sequence],Draft,Invoice,Supplier,Warehouse,Currency,TotalCents,CreatedBy) VALUES(@s,@d,@i,@p,@w,@c,@t,@u)",
+                    ("@s",sequence),("@d",draft.ToJsonString()),("@i",invoice),("@p",supplier),("@w",warehouse),("@c",currency),("@t",total),("@u",ctx.User.Identity?.Name??"")))
+                    await save.ExecuteNonQueryAsync(ct);
+                await tx.CommitAsync(ct);
+                return Results.Ok(new{order=new JsonObject{["sequence"]=sequence,["draft"]=draft.DeepClone(),["invoice"]=invoice,["supplier"]=supplier,["warehouse"]=warehouse,["currency"]=currency,["totalCents"]=total}});
+            });
+        });
         // Exclusión: annuls a purchase or a return; it stays in Consulta with a red X.
         group.MapPost("/annul",async(AnnulRequest req,HttpContext ctx,CancellationToken ct)=>{
             if(!Guid.TryParse(req.Id,out var id))return Results.BadRequest(new{error="Documento inválido."});
@@ -288,8 +321,21 @@ internal static partial class PurchaseOriginalApi
         if(kind is not ("purchase" or "return"))throw new ArgumentException("Tipo de documento inválido.");
         var returning=kind=="return";
         if(record["xmlDocument"] is not null)throw new ArgumentException("Por ahora las compras con XML se ingresan desde Cargas XML → Ingresar compras. No se guardó nada.");
-        if(record["orderSequence"] is JsonNode order&&order.GetValueKind()!=JsonValueKind.Null)throw new ArgumentException("Las órdenes de compra llegan en la siguiente entrega. No se guardó nada.");
         var editing=record["modifiedAt"] is not null||record["changeHistory"] is not null;
+        // A purchase made from a purchase order (Buscar órdenes); each order is used once.
+        string? orderSequence=null;
+        if(!editing&&record["orderSequence"] is JsonNode order&&order.GetValueKind()!=JsonValueKind.Null)
+        {
+            orderSequence=Str(order);
+            if(returning)throw new ArgumentException("Las devoluciones no generan órdenes de compra.");
+            await using(var read=Cmd(db,tx,"SELECT (SELECT COUNT(*) FROM dbo.POS365_PurchaseOrder WHERE [Sequence]=@o),(SELECT COUNT(*) FROM dbo.POS365_PurchaseRecord WITH(UPDLOCK,HOLDLOCK) WHERE OrderSequence=@o)",("@o",orderSequence)))
+            await using(var rd=await read.ExecuteReaderAsync(ct))
+            {
+                await rd.ReadAsync(ct);
+                if(rd.GetInt32(0)==0)throw new ArgumentException("La orden de compra ya no existe.");
+                if(rd.GetInt32(1)>0)throw new ArgumentException("Esta orden ya se utilizó en una compra.");
+            }
+        }
         var baseVersion=Str(record["sqlBase"]);record.Remove("sqlBase");
         var confirmed=Str(record["sqlLinkCashOut"]);record.Remove("sqlLinkCashOut");
         var invoice=Str(record["invoice"]).Trim();
@@ -320,7 +366,7 @@ internal static partial class PurchaseOriginalApi
             var before=(JsonObject)stored.DeepClone();before.Remove("changeHistory");before.Remove("xmlDocument");
             var history=stored["changeHistory"] is JsonArray old?(JsonArray)old.DeepClone():new JsonArray();
             history.Add(new JsonObject{["modifiedAt"]=Iso(now),["before"]=before});
-            foreach(var key in new[]{"id","sequence","date","systemDate"})record[key]=stored[key]?.DeepClone();
+            foreach(var key in new[]{"id","sequence","date","systemDate","orderSequence"})record[key]=stored[key]?.DeepClone();
             record["modifiedAt"]=Iso(now);record["changeHistory"]=history;
             if(returning)await ModifyReturn(db,tx,id,h,items,record,now,ct);
             else{await SyncCashOut(db,tx,id,record,confirmed,user,ct);await ModifyPurchase(db,tx,id,created,h,items,record,ctx,ct);}
@@ -342,8 +388,8 @@ internal static partial class PurchaseOriginalApi
         await using(var read=Cmd(db,tx,"SELECT CreatedAt FROM dbo.POS365_Purchase WHERE PurchaseId=@id",("@id",purchase)))at=(DateTime)(await read.ExecuteScalarAsync(ct))!;
         await SyncCashOut(db,tx,purchase,record,confirmed,user,ct);
         Stamp(record,purchase,sequence,at);
-        await using(var save=Cmd(db,tx,"INSERT dbo.POS365_PurchaseRecord(PurchaseId,Kind,[Sequence],Payload,CreatedBy) VALUES(@id,'purchase',@sequence,@payload,@user)",
-            ("@id",purchase),("@sequence",sequence),("@payload",record.ToJsonString()),("@user",user)))
+        await using(var save=Cmd(db,tx,"INSERT dbo.POS365_PurchaseRecord(PurchaseId,Kind,[Sequence],Payload,CreatedBy,OrderSequence) VALUES(@id,'purchase',@sequence,@payload,@user,@order)",
+            ("@id",purchase),("@sequence",sequence),("@payload",record.ToJsonString()),("@user",user),("@order",orderSequence)))
             await save.ExecuteNonQueryAsync(ct);
         return record;
     }
