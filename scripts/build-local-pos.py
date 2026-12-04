@@ -540,9 +540,6 @@ function searchPurchaseProducts(){
 }""")
 replace("const totals=['subtotalCents','discountCents','otherChargesCents','vatCents','totalCents'];\nfunction sequence(){",
  "window.sqlShowPurchaseSequence=()=>displayProcessSequence();\nconst totals=['subtotalCents','discountCents','otherChargesCents','vatCents','totalCents'];\nfunction sequence(){")
-replace("const orderMode=main.querySelector('[name=compraProceso][value=orden]').checked;\n",
- "const orderMode=main.querySelector('[name=compraProceso][value=orden]').checked;\n"
- "if(currentPurchaseXml)throw Error('Por ahora las compras con XML se ingresan desde Cargas XML → Ingresar compras. No se guardó nada.');\n")
 purchase_a=s.index('// Reuse a confirmed manual payment instead of creating a second cash outflow.')
 purchase_b=s.index("documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:record.id,version:record.modifiedAt||record.date},record.supplier.email||'',true);\n",purchase_a)
 purchase_b+=len("documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:record.id,version:record.modifiedAt||record.date},record.supplier.email||'',true);\n")
@@ -579,6 +576,15 @@ replace("if(selectionMode==='modify'){if(view){view.remove();view=null;}purchase
 
 # Schema 38: Precio 1 changes the article price in SQL; Archivo… (Excel) matches its codes against SQL.
 replace("const rows=await book.rows(sheet),staged=[],skippedCodes=new Set();","const rows=await book.rows(sheet),staged=[],skippedCodes=new Set();await window.sqlPurchaseCodesPrefetch(rows.map(row=>row.code));")
+# XML on the 1.97 Compras screen: the articles of the XML lines come from SQL (by supplier code) before they are
+# matched; lines whose article is not in SQL stay pending (it is created first in Artículos). Procesar sends the
+# original XML and the server takes the amounts from it, and keeps the XML in Cargas XML as registered.
+replace("async function resolveCatalog(){\nconst data=currentPurchaseXml;if(!data){return;}",
+ "async function resolveCatalog(){\nconst data=currentPurchaseXml;if(!data){return;}await window.sqlPurchaseCodesPrefetch(data.rows.flatMap(line=>[line.providerCode,...(line.commercial||[]).map(c=>c.code)]));")
+replace("if(!product&&matches.length===0){const decision=allNew?'yes':await ask('¿Desea crear este producto nuevo?',line.providerCode+' · '+line.name+' · CABYS '+line.cabys,true);if(decision==='all'){allNew=true;}if(decision==='yes'||decision==='all'){product=createXmlPendingProduct(line,supplier.id);catalogChanged=true;}}","")
+replace("' líneas sin artículo vinculado. '","' líneas sin artículo en SQL'+(missing?' (créelas en Artículos con su código de proveedor y este proveedor, y presione Resolver pendientes XML)':'')+'. '")
+replace("'Los artículos nuevos quedan en Propiedad artículo → Pendientes por XML.';refreshXmlImportStatus();}","'';refreshXmlImportStatus();}")
+replace("||savedTrialProducts.get(id)||null;}\nfunction articleRecordKey","||savedTrialProducts.get(id)||Array.from(savedTrialProducts.values()).find(p=>p.id===id)||null;}\nfunction articleRecordKey")
 # Schema 37: Proceso → Orden de compra saves OC-00001 in SQL and Buscar órdenes loads its articles from SQL.
 replace("try{trialHasEdits=true;await persistPurchaseConfirmed();}\n catch(error){purchaseOrders.pop();",
  "try{Object.assign(order,await window.sqlPurchaseOrderSave(order));}\n catch(error){purchaseOrders.pop();")

@@ -336,8 +336,12 @@ internal static partial class PurchaseOriginalApi
         var kind=Str(record["documentKind"]);
         if(kind is not ("purchase" or "return"))throw new ArgumentException("Tipo de documento inválido.");
         var returning=kind=="return";
-        if(record["xmlDocument"] is not null)throw new ArgumentException("Por ahora las compras con XML se ingresan desde Cargas XML → Ingresar compras. No se guardó nada.");
         var editing=record["modifiedAt"] is not null||record["changeHistory"] is not null;
+        var xml=record["xmlDocument"] is JsonObject xmlDocument?xmlDocument:null;
+        if(xml is null)record.Remove("xmlDocument");
+        else if(returning)throw new ArgumentException("Las devoluciones no se cargan desde XML.");
+        // A purchase from XML is modified as typed lines; the XML's own other charges cannot be recalculated that way.
+        else if(editing&&XOpt(Str(xml["documentCharges"]),"otros cargos")!=0)throw new ArgumentException("Esta compra XML tiene otros cargos del documento y no se puede modificar. Anúlela si es necesario.");
         // A purchase made from a purchase order (Buscar órdenes); each order is used once.
         string? orderSequence=null;
         if(!editing&&record["orderSequence"] is JsonNode order&&order.GetValueKind()!=JsonValueKind.Null)
@@ -366,10 +370,12 @@ internal static partial class PurchaseOriginalApi
         if(!Credits.TryGetValue(Str(record["credit"]),out var days))throw new ArgumentException("Seleccione el tipo de crédito.");
         if(Str(record["comment"]).Length>300)throw new ArgumentException("El comentario supera 300 caracteres.");
         var (supplier,supplierKey)=await Supplier(db,tx,Str((record["supplier"] as JsonObject)?["id"]),ct);
-        var (items,total)=await Lines(db,tx,record,returning?-1:1,ct);
+        PurchasePosting.Item[] items;long total;string? documentKey=null;decimal charges=0,amount;
+        if(xml is not null&&!editing){(items,charges,amount,documentKey)=await XmlLines(db,tx,record,supplierKey,ct);total=C(amount);}
+        else{(items,total)=await Lines(db,tx,record,returning?-1:1,ct);amount=total/100m;}
         var supplierName=Str(supplier["name"]) is {Length:>250} longName?longName[..250]:Str(supplier["name"]);
         var issued=new DateTimeOffset(DateOnly.ParseExact(invoiceDate,"yyyy-MM-dd").ToDateTime(TimeOnly.MinValue),TimeSpan.FromHours(-6));
-        var h=new PurchasePosting.Header(null,supplierKey,supplierName,invoice,issued,"CRC",1,days==0?"Cash":"Credit",days,warehouse,0,total/100m);
+        var h=new PurchasePosting.Header(documentKey,supplierKey,supplierName,invoice,issued,"CRC",1,days==0?"Cash":"Credit",days,warehouse,charges,amount);
         var user=ctx.User.Identity?.Name??"";
         record["supplier"]=supplier;record["invoice"]=invoice;record["status"]="active";record["inventoryPostingVersion"]=1;
         record.Remove("articleEffects");record.Remove("annulledAt");
@@ -383,7 +389,8 @@ internal static partial class PurchaseOriginalApi
             var before=(JsonObject)stored.DeepClone();before.Remove("changeHistory");before.Remove("xmlDocument");
             var history=stored["changeHistory"] is JsonArray old?(JsonArray)old.DeepClone():new JsonArray();
             history.Add(new JsonObject{["modifiedAt"]=Iso(now),["before"]=before});
-            foreach(var key in new[]{"id","sequence","date","systemDate","orderSequence"})record[key]=stored[key]?.DeepClone();
+            foreach(var key in new[]{"id","sequence","date","systemDate","orderSequence","xmlDocument"})record[key]=stored[key]?.DeepClone();
+            if(record["xmlDocument"] is null)record.Remove("xmlDocument");
             record["modifiedAt"]=Iso(now);record["changeHistory"]=history;
             if(returning)await ModifyReturn(db,tx,id,h,items,record,now,ct);
             else
