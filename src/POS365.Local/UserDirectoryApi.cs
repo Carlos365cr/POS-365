@@ -38,7 +38,7 @@ internal static class UserDirectoryApi
         await using(var c=new SqlCommand("""
             SELECT UserId,Number,ISNULL(FirstName,N''),ISNULL(LastName,N''),ProfileId,ISNULL(Email,N''),ISNULL(Phone,N''),ISNULL(Username,N''),
                    IsActive,IsDeleted,CAST(CASE WHEN PasswordHash IS NULL THEN 0 ELSE 1 END AS bit),IsAdmin,PermissionsJson
-            FROM dbo.POS365_User ORDER BY Number
+            FROM dbo.POS365_User WHERE CashierBox IS NULL ORDER BY Number
             """,db,tx))
         await using(var r=await c.ExecuteReaderAsync(ct))
             while(await r.ReadAsync(ct))
@@ -88,7 +88,7 @@ internal static class UserDirectoryApi
             var id=Id(u,"id","Usuario");
             string first=Text(u,"firstName"),last=Text(u,"lastName"),email=Text(u,"email"),phone=Text(u,"phone"),login=Text(u,"username").ToLowerInvariant();
             bool exists=false,wasActive=true,wasDeleted=false,admin=false;string oldLogin="";
-            await using(var c=Cmd(db,tx,"SELECT IsActive,IsDeleted,IsAdmin,ISNULL(Username,N'') FROM dbo.POS365_User WHERE UserId=@id",("@id",SqlDbType.UniqueIdentifier,id)))
+            await using(var c=Cmd(db,tx,"SELECT IsActive,IsDeleted,IsAdmin,ISNULL(Username,N'') FROM dbo.POS365_User WHERE UserId=@id AND CashierBox IS NULL",("@id",SqlDbType.UniqueIdentifier,id)))
             await using(var r=await c.ExecuteReaderAsync(ct))
                 if(await r.ReadAsync(ct)){exists=true;wasActive=r.GetBoolean(0);wasDeleted=r.GetBoolean(1);admin=r.GetBoolean(2);oldLogin=r.GetString(3);}
             if(wasDeleted)throw new Rejected("El usuario "+first+" "+last+" ya está eliminado. Actualice la pantalla.");
@@ -101,14 +101,15 @@ internal static class UserDirectoryApi
             // that still have no e-mail or profile.
             if(exists&&(deleted||(suspended&&wasActive)))
             {
-                await using var state=Cmd(db,tx,"UPDATE dbo.POS365_User SET IsActive=0,IsDeleted=@d,UpdatedUtc=SYSUTCDATETIME() WHERE UserId=@id",
+                await using var state=Cmd(db,tx,"UPDATE dbo.POS365_User SET IsActive=0,IsDeleted=@d,SessionVersion=SessionVersion+1,UpdatedUtc=SYSUTCDATETIME() WHERE UserId=@id",
                     ("@id",SqlDbType.UniqueIdentifier,id),("@d",SqlDbType.Bit,deleted));
-                await state.ExecuteNonQueryAsync(ct);continue;
+                await state.ExecuteNonQueryAsync(ct);PosAuth.Forget(id);continue;
             }
             if(first.Length is <1 or >100||last.Length is <1 or >100||email.Length>254||!Mail.IsMatch(email))
                 throw new Rejected("Complete nombre, apellido, perfil y un correo válido para guardar el usuario.");
             if(phone.Length>50)throw new Rejected("Teléfono demasiado largo.");
             if(login.Length>0&&!Login.IsMatch(login))throw new Rejected("Usuario de acceso: use de 3 a 64 letras, números, puntos, guiones o guiones bajos.");
+            if(Regex.IsMatch(login,@"^caja\d{2}$"))throw new Rejected("CAJA01 a CAJA99 están reservados para las cajas (pestaña Cajeros).");
             var profile=Id(u,"profileId","Perfil del usuario");
             await using(var c=Cmd(db,tx,"SELECT IsDeleted FROM dbo.POS365_Profile WHERE ProfileId=@id",("@id",SqlDbType.UniqueIdentifier,profile)))
             {var v=await c.ExecuteScalarAsync(ct);if(v is not bool d||(d&&!deleted))throw new Rejected("El perfil del usuario no existe. Actualice la pantalla.");}
@@ -126,6 +127,7 @@ internal static class UserDirectoryApi
                 ?"""
                  UPDATE dbo.POS365_User SET FirstName=@f,LastName=@l2,DisplayName=@dn,Email=@e,Phone=@ph,ProfileId=@p,Username=@lg,
                   PasswordSalt=CASE WHEN ISNULL(Username,N'')=ISNULL(@lg,N'') THEN PasswordSalt END,PasswordHash=CASE WHEN ISNULL(Username,N'')=ISNULL(@lg,N'') THEN PasswordHash END,
+                  SessionVersion=SessionVersion+CASE WHEN ISNULL(Username,N'')=ISNULL(@lg,N'') THEN 0 ELSE 1 END,
                   IsActive=CASE WHEN @d=1 OR @s=1 THEN 0 ELSE IsActive END,IsDeleted=@d,PermissionsJson=@j,UpdatedUtc=SYSUTCDATETIME() WHERE UserId=@id
                  """
                 :"""
@@ -136,6 +138,7 @@ internal static class UserDirectoryApi
                 ("@e",SqlDbType.NVarChar,email),("@ph",SqlDbType.NVarChar,phone.Length==0?null:phone),("@p",SqlDbType.UniqueIdentifier,profile),("@lg",SqlDbType.NVarChar,login.Length==0?null:login),
                 ("@d",SqlDbType.Bit,deleted),("@s",SqlDbType.Bit,suspended),("@j",SqlDbType.NVarChar,permissions));
             await save.ExecuteNonQueryAsync(ct);
+            if(login!=oldLogin)PosAuth.Forget(id);
         }
     }
 

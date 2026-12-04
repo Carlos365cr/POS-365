@@ -79,6 +79,9 @@ internal static partial class PosSalesApi
             var receipt=JsonNode.Parse(raw.GetRawText())!.AsObject();
             var error=Validate(receipt);if(error.Length>0)return Results.BadRequest(new {error});
             var saleId=Guid.Parse(Str(receipt["id"]));var box=Str(receipt["box"]);
+            // A box login (Cajeros, schema 40) sells only in its own box, as currentPosBox in 1.97.
+            var cashierBox=context.User.FindFirstValue("POS365CashierBox");
+            if(cashierBox is not null&&box!=cashierBox)return Results.BadRequest(new {error="Esta sesión es de CAJA"+cashierBox+": la venta debe hacerse en Caja-"+cashierBox+"."});
             var user=context.User.Identity?.Name??"";
             if(user.Length==0)return Results.Forbid();
             try{
@@ -121,6 +124,7 @@ internal static partial class PosSalesApi
                 receipt["invoiceNumber"]=number;receipt["sequence"]=number[2..];receipt["box"]=box;
                 if(!Truthy(receipt["user"]))receipt["user"]=user;
                 if(!Truthy(receipt["userName"]))receipt["userName"]=display;
+                if(cashierBox is not null)receipt["cashier"]=new JsonObject{["id"]=context.User.FindFirstValue(ClaimTypes.NameIdentifier),["name"]=display,["box"]=cashierBox};
                 var payload=receipt.ToJsonString();
                 await using(var ins=Cmd(db,tx,"""
                     INSERT dbo.POS365_PosSale(SaleId,Box,Seq,InvoiceNumber,SaleDay,Warehouse,Method,TotalCents,Status,Payload,CreatedAt,CreatedBy)

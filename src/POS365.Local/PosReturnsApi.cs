@@ -158,6 +158,8 @@ internal static partial class PosReturnsApi
                 }
                 // The original sale decides warehouse, customer and box; the server decides lines and amounts.
                 var box=Str(record["box"]);if(box.Length>2)box="";
+                // A box login records its returns in its own box (Cajeros, schema 40).
+                if(context.User.FindFirst("POS365CashierBox")?.Value is string cashierBox){box=cashierBox;record["box"]=box;}
                 record["lines"]=lines;record["totalCents"]=total;record["refundCents"]=-total;
                 record["originalInvoiceNumber"]=Str(sale["invoiceNumber"]);record["originalDate"]=sale["date"]?.DeepClone();
                 record["originalBox"]=Truthy(sale["box"])?Str(sale["box"]):"01";record["warehouse"]=Str(sale["warehouse"]);record["customer"]=sale["customer"]?.DeepClone();

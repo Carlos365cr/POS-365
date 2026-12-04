@@ -114,7 +114,7 @@ internal static partial class DynamicNoticesApi
         }
         if(due.Count==0)return;
         var recipients=new List<(Guid Id,string Name)>();
-        await using(var cmd=new SqlCommand("SELECT UserId,CASE WHEN LTRIM(RTRIM(DisplayName))<>N'' THEN LTRIM(RTRIM(DisplayName)) ELSE Username END FROM dbo.POS365_User WHERE IsActive=1 AND IsAdmin=0",db,tx))
+        await using(var cmd=new SqlCommand("SELECT UserId,CASE WHEN LTRIM(RTRIM(DisplayName))<>N'' THEN LTRIM(RTRIM(DisplayName)) ELSE Username END FROM dbo.POS365_User WHERE IsActive=1 AND IsDeleted=0 AND CashierBox IS NOT NULL AND PasswordHash IS NOT NULL",db,tx))
         await using(var rd=await cmd.ExecuteReaderAsync(ct))
             while(await rd.ReadAsync(ct))recipients.Add((rd.GetGuid(0),rd.GetString(1)));
         if(recipients.Count==0)return;

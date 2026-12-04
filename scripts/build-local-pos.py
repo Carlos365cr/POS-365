@@ -1121,9 +1121,25 @@ window.sqlDirectoryLoad=async()=>{
  try{const data=await sqlDirectoryRequest();profileDirectory=data.profiles;userDirectory=data.users;refreshProfileDirectory();refreshUserDirectory();window.dispatchEvent(new Event('pos365-directory-loaded'));}
  catch(e){console.warn('Usuarios y permisos',e);}
 };""")
+# Usuarios y permisos 1.97 -> Cajeros from SQL Server (schema 40): the list, Agregar caja and Guardar use
+# /api/cashiers. A box login (CAJA01...) gets its box and name on Facturación POS as the cloud shell gave them.
+replace("function cashierRequest(body){","""function sqlCashierRequest(body){
+ return fetch('/api/cashiers',body?{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'})
+  .then(async r=>{const data=await r.json().catch(()=>({}));if(!r.ok)throw Error(data.error||'No se confirmó la operación (HTTP '+r.status+').');return data;},
+   ()=>{throw Error('Sin conexión con el servidor. Recargue la lista antes de repetir.');});
+}
+function cashierRequest(body){if(window.parent===window)return sqlCashierRequest(body);""")
+replace("status.textContent='Solo la cuenta máster administra los cajeros. El ojo muestra únicamente la nueva clave que está escribiendo.';",
+ "status.textContent='Solo un administrador administra los cajeros. El ojo muestra únicamente la nueva clave que está escribiendo.';")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
+(()=>{
+ const me=fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).catch(()=>null);
+ const tell=()=>me.then(u=>{if(u?.kind==='cashier'&&/^(0[1-9]|[1-9][0-9])$/.test(u.box||''))window.postMessage({type:'pos365-billing-user',email:u.username,name:u.displayName||('CAJA'+u.box),kind:'cashier',box:u.box,userId:u.userId,master:false},'*');});
+ window.addEventListener('message',e=>{if(e.source===window&&e.data?.type==='pos365-read-billing-user')tell();});
+ tell();
+})();
 document.addEventListener('DOMContentLoaded',()=>{
  const shell=document.getElementById('articulos-cedi');
  const menu=shell?.querySelector(':scope>aside');
@@ -1140,7 +1156,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  }
  const users=[...menu.querySelectorAll('button')].find(b=>name(b)==='Usuarios y permisos');
  const logout=[...menu.querySelectorAll('button')].find(b=>name(b)==='Cerrar sesión');
- if(users)users.disabled=true;for(const i of [2]){const tab=document.getElementById('users-permissions-view-tab-'+i);if(tab){tab.disabled=true;tab.title='Pendiente de migración a SQL Server';}}
+ if(users)users.disabled=true;
  if(logout){logout.disabled=false;logout.addEventListener('click',async e=>{e.preventDefault();e.stopImmediatePropagation();try{const r=await fetch('/api/auth/logout',{method:'POST',credentials:'same-origin'});if(!r.ok)throw Error('No se pudo cerrar la sesión');location.replace('/login');}catch(err){alert(err.message);}},true);}
  fetch('/api/auth/me',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('Sesión no disponible');return r.json();}).then(u=>{shell.dataset.businessName='POS365_DEV';shell.dataset.signedInUser=u.username||'';if(users)users.disabled=!u.admin;if(u.admin)window.sqlDirectoryLoad?.();}).catch(()=>{if(users)users.disabled=true;});
  const props=[...menu.querySelectorAll('button')].filter(b=>['Propiedad artículo','Propiedad de artículo'].includes(name(b))||['Propiedad artículo','Propiedad de artículo'].includes(b.textContent.trim()));

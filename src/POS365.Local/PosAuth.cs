@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data;
 using System.Security.Claims;
 using System.Security.Cryptography;
@@ -13,6 +14,31 @@ public static class PosAuth
     private static readonly string BootSession = Guid.NewGuid().ToString("N");
     public sealed record Credentials(string Username, string Password);
     public sealed record NewUser(string Username, string DisplayName, string Password, bool IsAdmin);
+    // Schema 40: a session ends when its login is turned off or deleted, or its SessionVersion changed
+    // (new clave, Bloquear, a box turned off), as 1.97 deleted the sessions of that login. Checked at most
+    // every 20 seconds per login; if SQL does not answer, the session continues.
+    private static string? SessionCs;
+    private static readonly ConcurrentDictionary<(Guid,string),(DateTime At,bool Ok)> SessionChecks=new();
+    internal static void Forget(Guid userId){foreach(var key in SessionChecks.Keys)if(key.Item1==userId)SessionChecks.TryRemove(key,out _);}
+    private static async Task<bool> SessionValid(ClaimsPrincipal principal)
+    {
+        if(SessionCs is null)return true;
+        if(!Guid.TryParse(principal.FindFirstValue(ClaimTypes.NameIdentifier),out var id))return false;
+        var stamp=principal.FindFirst("POS365SessionVersion")?.Value;
+        if(stamp is null)return false;
+        if(SessionChecks.TryGetValue((id,stamp),out var seen)&&seen.At>DateTime.UtcNow.AddSeconds(-20))return seen.Ok;
+        try
+        {
+            await using var db=new SqlConnection(SessionCs);await db.OpenAsync();
+            await using var cmd=new SqlCommand("SELECT COUNT(*) FROM dbo.POS365_User WHERE UserId=@id AND IsActive=1 AND IsDeleted=0 AND CAST(SessionVersion AS varchar(12))=@v",db);
+            cmd.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=id;
+            cmd.Parameters.Add("@v",SqlDbType.VarChar,12).Value=stamp;
+            var ok=Convert.ToInt32(await cmd.ExecuteScalarAsync())==1;
+            SessionChecks[(id,stamp)]=(DateTime.UtcNow,ok);
+            return ok;
+        }
+        catch(SqlException){return true;}
+    }
 
     public static void Configure(IServiceCollection services, bool allowLocalHttp)
     {
@@ -29,7 +55,7 @@ public static class PosAuth
                 options.SlidingExpiration = true;
                 options.Events.OnValidatePrincipal = async context =>
                 {
-                    if (context.Principal?.FindFirst("POS365BootSession")?.Value != BootSession)
+                    if (context.Principal?.FindFirst("POS365BootSession")?.Value != BootSession || !await SessionValid(context.Principal))
                     {
                         context.RejectPrincipal();
                         await context.HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
@@ -150,10 +176,13 @@ public static class PosAuth
 
     public static void Map(WebApplication app,string cs,bool allowLocalHttp)
     {
+        SessionCs=cs;
         app.MapGet("/login",() => Results.Redirect("/login.html")).AllowAnonymous();
         app.MapGet("/api/auth/me",(ClaimsPrincipal user) => Results.Ok(new {
             userId=user.FindFirstValue(ClaimTypes.NameIdentifier),
-            username=user.Identity?.Name,admin=user.IsInRole("Admin")
+            username=user.Identity?.Name,admin=user.IsInRole("Admin"),
+            displayName=user.FindFirstValue("DisplayName"),box=user.FindFirstValue("POS365CashierBox"),
+            kind=user.FindFirst("POS365CashierBox") is null?"user":"cashier"
         })).RequireAuthorization();
 
         app.MapPost("/api/auth/login",async(HttpContext ctx,Credentials input) =>
@@ -164,17 +193,19 @@ public static class PosAuth
                 return Results.Unauthorized();
             await using var db=await Connect(cs);
             await using var cmd=new SqlCommand("""
-                SELECT UserId,DisplayName,PasswordSalt,PasswordHash,IsAdmin,IsActive,FailedAttempts,LockedUntil
+                SELECT UserId,DisplayName,PasswordSalt,PasswordHash,IsAdmin,IsActive,FailedAttempts,LockedUntil,SessionVersion,CashierBox,IsDeleted
                 FROM dbo.POS365_User WHERE Username=@u
                 """,db);
             cmd.Parameters.Add("@u",SqlDbType.NVarChar,64).Value=name;
-            Guid userId; string display;byte[] salt,hash;bool admin,active;int fails;DateTime? locked;
+            Guid userId; string display;byte[] salt,hash;bool admin,active;int fails;DateTime? locked;int sessionVersion;string? box;
             await using(var rd=await cmd.ExecuteReaderAsync())
             {
                 if(!await rd.ReadAsync()||rd.IsDBNull(2)||rd.IsDBNull(3))return Results.Unauthorized();
                 userId=rd.GetGuid(0);display=rd.GetString(1);salt=(byte[])rd[2];hash=(byte[])rd[3];
                 admin=rd.GetBoolean(4);active=rd.GetBoolean(5);fails=rd.GetInt32(6);
                 locked=rd.IsDBNull(7)?null:rd.GetDateTime(7);
+                sessionVersion=rd.GetInt32(8);box=rd.IsDBNull(9)?null:rd.GetString(9);
+                if(rd.GetBoolean(10))active=false;
             }
             if(!active||locked>DateTime.UtcNow)return Results.Unauthorized();
             var accepted=CryptographicOperations.FixedTimeEquals(Hash(input.Password,salt),hash);
@@ -194,7 +225,9 @@ public static class PosAuth
                 """,db))
             { reset.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=userId;await reset.ExecuteNonQueryAsync(); }
             var claims=new List<Claim>{new(ClaimTypes.NameIdentifier,userId.ToString()),new(ClaimTypes.Name,name),
-                new("DisplayName",display),new("POS365BootSession",BootSession)};
+                new("DisplayName",display),new("POS365BootSession",BootSession),
+                new("POS365SessionVersion",sessionVersion.ToString(System.Globalization.CultureInfo.InvariantCulture))};
+            if(box is not null)claims.Add(new Claim("POS365CashierBox",box));
             if(admin)claims.Add(new Claim(ClaimTypes.Role,"Admin"));
             await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme,
                 new ClaimsPrincipal(new ClaimsIdentity(claims,CookieAuthenticationDefaults.AuthenticationScheme)));
@@ -209,6 +242,8 @@ public static class PosAuth
 
         app.MapPost("/api/auth/users",async(NewUser input)=>
         {
+            if(Regex.IsMatch(input.Username??"",@"^(?i:caja)\d{2}$"))
+                return Results.BadRequest(new{error="CAJA01 a CAJA99 están reservados para las cajas (Usuarios y permisos → Cajeros)."});
             if(!ValidUsername(input.Username)||string.IsNullOrWhiteSpace(input.DisplayName)||
                input.DisplayName.Length>150||!ValidPassword(input.Password))
                 return Results.BadRequest(new{error="Usuario, nombre o contraseña inválidos."});

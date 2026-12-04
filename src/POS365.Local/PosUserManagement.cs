@@ -15,7 +15,7 @@ public static class PosUserManagement
             var list = new List<object>();
             await using var db = new SqlConnection(connectionString);
             await db.OpenAsync();
-            await using var cmd = new SqlCommand("SELECT UserId,ISNULL(Username,N''),DisplayName,IsAdmin,IsActive,FailedAttempts,LockedUntil,CreatedUtc FROM dbo.POS365_User WHERE IsDeleted=0 ORDER BY Username",db);
+            await using var cmd = new SqlCommand("SELECT UserId,ISNULL(Username,N''),DisplayName,IsAdmin,IsActive,FailedAttempts,LockedUntil,CreatedUtc FROM dbo.POS365_User WHERE IsDeleted=0 AND CashierBox IS NULL ORDER BY Username",db);
             await using var r = await cmd.ExecuteReaderAsync();
             while(await r.ReadAsync()) list.Add(new {
                 userId=r.GetGuid(0),username=r.GetString(1),displayName=r.GetString(2),
@@ -44,26 +44,32 @@ public static class PosUserManagement
                 if(Convert.ToInt32(await count.ExecuteScalarAsync())<=1)
                     return Results.BadRequest(new {error="Debe permanecer al menos un administrador activo."});
             }
-            await using var cmd=new SqlCommand("UPDATE dbo.POS365_User SET DisplayName=@n,IsAdmin=@a,IsActive=@active,UpdatedUtc=SYSUTCDATETIME() WHERE UserId=@id AND IsDeleted=0",db,tx);
+            await using var cmd=new SqlCommand("UPDATE dbo.POS365_User SET DisplayName=@n,IsAdmin=@a,IsActive=@active,SessionVersion=SessionVersion+CASE WHEN @active=0 THEN 1 ELSE 0 END,UpdatedUtc=SYSUTCDATETIME() WHERE UserId=@id AND IsDeleted=0",db,tx);
             cmd.Parameters.Add("@n",SqlDbType.NVarChar,150).Value=name;
             cmd.Parameters.Add("@a",SqlDbType.Bit).Value=input.IsAdmin;
             cmd.Parameters.Add("@active",SqlDbType.Bit).Value=input.IsActive;
             cmd.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=id;
             await cmd.ExecuteNonQueryAsync(); await tx.CommitAsync();
+            if(!input.IsActive)PosAuth.Forget(id);
             return Results.Ok(new {updated=true});
         });
-        group.MapPost("/{id:guid}/password",async(Guid id,PasswordChange input)=>
+        group.MapPost("/{id:guid}/password",async(Guid id,PasswordChange input,ClaimsPrincipal actor)=>
         {
             if(input.Password is null || input.Password.Length<12 || input.Password.Length>256)
                 return Results.BadRequest(new {error="La contraseña debe tener entre 12 y 256 caracteres."});
             var salt=RandomNumberGenerator.GetBytes(32);
             var hash=Rfc2898DeriveBytes.Pbkdf2(input.Password,salt,210_000,HashAlgorithmName.SHA256,32);
             await using var db=new SqlConnection(connectionString); await db.OpenAsync();
-            await using var cmd=new SqlCommand("UPDATE dbo.POS365_User SET PasswordSalt=@s,PasswordHash=@h,FailedAttempts=0,LockedUntil=NULL,UpdatedUtc=SYSUTCDATETIME() WHERE UserId=@id",db);
+            await using var cmd=new SqlCommand("UPDATE dbo.POS365_User SET PasswordSalt=@s,PasswordHash=@h,FailedAttempts=0,LockedUntil=NULL,SessionVersion=SessionVersion+@end,UpdatedUtc=SYSUTCDATETIME() WHERE UserId=@id",db);
             cmd.Parameters.Add("@s",SqlDbType.VarBinary,32).Value=salt;
             cmd.Parameters.Add("@h",SqlDbType.VarBinary,32).Value=hash;
             cmd.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=id;
-            return await cmd.ExecuteNonQueryAsync()==1 ? Results.Ok(new{updated=true}) : Results.NotFound();
+            // A new clave ends the open sessions of that user (not the session of whoever changes their own).
+            var own=actor.FindFirstValue(ClaimTypes.NameIdentifier)==id.ToString();
+            cmd.Parameters.Add("@end",SqlDbType.Int).Value=own?0:1;
+            if(await cmd.ExecuteNonQueryAsync()!=1)return Results.NotFound();
+            if(!own)PosAuth.Forget(id);
+            return Results.Ok(new{updated=true});
         });
         group.MapPost("/{id:guid}/unlock",async(Guid id)=>
         {
