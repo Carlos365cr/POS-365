@@ -196,7 +196,7 @@ design=design[:a]+(root/'scripts/native-designs.js').read_text(encoding='utf-8')
 design_replace("item.onclick=()=>{showConfiguration(false);","item.onclick=async()=>{showConfiguration(false);")
 design_replace("item.setAttribute('aria-current','page');};","item.setAttribute('aria-current','page');await sqlLoadDesigns();};")
 design_replace("closingPrinting=event.target.value;persistTrialSnapshot();","closingPrinting=event.target.value;scheduleDesignDraftSave();")
-design_replace("previewEnabled=value===true;persistTrialSnapshot();","previewEnabled=value===true;")
+design_replace("setPreview:value=>{previewEnabled=value===true;persistTrialSnapshot();}","setPreview:value=>{previewEnabled=value===true;sqlSavePreview(previewEnabled);},loadPreview:value=>{previewEnabled=value===true;}")
 s=s[:design_start]+design+s[design_end:]
 
 # SQL-backed original Handheld and F12 lookup; preserve original layout and keyboard handlers.
@@ -298,6 +298,9 @@ lookup_span(" query.oninput=()=>{"," query.addEventListener('blur',cancelScan);"
   },220);
  };
 ''')
+# Vista previa: the saved choice is read when the dialog opens (a change made meanwhile wins) and saved when it changes.
+lookup_replace("previewCheck.onchange=()=>{printDesignService.setPreview(previewCheck.checked);};","let sqlPreviewSeq=0;previewCheck.onchange=()=>{sqlPreviewSeq++;printDesignService.setPreview(previewCheck.checked);};")
+lookup_replace("previewCheck.checked=printDesignService.getPreview();","previewCheck.checked=printDesignService.getPreview();{const opened=++sqlPreviewSeq;fetch('/api/designs/preview',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>{if(d&&typeof d.enabled==='boolean'&&opened===sqlPreviewSeq){printDesignService.loadPreview(d.enabled);previewCheck.checked=d.enabled;}}).catch(()=>{});}")
 lookup_replace("printList.clear();renderPrintList();query.value='';clearResult();","lookupSequence++;cancelScan();printList.clear();renderPrintList();query.value='';clearResult();")
 lookup_span('function latestPrintModels(){',' let preparingPrint=false;',r'''async function latestPrintModels(){
   const result=await handheldApi('/api/designs');

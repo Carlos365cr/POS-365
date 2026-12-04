@@ -5,6 +5,7 @@ using Microsoft.Data.SqlClient;
 internal static class PrintDesignApi
 {
     internal sealed record SaveRequest(int Version, JsonElement State);
+    internal sealed record PreviewRequest(bool Enabled);
     private static readonly HashSet<string> Keys = new(StringComparer.Ordinal)
     {
         "gondola-regular","gondola-scanner","gondola-scale",
@@ -59,6 +60,44 @@ internal static class PrintDesignApi
     internal static void Map(WebApplication app,string cs)
     {
         var group=app.MapGroup("/api/designs").RequireAuthorization();
+        // Consulta de precios F12 -> Vista previa: any user keeps it, as 1.97 saved it with the snapshot. It is
+        // part of the saved state but not a design, so the version (used for the designs) does not change.
+        group.MapGet("/preview", async Task<IResult> (CancellationToken ct) =>
+        {
+            try {
+                await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+                await using var cmd=new SqlCommand("SELECT StateJson FROM dbo.POS365_PrintDesignState WHERE Id=1",db);
+                var enabled=true;
+                if(await cmd.ExecuteScalarAsync(ct) is string json&&System.Text.Json.Nodes.JsonNode.Parse(json)?["previewEnabled"] is System.Text.Json.Nodes.JsonValue v&&v.GetValueKind()==JsonValueKind.False)enabled=false;
+                return Results.Ok(new {enabled});
+            } catch(SqlException ex) {
+                app.Logger.LogWarning("Lectura de vista previa SQL: {Number}",ex.Number);
+                return Results.Json(new {error="No se pudo consultar la vista previa. Verifique el esquema 11."},statusCode:503);
+            }
+        });
+        group.MapPut("/preview", async Task<IResult> (PreviewRequest request,CancellationToken ct) =>
+        {
+            try {
+                await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+                await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
+                string? json;
+                await using(var read=new SqlCommand("SELECT StateJson FROM dbo.POS365_PrintDesignState WITH(UPDLOCK,HOLDLOCK) WHERE Id=1",db,tx))
+                    json=await read.ExecuteScalarAsync(ct) as string;
+                if(json is null||System.Text.Json.Nodes.JsonNode.Parse(json) is not System.Text.Json.Nodes.JsonObject state)
+                    return Results.Conflict(new {error="Abra Diseños y guarde los diseños una vez antes de cambiar la vista previa."});
+                state["previewEnabled"]=request.Enabled;
+                await using(var write=new SqlCommand("UPDATE dbo.POS365_PrintDesignState SET StateJson=@json,UpdatedAt=SYSUTCDATETIME() WHERE Id=1",db,tx))
+                {
+                    write.Parameters.Add("@json",SqlDbType.NVarChar,-1).Value=state.ToJsonString();
+                    await write.ExecuteNonQueryAsync(ct);
+                }
+                await tx.CommitAsync(ct);
+                return Results.Ok(new {enabled=request.Enabled});
+            } catch(SqlException ex) {
+                app.Logger.LogWarning("Guardado de vista previa SQL: {Number}",ex.Number);
+                return Results.Json(new {error="No se guardó la vista previa. Verifique el esquema SQL."},statusCode:503);
+            }
+        });
         group.MapGet("", async Task<IResult> (CancellationToken ct) =>
         {
             try {

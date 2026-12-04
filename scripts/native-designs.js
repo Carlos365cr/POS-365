@@ -26,6 +26,8 @@
   sqlDesignQueue=operation;
   return operation.catch(error=>{sqlDesignNote.textContent=error.message;throw error;});
  }
+ // Consulta de precios F12 -> Vista previa is kept for everyone, as 1.97 kept it with the snapshot.
+ function sqlSavePreview(enabled){fetch('/api/designs/preview',{method:'PUT',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled})}).then(async r=>{if(!r.ok){const d=await r.json().catch(()=>({}));console.warn('Vista previa no guardada:',d.error||r.status);}}).catch(()=>console.warn('Vista previa no guardada: sin conexión.'));}
  function scheduleDesignDraftSave(){
   if(!sqlDesignLoaded)return;
   clearTimeout(designDraftTimer);
