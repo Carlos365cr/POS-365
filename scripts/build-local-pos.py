@@ -109,8 +109,8 @@ replace('async function completeTrialPayment(method){',"async function completeT
 snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=false,blockEmail,voucherOp[^)]*\)\{',s)
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
-replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -640,6 +640,116 @@ replace("function requestLotRecords(body){","""async function sqlLotRequest(body
 function requestLotRecords(body){return sqlLotRequest(body);}
 function requestLotRecordsCloud(body){""")
 replace(" const rows=()=>purchaseLotRows(demo?demo.purchases:trialPurchases,demo?demo.remote:remote);"," const rows=()=>purchaseLotRows(demo?demo.purchases:(remote.purchases||[]),demo?demo.remote:remote);")
+# Productos restringidos in SQL Server (schema 18): restrictions and history from /api/restrictions,
+# and the product list from /api/restrictions/products (the screen's own catalog is not in SQL).
+replace("function requestProductRestrictions(client,body,before){","""async function sqlRestrictionRequest(client,body,before){
+ const url=body?'/api/restrictions':'/api/restrictions?'+new URLSearchParams(before?{client,before}:{client});
+ const r=await fetch(url,body?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'No se pudieron consultar o guardar las restricciones en SQL Server (HTTP '+r.status+').');
+ return data;
+}
+let sqlRestrictionCatalog=null;
+async function sqlRestrictionLoadCatalog(){
+ const r=await fetch('/api/restrictions/products',{cache:'no-store'});const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'No se pudo cargar el catálogo de artículos (HTTP '+r.status+').');
+ sqlRestrictionCatalog=data.items.map(([product,code,name,supplier,manufacturer,c1,c2,c3,c4])=>({product,code,name,supplier,manufacturer,categories:[c1,c2,c3,c4]}));
+}
+function requestProductRestrictions(client,body,before){return sqlRestrictionRequest(client,body,before);}
+function requestProductRestrictionsCloud(client,body,before){""")
+replace(" function catalog(){products=allArticleRecords().map(restrictionProduct);"," function catalog(){if(!sqlRestrictionCatalog){status.textContent='Cargando artículos desde SQL Server…';sqlRestrictionLoadCatalog().then(()=>{catalog();render();if(!state)status.textContent=client.value?'':'Seleccione un cliente interno.';},e=>{status.textContent=e.message;});}products=sqlRestrictionCatalog||[];")
+replace("if(draft.size&&!confirm('¿Descartar los cambios sin guardar y recargar?'))return;catalog();load();","if(draft.size&&!confirm('¿Descartar los cambios sin guardar y recargar?'))return;sqlRestrictionCatalog=null;catalog();load();")
+# Encuestas, Configuración and Encabezado in SQL Server (schema 19): each is one document in
+# /api/app-state with a revision. They load when the original would restore its snapshot.
+# Encuestas waits for the server; a finished survey that collides with another save is re-applied
+# on the newest copy (surveyApply ignores an entry it already has). Configuración is sent when the
+# original persists; the Encabezado save waits for the server.
+replace("""  try{await persistPurchaseConfirmed();status.textContent='Guardado.';return true;}
+  catch(error){surveyState=previous;status.textContent='No se confirmó el guardado. '+error.message;return false;}""",
+"""  try{await sqlSurveySave(next,rebase);status.textContent='Guardado en SQL Server.';return true;}
+  catch(error){if(!error.sqlReloaded)surveyState=previous;status.textContent='No se confirmó el guardado. '+error.message;return false;}""")
+replace("async function save(next,status){\n  if(busy)return false;","async function save(next,status,rebase){\n  if(busy)return false;")
+replace("const ok=await save(next,q('[data-survey-message]'));","const ok=await save(next,q('[data-survey-message]'),state=>surveyApply(state,answers,sessionEntry));")
+replace("function persistCompanyHeaderConfirmed(){\n","function persistCompanyHeaderConfirmed(){return sqlHeaderSave();\n")
+replace("async function restoreTrialState(){return;\n",r"""let sqlSurveyRevision=0,sqlConfigRevision=0,sqlHeaderRevision=0,sqlConfigReady=false,sqlConfigSynced='',sqlConfigBusy=false,sqlConfigAgain=false;
+async function sqlAppStateGet(key){
+ const r=await fetch('/api/app-state/'+key,{cache:'no-store'});const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'HTTP '+r.status);return data;
+}
+async function sqlAppStatePut(key,value,revision){
+ const r=await fetch('/api/app-state/'+key,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision,value})});
+ const data=await r.json().catch(()=>({}));
+ if(r.status===409){const e=Error(data.error||'Otro usuario guardó un cambio antes.');e.conflict=true;throw e;}
+ if(!r.ok)throw Error(data.error||'No se guardó en SQL Server (HTTP '+r.status+').');
+ return data.revision;
+}
+async function sqlSurveySave(next,rebase){
+ for(let attempt=0;;attempt++){
+  try{sqlSurveyRevision=await sqlAppStatePut('surveys',next,sqlSurveyRevision);surveyState=next;return;}
+  catch(e){
+   if(!e.conflict)throw e;
+   const latest=await sqlAppStateGet('surveys');sqlSurveyRevision=latest.revision;
+   const server=latest.value||{questions:[],completed:0};
+   const reload=error=>{surveyState=server;error.sqlReloaded=true;setTimeout(()=>refreshSurveys(),0);return error;};
+   if(!rebase||attempt>=3)throw reload(Error('Otro usuario cambió las encuestas. Se cargó la versión más reciente; repita el cambio.'));
+   try{next=rebase(server);}catch(error){throw reload(error);}
+  }
+ }
+}
+function sqlConfigCapture(){
+ return {costBasis:costBasis.value,expectedEnabled,roundingEnabled,defaultExpected:defaultExpectedInput.value,missingProductSoundId,
+  posThemeSettings:{...posThemeSettings},posValentineSettings:{...posValentineSettings},posMothersSettings:{...posMothersSettings},posNewYearSettings:{...posNewYearSettings}};
+}
+// Same steps as the original restore for these settings.
+function sqlConfigApply(settings){
+ costBasis.value=['reposicion','promedio'].includes(settings.costBasis)?settings.costBasis:'reposicion';
+ expectedEnabled=settings.expectedEnabled===true;
+ roundingEnabled=settings.roundingEnabled!==false;
+ missingProductSoundId=normalizeMissingProductSound(settings.missingProductSoundId);renderMissingSoundControls();if(!missingProductSoundId)stopMissingProductSound();
+ const theme=settings.posThemeSettings;posThemeSettings={enabled:theme?.enabled===true,start:validThemeMonthDay(theme?.start)?theme.start:'12-01',end:validThemeMonthDay(theme?.end)?theme.end:'01-06'};const valentine=settings.posValentineSettings;posValentineSettings={enabled:valentine?.enabled===true,start:validThemeMonthDay(valentine?.start)?valentine.start:'02-01',end:validThemeMonthDay(valentine?.end)?valentine.end:'02-14'};const mothers=settings.posMothersSettings;posMothersSettings={enabled:mothers?.enabled===true,start:validThemeMonthDay(mothers?.start)?mothers.start:'08-01',end:validThemeMonthDay(mothers?.end)?mothers.end:'08-15'};const newyear=settings.posNewYearSettings;posNewYearSettings={enabled:newyear?.enabled===true,start:validThemeMonthDay(newyear?.start)?newyear.start:'12-31',end:validThemeMonthDay(newyear?.end)?newyear.end:'01-02'};applyPosTheme();
+ updateRoundingSwitch();
+ defaultExpectedInput.value=settings.defaultExpected ?? '';
+ expectedSwitch.setAttribute('aria-checked',String(expectedEnabled));
+ expectedSwitch.querySelector('.switch-label').textContent=expectedEnabled?'Activado':'Desactivado';
+ try{recalculatePrices();}catch(e){console.warn('Precios',e);}
+}
+window.sqlConfigSync=async()=>{
+ if(!sqlConfigReady)return;
+ if(sqlConfigBusy){sqlConfigAgain=true;return;}
+ sqlConfigBusy=true;
+ try{
+  do{
+   sqlConfigAgain=false;const value=sqlConfigCapture(),text=JSON.stringify(value);if(text===sqlConfigSynced)continue;
+   try{sqlConfigRevision=await sqlAppStatePut('configuration',value,sqlConfigRevision);sqlConfigSynced=text;}
+   catch(e){
+    if(e.conflict){const latest=await sqlAppStateGet('configuration').catch(()=>null);if(latest){sqlConfigRevision=latest.revision;if(latest.value)sqlConfigApply(latest.value);sqlConfigSynced=JSON.stringify(sqlConfigCapture());}}
+    alert('Configuración: '+e.message);
+   }
+  }while(sqlConfigAgain);
+ }finally{sqlConfigBusy=false;}
+};
+async function sqlHeaderSave(){
+ try{sqlHeaderRevision=await sqlAppStatePut('companyHeader',JSON.parse(JSON.stringify(companyHeaderState)),sqlHeaderRevision);}
+ catch(e){
+  if(e.conflict){const latest=await sqlAppStateGet('companyHeader').catch(()=>null);if(latest)sqlHeaderRevision=latest.revision;throw Error('Otro usuario guardó el encabezado antes. Presione Guardar otra vez para reemplazarlo.');}
+  throw e;
+ }
+}
+async function sqlAppStateLoad(){
+ try{const data=await sqlAppStateGet('surveys');sqlSurveyRevision=data.revision;if(data.value){surveyState=data.value;refreshSurveys();}}
+ catch(e){console.warn('Encuestas SQL',e);}
+ try{
+  const [config,header]=await Promise.all([sqlAppStateGet('configuration'),sqlAppStateGet('companyHeader')]);
+  sqlConfigRevision=config.revision;sqlHeaderRevision=header.revision;
+  if(config.value)sqlConfigApply(config.value);
+  if(header.value){validateCompanyHeader(header.value);companyHeaderState=JSON.parse(JSON.stringify(header.value));refreshCompanyHeaderForm();printDesignService?.refreshHeader?.();}
+  sqlConfigSynced=JSON.stringify(sqlConfigCapture());sqlConfigReady=true;
+  // These controls did not persist on their own in the original; send them when they change.
+  costBasis.addEventListener('change',()=>window.sqlConfigSync());expectedSwitch.addEventListener('click',()=>window.sqlConfigSync());defaultExpectedInput.addEventListener('change',()=>window.sqlConfigSync());
+ }catch(e){console.warn('Configuración SQL',e);alert('No se pudo cargar la configuración desde SQL Server: '+e.message);}
+}
+async function restoreTrialState(){sqlAppStateLoad();return;
+""")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -648,7 +758,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
