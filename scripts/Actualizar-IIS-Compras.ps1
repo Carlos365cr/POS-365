@@ -63,7 +63,7 @@ try {
         $cmd.CommandText = 'SELECT ISNULL(MAX(Version),0) FROM dbo.POS365_SchemaVersion'
         $version = [int]$cmd.ExecuteScalar()
         if ($version -lt 8) { throw 'El esquema del sitio es anterior a la version 8. Inicialice esta base antes de publicar Compras.' }
-        foreach ($migration in @(@{Version=9;File='009_purchases.sql'},@{Version=10;File='010_purchase_posting.sql'},@{Version=11;File='011_print_designs.sql'},@{Version=12;File='012_cash_out.sql'},@{Version=13;File='013_contacts.sql'},@{Version=14;File='014_categories.sql'},@{Version=15;File='015_warehouses.sql'},@{Version=16;File='016_fix_accents.sql'},@{Version=17;File='017_lots.sql'},@{Version=18;File='018_product_restrictions.sql'},@{Version=19;File='019_app_state.sql'})) {
+        foreach ($migration in @(@{Version=9;File='009_purchases.sql'},@{Version=10;File='010_purchase_posting.sql'},@{Version=11;File='011_print_designs.sql'},@{Version=12;File='012_cash_out.sql'},@{Version=13;File='013_contacts.sql'},@{Version=14;File='014_categories.sql'},@{Version=15;File='015_warehouses.sql'},@{Version=16;File='016_fix_accents.sql'},@{Version=17;File='017_lots.sql'},@{Version=18;File='018_product_restrictions.sql'},@{Version=19;File='019_app_state.sql'},@{Version=20;File='020_cxc_receipts.sql'})) {
             if ($version -lt $migration.Version) {
                 # The .sql files are UTF-8 without BOM; Windows PowerShell 5.1 would read them as ANSI and break accents.
                 $cmd.CommandText = Get-Content -LiteralPath (Join-Path $root ('sql\'+$migration.File)) -Raw -Encoding UTF8
@@ -72,7 +72,7 @@ try {
         }
         $cmd.CommandText = 'SELECT ISNULL(MAX(Version),0) FROM dbo.POS365_SchemaVersion'
         $version = [int]$cmd.ExecuteScalar()
-        if ($version -lt 19) { throw 'La migracion del esquema 19 no ha terminado.' }
+        if ($version -lt 20) { throw 'La migracion del esquema 20 no ha terminado.' }
         Write-Host "Base del sitio: POS365_DEV | Esquema: $version"
     } finally { $db.Dispose() }
     $wasStarted = (Get-WebAppPoolState -Name $pool).Value -in @('Started','Starting')
