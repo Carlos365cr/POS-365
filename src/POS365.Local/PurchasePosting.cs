@@ -118,7 +118,7 @@ internal static class PurchasePosting
         await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
         var id=await Post(db,tx,h,items,ctx,ct);await tx.CommitAsync(ct);return Results.Ok(new{purchaseId=id,total=h.Total,warehouse=h.Warehouse});
     },app);
-    static async Task<Guid> Post(SqlConnection db,SqlTransaction tx,Header h,Item[] items,HttpContext ctx,CancellationToken ct)
+    internal static async Task<Guid> Post(SqlConnection db,SqlTransaction tx,Header h,Item[] items,HttpContext ctx,CancellationToken ct)
     {
         var id=Guid.NewGuid();
         await Run(db,tx,"UPDATE dbo.POS365_PurchaseSupplier SET SupplierName=@name WHERE SupplierId=@supplier; IF @@ROWCOUNT=0 INSERT dbo.POS365_PurchaseSupplier(SupplierId,SupplierName) VALUES(@supplier,@name);",ct,("@supplier",h.SupplierId),("@name",h.SupplierName));

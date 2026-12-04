@@ -471,11 +471,70 @@ refreshXmlInbox=()=>{if(!main.hidden)refreshSql();};
 
 for(const other of menu.querySelectorAll('.menu-item')){if(other===item)continue;const previous=other.onclick;other.onclick=function(...args){main.hidden=true;item.classList.remove('selected');item.removeAttribute('aria-current');return previous?.apply(this,args);};}
 item.onclick=()=>{showConfiguration(false);for(const view of Array.from(root.children).filter(view=>view.tagName==='MAIN'))view.hidden=view!==main;menu.querySelectorAll('.menu-item').forEach(b=>{b.classList.remove('selected');b.removeAttribute('aria-current');});main.hidden=false;item.classList.add('selected');item.setAttribute('aria-current','page');refreshSql();loadPlan();loadAccounts().catch(e=>{status.textContent=e.message;mail.disabled=true;});};
- purchasesMenu.onclick=()=>spShow();
+ {const original197=purchasesMenu.onclick;purchasesMenu.onclick=function(...args){sqlPurchaseMain.hidden=true;const result=original197?.apply(this,args);window.sqlPurchasesLoad?.();return result;};}
  for(const other of menu.querySelectorAll('.menu-item')){if(other===purchasesMenu)continue;const previous=other.onclick;other.onclick=function(...args){sqlPurchaseMain.hidden=true;return previous?.apply(this,args);};}
 
 }
 '''+s[c:]
+
+# Compras with the 1.97 screen (schema 34), part 1: new purchases typed or searched on that screen.
+# Its articles come from SQL (by code when Enter/change is pressed, and in F2 · Buscar artículo) into the
+# same catalog map the screen reads; Procesar sends the document to /api/purchases/original, which posts the
+# stock, cost and CXP in one transaction. Returns, orders, modification, XML/Excel and the cash purchase from
+# Control de salidas come in part 2 and are stopped with a message before anything is saved.
+replace("function searchPurchaseProducts(){\npurchaseProductMatches=searchPurchaseCatalog(purchaseSearchCandidates || allArticleRecords(),purchaseProductQuery.value);\npurchaseProductIndex=0;renderPurchaseProducts();\n}",
+r"""var sqlPurchaseFetched=new Set(),sqlPurchaseHooked=false,sqlPurchaseSearchSeq=0,sqlPurchaseSearchTimer=0;
+async function sqlPurchaseApi(url,options){const r=await fetch(url,{cache:'no-store',...options});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Compras SQL no respondió (HTTP '+r.status+').');return d;}
+async function sqlPurchaseProducts(params){const d=await sqlPurchaseApi('/api/purchases/original/products?'+new URLSearchParams(params));for(const p of d.items)savedTrialProducts.set(p.barcode||p.id,p);return d.items;}
+function sqlPurchaseStatus(text){const status=purchasesMain.querySelector('[data-purchase-status]');if(status)status.textContent=text;}
+function sqlHookPurchaseCodes(){
+ if(sqlPurchaseHooked)return;sqlPurchaseHooked=true;
+ const body=purchasesMain.querySelector('.purchase-table tbody');
+ const prefetch=async event=>{
+  const input=event.target;if(event.sqlReplay||input?.getAttribute?.('aria-label')!=='Código'||(event.type==='keydown'&&event.key!=='Enter'))return;
+  if(input.closest('tr')?.dataset.xmlIndex!==undefined)return;
+  const code=input.value.trim();if(!code||sqlPurchaseFetched.has(code))return;
+  event.preventDefault();event.stopImmediatePropagation();
+  try{await sqlPurchaseProducts({code});sqlPurchaseFetched.add(code);}catch(error){sqlPurchaseStatus(error.message);return;}
+  const replay=event.type==='keydown'?new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}):new Event('change',{bubbles:true});replay.sqlReplay=true;input.dispatchEvent(replay);
+ };
+ body.addEventListener('keydown',prefetch,true);body.addEventListener('change',prefetch,true);
+}
+window.sqlPurchasesLoad=async()=>{
+ sqlHookPurchaseCodes();sqlPurchaseFetched.clear();
+ try{const d=await sqlPurchaseApi('/api/purchases/original');trialPurchases=d.records;refreshPurchaseLedger();window.sqlShowPurchaseSequence?.();}
+ catch(error){sqlPurchaseStatus('No se pudieron cargar las compras registradas: '+error.message);}
+};
+window.sqlPurchaseSave=async record=>{const d=await sqlPurchaseApi('/api/purchases/original',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(record)});sqlPurchaseFetched.clear();return d.record;};
+function searchPurchaseProducts(){
+ if(purchaseSearchCandidates){purchaseProductMatches=searchPurchaseCatalog(purchaseSearchCandidates,purchaseProductQuery.value);purchaseProductIndex=0;renderPurchaseProducts();return;}
+ clearTimeout(sqlPurchaseSearchTimer);const seq=++sqlPurchaseSearchSeq,q=purchaseProductQuery.value.trim();
+ if(!q){purchaseProductMatches=[];purchaseProductIndex=0;renderPurchaseProducts();return;}
+ sqlPurchaseSearchTimer=setTimeout(async()=>{let items=[];try{items=await sqlPurchaseProducts({q});}catch(error){sqlPurchaseStatus(error.message);}if(seq!==sqlPurchaseSearchSeq)return;purchaseProductMatches=items;purchaseProductIndex=0;renderPurchaseProducts();},250);
+}""")
+replace("const totals=['subtotalCents','discountCents','otherChargesCents','vatCents','totalCents'];\nfunction sequence(){",
+ "window.sqlShowPurchaseSequence=()=>displayProcessSequence();\nconst totals=['subtotalCents','discountCents','otherChargesCents','vatCents','totalCents'];\nfunction sequence(){")
+replace("const orderMode=main.querySelector('[name=compraProceso][value=orden]').checked;\n",
+ "const orderMode=main.querySelector('[name=compraProceso][value=orden]').checked;\n"
+ "if(returning)throw Error('Las devoluciones llegan en la parte 2 de Compras SQL. No se guardó nada.');\n"
+ "if(orderMode)throw Error('Las órdenes de compra llegan en la parte 2 de Compras SQL. No se guardó nada.');\n"
+ "if(purchaseModification)throw Error('La modificación de compras llega en la parte 2 de Compras SQL. No se guardó nada.');\n"
+ "if(cashPurchaseReturn)throw Error('La compra de contado desde Control de salidas llega en la parte 2 de Compras SQL. No se guardó nada.');\n"
+ "if(currentPurchaseXml)throw Error('Por ahora las compras con XML se ingresan desde Cargas XML → Ingresar compras. No se guardó nada.');\n")
+purchase_a=s.index('// Reuse a confirmed manual payment instead of creating a second cash outflow.')
+purchase_b=s.index("documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:record.id,version:record.modifiedAt||record.date},record.supplier.email||'',true);\n",purchase_a)
+purchase_b+=len("documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:record.id,version:record.modifiedAt||record.date},record.supplier.email||'',true);\n")
+assert s[purchase_b:].startswith("}catch(error){show('No se pudo ingresar la compra'")
+s=s[:purchase_a]+r"""// SQL: the server checks the document, gives the consecutive and posts stock, cost and CXP in one transaction.
+status.textContent='Guardando compra…';
+const saved=await window.sqlPurchaseSave(record);
+trialPurchases.push(saved);discardPurchaseDraft(false);
+refreshPurchaseLedger();refreshXmlInbox();
+status.textContent='Compra '+saved.sequence+' registrada. Existencias por bodega y costo de reposición actualizados en SQL.';
+cashPurchaseSucceeded=false;dialog.querySelector('[data-result-close]').textContent='Regresar';
+show('Compra ingresada correctamente',saved.sequence+': documento guardado con su detalle y totales. No se emite una factura electrónica.',saved);
+documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:saved.id,version:saved.modifiedAt||saved.date},saved.supplier.email||'',true);
+"""+s[purchase_b:]
 
 # Original main layouts and promotion rules, adapted to SQL catalog and transactional edits.
 a=s.index("const dynamicsMenu=document.createElement('button');")

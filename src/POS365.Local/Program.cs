@@ -167,6 +167,7 @@ PosDraftApi.Map(app, cs.ConnectionString);
 ProductTaxApi.Map(app, cs.ConnectionString);
 PurchaseInboxApi.Map(app, cs.ConnectionString);
 PurchaseRegistrationApi.Map(app, cs.ConnectionString);
+PurchaseOriginalApi.Map(app, cs.ConnectionString);
 PrintDesignApi.Map(app, cs.ConnectionString);
 CashOutApi.Map(app, cs.ConnectionString);
 ContactsApi.Map(app, cs.ConnectionString);

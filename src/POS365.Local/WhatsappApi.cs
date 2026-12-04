@@ -203,7 +203,7 @@ internal static partial class WhatsappApi
             if(await rd.ReadAsync(ct))
             {
                 supplier=rd.GetString(0);name=rd.GetString(1);currency=rd.GetString(4).Trim()=="USD"?"USD":"CRC";
-                var created=DateTime.SpecifyKind(rd.GetDateTime(11),DateTimeKind.Utc);version=created.Ticks.ToString(CultureInfo.InvariantCulture);
+                var created=DateTime.SpecifyKind(rd.GetDateTime(11),DateTimeKind.Utc);version=created.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",CultureInfo.InvariantCulture);
                 d=new JsonObject{["id"]=id.ToString(),["number"]=rd.GetString(2),["supplier"]=new JsonObject{["id"]=supplier,["name"]=name,["cedula"]=supplier},
                     ["invoice"]=rd.GetString(2),["invoiceDate"]=rd.GetFieldValue<DateTimeOffset>(3).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),
                     ["systemDate"]=created.AddHours(-6).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),["warehouse"]=rd.GetString(8),["currency"]=currency,

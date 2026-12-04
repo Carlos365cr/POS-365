@@ -73,8 +73,13 @@ internal static partial class DocumentMailApi
         }
         else if(kind=="purchase"&&Guid.TryParse(id,out var purchase))
         {
-            var found=await WhatsappApi.PurchaseDocument(db,null,purchase,ct);
-            if(found.Document is not null){document=found.Document;version=found.Version;}
+            // The document as the Compras screen saved it; purchases entered by Cargas XML are built from SQL.
+            if(await PurchaseOriginalApi.Saved(db,purchase,ct) is var (saved,savedVersion)){document=saved;version=savedVersion;}
+            else
+            {
+                var found=await WhatsappApi.PurchaseDocument(db,null,purchase,ct);
+                if(found.Document is not null){document=found.Document;version=found.Version;}
+            }
         }
         else if(kind is "internal-invoice" or "internal-return")
             throw new MailFailure("Facturación interna aún no está en SQL Server. No se envió el correo.",false);
