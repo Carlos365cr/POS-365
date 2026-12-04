@@ -36,11 +36,11 @@ internal static partial class PurchaseOriginalApi
     }
 
     // The article as the 1.97 screen keeps it in its catalog.
-    static async Task<List<JsonObject>> Products(SqlConnection db,string filter,(string,object?)[] args,CancellationToken ct)
+    static async Task<List<JsonObject>> Products(SqlConnection db,string filter,(string,object?)[] args,CancellationToken ct,int top=100)
     {
         var list=new List<JsonObject>();
-        await using var cmd=Cmd(db,null,"""
-            SELECT TOP(100) p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys,p.IncludesVAT,p.SourceJson,e.GeneralJson,e.CostsJson,e.PricesJson,r.Amount,r.Currency,
+        await using var cmd=Cmd(db,null,"SELECT TOP("+top+") "+"""
+            p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys,p.IncludesVAT,p.SourceJson,e.GeneralJson,e.CostsJson,e.PricesJson,r.Amount,r.Currency,
               CAST((SELECT i.Identifier AS c FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId ORDER BY i.Identifier FOR XML PATH(''),TYPE) AS nvarchar(max)),
               CAST((SELECT s.Warehouse AS w,s.Quantity AS q FROM dbo.POS365_ProductStock s WHERE s.ProductId=p.ProductId FOR XML PATH('s'),TYPE) AS nvarchar(max))
             FROM dbo.POS365_Product p
@@ -130,6 +130,21 @@ internal static partial class PurchaseOriginalApi
                 :await Products(db,"WHERE CHARINDEX(@v,p.Name)>0 OR "+exact+" ORDER BY CASE WHEN "+exact+" THEN 0 ELSE 1 END,p.Name",[("@v",q)],ct);
             return Results.Ok(new{items});
         });
+        // Archivo… (Excel): the articles of every code of the sheet in one request, before the rows are matched.
+        group.MapPost("/products/lookup",async(Lookup req,CancellationToken ct)=>{
+            var codes=(req.Codes??[]).Select(c=>c?.Trim()??"").Where(c=>c.Length is > 0 and <= 100).Distinct().ToList();
+            if(codes.Count>2000)return Results.BadRequest(new{error="El Excel tiene demasiados códigos."});
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            var found=new List<JsonObject>();var seen=new HashSet<string>();
+            foreach(var chunk in codes.Chunk(50))
+            {
+                var names=string.Join(",",chunk.Select((_,i)=>"@c"+i));
+                var filter="WHERE p.Code IN("+names+") OR p.Barcode IN("+names+") OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier IN("+names+")) OR EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'referencia' AND f.FieldValue IN("+names+"))";
+                foreach(var item in await Products(db,filter,chunk.Select((c,i)=>("@c"+i,(object?)c)).ToArray(),ct,1000))
+                    if(seen.Add(Str(item["id"])))found.Add(item);
+            }
+            return Results.Ok(new{items=found});
+        });
         group.MapGet("",async(CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
             var rows=new List<(Guid Id,string? Payload)>();
@@ -213,6 +228,7 @@ internal static partial class PurchaseOriginalApi
         });
     }
     internal sealed record AnnulRequest(string? Id,string? Version);
+    internal sealed record Lookup(string?[]? Codes);
     static async Task<IResult> Guard(WebApplication app,Func<Task<IResult>> fn)
     {
         try{return await fn();}
@@ -338,6 +354,7 @@ internal static partial class PurchaseOriginalApi
         }
         var baseVersion=Str(record["sqlBase"]);record.Remove("sqlBase");
         var confirmed=Str(record["sqlLinkCashOut"]);record.Remove("sqlLinkCashOut");
+        var price1=record["sqlPrice1"] as JsonArray;record.Remove("sqlPrice1");
         var invoice=Str(record["invoice"]).Trim();
         if(invoice.Length is 0 or >100)throw new ArgumentException("Revise el número de factura (máximo 100 caracteres).");
         var invoiceDate=Str(record["invoiceDate"]);var received=Str(record["receivedDate"]);
@@ -369,7 +386,13 @@ internal static partial class PurchaseOriginalApi
             foreach(var key in new[]{"id","sequence","date","systemDate","orderSequence"})record[key]=stored[key]?.DeepClone();
             record["modifiedAt"]=Iso(now);record["changeHistory"]=history;
             if(returning)await ModifyReturn(db,tx,id,h,items,record,now,ct);
-            else{await SyncCashOut(db,tx,id,record,confirmed,user,ct);await ModifyPurchase(db,tx,id,created,h,items,record,ctx,ct);}
+            else
+            {
+                await SyncCashOut(db,tx,id,record,confirmed,user,ct);
+                await RevertPrices(db,tx,id,created,ct);
+                await ModifyPurchase(db,tx,id,created,h,items,record,ctx,ct);
+                await ApplyPrice1(db,tx,id,record,price1,user,ct);
+            }
             return record;
         }
         var sequence=await NextSequence(db,tx,returning,ct);
@@ -387,6 +410,7 @@ internal static partial class PurchaseOriginalApi
         DateTime at;
         await using(var read=Cmd(db,tx,"SELECT CreatedAt FROM dbo.POS365_Purchase WHERE PurchaseId=@id",("@id",purchase)))at=(DateTime)(await read.ExecuteScalarAsync(ct))!;
         await SyncCashOut(db,tx,purchase,record,confirmed,user,ct);
+        await ApplyPrice1(db,tx,purchase,record,price1,user,ct);
         Stamp(record,purchase,sequence,at);
         await using(var save=Cmd(db,tx,"INSERT dbo.POS365_PurchaseRecord(PurchaseId,Kind,[Sequence],Payload,CreatedBy,OrderSequence) VALUES(@id,'purchase',@sequence,@payload,@user,@order)",
             ("@id",purchase),("@sequence",sequence),("@payload",record.ToJsonString()),("@user",user),("@order",orderSequence)))
@@ -512,6 +536,7 @@ internal static partial class PurchaseOriginalApi
         }
         await NoActivePayments(db,tx,id,ct);
         await SyncCashOut(db,tx,id,null,"",user,ct);
+        await RevertPrices(db,tx,id,created,ct);
         foreach(var m in await Movements(db,tx,id,ct))
             await PurchasePosting.UpdateStock(db,tx,m.Product,m.Warehouse,-m.Qty,await Restore(db,tx,m,id,created,ct),ct);
         await using(var upd=Cmd(db,tx,"""
@@ -593,5 +618,105 @@ internal static partial class PurchaseOriginalApi
             ("@id",after.Id),("@name",after.ContactName),("@ident",after.Identification),("@reference",after.Reference),("@rubro",after.Rubro),("@type",after.ExitType),("@comment",after.Comment),("@cents",after.AmountCents),
             ("@status",after.Status),("@annulled",after.AnnulledAt),("@now",now),("@user",user),("@history",JsonSerializer.Serialize(history,CashOutApi.Json)));
         await update.ExecuteNonQueryAsync(ct);
+    }
+    // ---- Precio 1 (schema 38), as withPurchasePrice1 in 1.97 ----
+    static readonly CultureInfo CostaRica=CultureInfo.GetCultureInfo("es-CR");
+    sealed record PriceState(decimal? Amount,string Currency,JsonArray Prices,decimal? Cost,bool IncludesVat);
+    static async Task<PriceState> Prices(SqlConnection db,SqlTransaction tx,Guid product,CancellationToken ct)
+    {
+        await using var cmd=Cmd(db,tx,"SELECT r.Amount,r.Currency,e.PricesJson,e.CostsJson,p.IncludesVAT,p.SourceJson FROM dbo.POS365_Product p WITH(UPDLOCK,HOLDLOCK) LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0 LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId WHERE p.ProductId=@id",("@id",product));
+        await using var rd=await cmd.ExecuteReaderAsync(ct);
+        if(!await rd.ReadAsync(ct))throw new ArgumentException("El artículo del Precio 1 ya no está disponible.");
+        var source=JsonNode.Parse(rd.GetString(5)) as JsonObject;
+        var prices=rd.IsDBNull(2)?((source?["details"] as JsonObject)?["prices"]?.DeepClone() as JsonArray??[]):(JsonNode.Parse(rd.GetString(2)) as JsonArray??[]);
+        decimal? cost=null;
+        if(!rd.IsDBNull(3)&&JsonNode.Parse(rd.GetString(3)) is JsonArray costs)
+            foreach(var f in costs)if(f is JsonArray a&&a.Count>1&&Str(a[0])=="crc_reposicion"&&decimal.TryParse(a[1]?.ToString(),NumberStyles.Number,CultureInfo.InvariantCulture,out var c))cost=c;
+        return new(rd.IsDBNull(0)?null:rd.GetDecimal(0),rd.IsDBNull(1)?(Str(source?["currency"]) is {Length:>0} cur?cur:"Colón"):rd.GetString(1),prices,cost,rd.GetBoolean(4));
+    }
+    static void PriceField(JsonArray prices,string name,string value)
+    {
+        foreach(var f in prices)if(f is JsonArray a&&a.Count>1&&Str(a[0])==name){a[1]=value;return;}
+        prices.Add(new JsonArray(JsonValue.Create(name),JsonValue.Create(value),null));
+    }
+    // The Precios tab fields, list 0 and the copy kept in the article's source, all together.
+    static async Task WritePrices(SqlConnection db,SqlTransaction tx,Guid product,JsonArray prices,decimal? amount,string currency,CancellationToken ct)
+    {
+        var json=prices.ToJsonString();
+        await using(var cmd=Cmd(db,tx,"""
+            UPDATE dbo.POS365_ProductExtended SET PricesJson=@prices,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;
+            IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductExtended(ProductId,GeneralJson,CostsJson,PricesJson,OtherJson) VALUES(@id,N'[]',N'[]',@prices,N'{}');
+            DELETE dbo.POS365_ProductField WHERE ProductId=@id AND Section=N'Precios';
+            IF @amount IS NULL DELETE dbo.POS365_ProductPrice WHERE ProductId=@id AND ListNumber=0;
+            ELSE BEGIN
+             UPDATE dbo.POS365_ProductPrice SET Amount=@amount WHERE ProductId=@id AND ListNumber=0;
+             IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductPrice(ProductId,ListNumber,Amount,Currency) VALUES(@id,0,@amount,@currency);
+            END
+            """,("@id",product),("@prices",json),("@amount",amount),("@currency",currency)))
+            await cmd.ExecuteNonQueryAsync(ct);
+        for(var i=0;i<prices.Count;i++)
+        {
+            if(prices[i] is not JsonArray f||f.Count<2||Str(f[0]).Length==0)continue;
+            bool? check=f.Count>2&&f[2] is JsonValue v&&v.TryGetValue<bool>(out var b)?b:null;
+            await using var field=Cmd(db,tx,"INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES(@id,N'Precios',@index,@name,@value,@checked)",("@id",product),("@index",i),("@name",Str(f[0])),("@value",f[1]?.ToString()??""),("@checked",check));
+            await field.ExecuteNonQueryAsync(ct);
+        }
+        string sourceText;
+        await using(var read=Cmd(db,tx,"SELECT SourceJson FROM dbo.POS365_Product WHERE ProductId=@id",("@id",product)))sourceText=(string)(await read.ExecuteScalarAsync(ct))!;
+        var source=JsonNode.Parse(sourceText) as JsonObject??[];
+        if(amount is decimal a)source["price"]=a;else source.Remove("price");
+        if(source["details"] is not JsonObject details){details=[];source["details"]=details;}
+        details["prices"]=prices.DeepClone();
+        await using var save=Cmd(db,tx,"UPDATE dbo.POS365_Product SET SourceJson=@source,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id",("@id",product),("@source",source.ToJsonString()));
+        await save.ExecuteNonQueryAsync(ct);
+    }
+    // Lines whose Precio 1 was typed or loaded from Excel change the article's price; the fields before are kept.
+    static async Task ApplyPrice1(SqlConnection db,SqlTransaction tx,Guid purchase,JsonObject record,JsonArray? changes,string user,CancellationToken ct)
+    {
+        if(changes is null||changes.Count==0)return;
+        if(changes.Count>1000)throw new ArgumentException("Demasiados cambios de Precio 1.");
+        var lines=(record["lines"] as JsonArray)!.OfType<JsonObject>().ToList();
+        var now=DateTime.UtcNow;var local=now.AddHours(-6);var done=new HashSet<Guid>();
+        foreach(var node in changes)
+        {
+            if(node is not JsonObject change||!Guid.TryParse(Str(change["product"]),out var product))throw new ArgumentException("Precio 1 inválido.");
+            var line=lines.FirstOrDefault(l=>Str(l["lotProductKey"])==product.ToString());
+            var value=Number(change["price"]);
+            if(line is null||value is not >= 0||value>99_999_999_999_999)throw new ArgumentException("Ingresá un Precio 1 igual o mayor que cero.");
+            var price=Math.Round((decimal)value.Value,2,MidpointRounding.AwayFromZero);
+            if(!done.Add(product))continue;
+            var state=await Prices(db,tx,product,ct);
+            if(state.Amount==price)continue;
+            var prices=(JsonArray)state.Prices.DeepClone();
+            PriceField(prices,"fechaPrecio1",Iso(now));
+            PriceField(prices,"lista0_precio",price.ToString("0.00",CultureInfo.InvariantCulture));
+            PriceField(prices,"precioAnterior",state.Amount is decimal before?before.ToString("N2",CostaRica):"");
+            PriceField(prices,"fechaActualizacion",local.ToString("dd/MM/yyyy, HH:mm:ss",CultureInfo.InvariantCulture));
+            PriceField(prices,"usuarioActualizacion",user);
+            var vat=(decimal)(Number(line["vatRate"])??0);
+            PriceField(prices,"lista0_ganancia",state.Cost is decimal cost&&cost>0?((price/(cost*(state.IncludesVat?1+vat:1))-1)*100).ToString("0.00",CultureInfo.InvariantCulture):"");
+            await WritePrices(db,tx,product,prices,price,state.Currency,ct);
+            await using var keep=Cmd(db,tx,"INSERT dbo.POS365_PurchasePriceChange(PurchaseId,ProductId,OldAmount,NewAmount,OldPricesJson) VALUES(@p,@id,@old,@new,@json)",("@p",purchase),("@id",product),("@old",state.Amount),("@new",price),("@json",state.Prices.ToJsonString()));
+            await keep.ExecuteNonQueryAsync(ct);
+        }
+    }
+    // Annul or Modificación: the price this purchase set goes back, unless a later purchase or someone changed it.
+    static async Task RevertPrices(SqlConnection db,SqlTransaction tx,Guid purchase,DateTime created,CancellationToken ct)
+    {
+        var rows=new List<(Guid Product,decimal? Old,decimal New,string Json)>();
+        await using(var cmd=Cmd(db,tx,"SELECT ProductId,OldAmount,NewAmount,OldPricesJson FROM dbo.POS365_PurchasePriceChange WHERE PurchaseId=@id",("@id",purchase)))
+        await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            while(await rd.ReadAsync(ct))rows.Add((rd.GetGuid(0),rd.IsDBNull(1)?null:rd.GetDecimal(1),rd.GetDecimal(2),rd.GetString(3)));
+        foreach(var (product,old,price,json) in rows)
+        {
+            bool later;
+            await using(var cmd=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_PurchasePriceChange c JOIN dbo.POS365_Purchase p ON p.PurchaseId=c.PurchaseId WHERE c.ProductId=@id AND p.Status='active' AND p.PurchaseId<>@p AND p.CreatedAt>@created",("@id",product),("@p",purchase),("@created",created)))
+                later=(int)(await cmd.ExecuteScalarAsync(ct))!>0;
+            var state=await Prices(db,tx,product,ct);
+            if(later||state.Amount!=price)continue;
+            await WritePrices(db,tx,product,JsonNode.Parse(json) as JsonArray??[],old,state.Currency,ct);
+        }
+        await using var del=Cmd(db,tx,"DELETE dbo.POS365_PurchasePriceChange WHERE PurchaseId=@id",("@id",purchase));
+        await del.ExecuteNonQueryAsync(ct);
     }
 }

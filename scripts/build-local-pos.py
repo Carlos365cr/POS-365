@@ -519,6 +519,8 @@ window.sqlPurchaseSave=async(record,base)=>{
  }
 };
 window.sqlPurchaseAnnul=async record=>{const d=await sqlPurchaseApi('/api/purchases/original/annul',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:record.id,version:record.modifiedAt||record.date})});sqlPurchaseFetched.clear();return d.record;};
+// Archivo… (Excel): the articles of all the codes of the sheet come from SQL before the rows are matched.
+window.sqlPurchaseCodesPrefetch=async codes=>{const list=[...new Set(codes.map(code=>String(code||'').trim()).filter(Boolean))];if(!list.length)return;const d=await sqlPurchaseApi('/api/purchases/original/products/lookup',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({codes:list})});for(const product of d.items)savedTrialProducts.set(product.barcode||product.id,product);};
 // Orden de compra: the server gives the OC-00001 number and keeps the draft.
 window.sqlPurchaseOrderSave=async order=>{const d=await sqlPurchaseApi('/api/purchases/original/orders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(order)});return d.order;};
 // The articles of an order's draft come from SQL before it is placed on the screen.
@@ -546,6 +548,16 @@ purchase_b=s.index("documentMailPanel(dialog.querySelector('[data-purchase-repor
 purchase_b+=len("documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:record.id,version:record.modifiedAt||record.date},record.supplier.email||'',true);\n")
 assert s[purchase_b:].startswith("}catch(error){show('No se pudo ingresar la compra'")
 s=s[:purchase_a]+r"""// SQL: the server checks the document, gives the consecutive and posts stock, cost and CXP in one transaction.
+// Precio 1 typed on a line (or loaded from Excel) changes the article's price, as in 1.97; returns do not.
+const sqlPrice1=[];
+if(!returning)for(const row of main.querySelectorAll('.purchase-table tbody tr')){
+ if(row.dataset.excelPriceProvided!=='true')continue;
+ const product=findArticleByKey(row.dataset.articleKey||row.dataset.xmlProductId||row.dataset.productBarcode);
+ if(!product)throw new Error('El artículo del Precio 1 ya no está disponible.');
+ const raw=purchaseInputValue(row,'Precio 1');if(raw===''||!Number.isFinite(Number(raw))||Number(raw)<0)throw new Error('Ingresá un Precio 1 igual o mayor que cero.');
+ sqlPrice1.push({product:String(articleRecordKey(product)),price:normalizePrimaryPrice(Number(raw),product.currency)});
+}
+record.sqlPrice1=sqlPrice1;
 status.textContent=returning?'Guardando devolución…':'Guardando compra…';
 const saved=await window.sqlPurchaseSave(record,editing?.record);
 const savedAt=editing?trialPurchases.findIndex(p=>p.id===editing.record.id):-1;
@@ -565,6 +577,8 @@ s=s[:a]+"  trialPurchases[index]=await window.sqlPurchaseAnnul(record);\n"+s[b:]
 replace("if(selectionMode==='modify'){if(view){view.remove();view=null;}purchasesMain.hidden=false;loadPurchaseForModification(record);popup.close();return;}",
  "if(selectionMode==='modify'){if(!/^[CD]-\\d+$/.test(String(record.sequence))){popup.querySelector('[data-count]').textContent='Las compras ingresadas desde Cargas XML todavía no se modifican en esta pantalla.';return;}if(view){view.remove();view=null;}purchasesMain.hidden=false;popup.close();const opening=purchasesMain.querySelector('[data-purchase-status]');opening.textContent='Cargando artículos del documento…';window.sqlPurchasePrefetch(record).then(()=>loadPurchaseForModification(record)).catch(error=>{opening.textContent='No se pudo abrir el documento: '+error.message;});return;}")
 
+# Schema 38: Precio 1 changes the article price in SQL; Archivo… (Excel) matches its codes against SQL.
+replace("const rows=await book.rows(sheet),staged=[],skippedCodes=new Set();","const rows=await book.rows(sheet),staged=[],skippedCodes=new Set();await window.sqlPurchaseCodesPrefetch(rows.map(row=>row.code));")
 # Schema 37: Proceso → Orden de compra saves OC-00001 in SQL and Buscar órdenes loads its articles from SQL.
 replace("try{trialHasEdits=true;await persistPurchaseConfirmed();}\n catch(error){purchaseOrders.pop();",
  "try{Object.assign(order,await window.sqlPurchaseOrderSave(order));}\n catch(error){purchaseOrders.pop();")
