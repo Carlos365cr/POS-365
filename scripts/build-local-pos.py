@@ -916,6 +916,10 @@ replace("let pumping=false;const pump=async()=>{if(pumping||!navigator.onLine||w
 # unit is shown as it is written in the database (GR, KG, MG).
 replace('<legend>Especificaciones</legend><div class="grid"><label>Volumen<input type="number" name="volumen" min="0" step="any" placeholder="Cantidad"></label><label>Unidad<select name="unidadVolumen"><option value="">Seleccionar</option><optgroup label="Peso"><option value="kg">kg</option><option value="g">g</option><option value="mg">mg</option></optgroup>',
  '<legend>Especificaciones</legend><div class="grid"><label>Peso<input type="number" name="volumen" min="0" step="any" placeholder="Cantidad"></label><label>Unidad<select name="unidadVolumen"><option value="">Seleccionar</option><optgroup label="Peso"><option value="kg">KG</option><option value="g">GR</option><option value="mg">MG</option></optgroup>')
+# Artículos -> Clasificación: no "Buscar" button beside Categoría 1-4 (the list already shows every category);
+# Propiedad artículo keeps its button for the batch value.
+replace("for(const select of [...categoryLevels.map(l=>form.elements['categoria'+l]),root.querySelector('[data-prop-batch-value]')]){",
+ "for(const select of [root.querySelector('[data-prop-batch-value]')]){")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
