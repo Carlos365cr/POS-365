@@ -45,7 +45,7 @@ public static class CatalogApi
                 SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Version,e.GeneralJson,e.PricesJson,
                        CASE WHEN CHARINDEX(N'"promotions"',e.OtherJson)>0 THEN e.OtherJson END,r.Amount,r.Currency,
                        CAST((SELECT i.Identifier AS c FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId ORDER BY i.Identifier FOR XML PATH(''),TYPE) AS nvarchar(max)),
-                       COALESCE(supplier.SupplierId,contact.Code),COALESCE(supplier.SupplierName,contact.Name)
+                       COALESCE(supplier.SupplierId,contact.Code),COALESCE(supplier.SupplierName,contact.Name),p.Weight,p.WeightUnit
                 FROM dbo.POS365_Product p
                 LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId
                 LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
@@ -73,7 +73,7 @@ public static class CatalogApi
                 var codes=rd.IsDBNull(10)?Array.Empty<string>():
                     System.Xml.Linq.XElement.Parse("<r>"+rd.GetString(10)+"</r>").Elements("c").Select(x=>x.Value).ToArray();
                 items.Add(new {id=rd.GetGuid(0),code=rd.GetString(1),barcode=rd.GetString(2),name=rd.GetString(3),
-                    version=Convert.ToBase64String((byte[])rd[4]),general=Fields(5,"[]"),prices=Fields(6,"[]"),
+                    version=Convert.ToBase64String((byte[])rd[4]),general=WithWeight(rd.IsDBNull(5)?"[]":rd.GetString(5),NullableDecimal(rd,13),NullableString(rd,14)),prices=Fields(6,"[]"),
                     promotions=Promotions(7),price=rd.IsDBNull(8)?(decimal?)null:rd.GetDecimal(8),
                     currency=rd.IsDBNull(9)?"Colón":rd.GetString(9),codes,
                     supplierId=rd.IsDBNull(11)?"":rd.GetString(11),supplierName=rd.IsDBNull(12)?"":rd.GetString(12)});
@@ -208,7 +208,7 @@ public static class CatalogApi
                 SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys,p.IncludesVAT,p.Version,
                     e.GeneralJson,e.CostsJson,e.PricesJson,
                     e.OtherJson,
-                    r.Amount,r.Currency,t.TaxRate
+                    r.Amount,r.Currency,t.TaxRate,p.Weight,p.WeightUnit
                 FROM dbo.POS365_Product p
                 LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId
                 LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
@@ -222,7 +222,7 @@ public static class CatalogApi
                 bool hasPhoto=other.ValueKind==JsonValueKind.Object && other.TryGetProperty("photo",out var photo) && photo.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined) && (photo.ValueKind!=JsonValueKind.String || !string.IsNullOrEmpty(photo.GetString()));
                 bool photoSuspended=other.ValueKind==JsonValueKind.Object && other.TryGetProperty("photoSuspended",out var suspended) && suspended.ValueKind==JsonValueKind.True;
                 items.Add(new {id=rd.GetGuid(0),code=rd.GetString(1),barcode=rd.GetString(2),name=rd.GetString(3),cabys=rd.GetString(4),includesVAT=rd.GetBoolean(5),
-                    version=Convert.ToBase64String((byte[])rd[6]),general=Fields(7),costs=Fields(8),prices=Fields(9),
+                    version=Convert.ToBase64String((byte[])rd[6]),general=WithWeight(rd.IsDBNull(7)?"[]":rd.GetString(7),NullableDecimal(rd,14),NullableString(rd,15)),costs=Fields(8),prices=Fields(9),
                     photoSuspended,hasPhoto,
                     price=rd.IsDBNull(11)?(decimal?)null:rd.GetDecimal(11),currency=rd.IsDBNull(12)?"":rd.GetString(12),tax=rd.IsDBNull(13)?(decimal?)null:rd.GetDecimal(13)});
             }
@@ -285,14 +285,15 @@ public static class CatalogApi
             var product=await Read(db,tx,id);
             if(product is null)return Results.NotFound(new {error="Artículo SQL no encontrado."});
             await using var cmd=Cmd(db,tx,"""
-                SELECT GeneralJson,CostsJson,PricesJson,OtherJson FROM dbo.POS365_ProductExtended WHERE ProductId=@id
+                SELECT e.GeneralJson,e.CostsJson,e.PricesJson,e.OtherJson,p.Weight,p.WeightUnit
+                FROM dbo.POS365_Product p LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId WHERE p.ProductId=@id
                 """,("@id",id));
             JsonElement? general=null,costs=null,prices=null,other=null;
             await using(var r=await cmd.ExecuteReaderAsync())
             {
-                if(await r.ReadAsync())
+                if(await r.ReadAsync()&&!r.IsDBNull(0))
                 {
-                    general=JsonSerializer.Deserialize<JsonElement>(r.GetString(0));
+                    general=WithWeight(r.GetString(0),NullableDecimal(r,4),NullableString(r,5));
                     costs=JsonSerializer.Deserialize<JsonElement>(r.GetString(1));
                     prices=JsonSerializer.Deserialize<JsonElement>(r.GetString(2));
                     other=JsonSerializer.Deserialize<JsonElement>(r.GetString(3));
@@ -360,6 +361,7 @@ public static class CatalogApi
             if(supplier=="Sin asignar")supplier="";
             if(supplierCode.Length>0&&supplier.Length==0)
                 throw new ArgumentException("Seleccioná un proveedor porque ingresaste un Código proveedor.");
+            var (weight,weightUnit)=WeightFromForm(GeneralValue("volumen"),GeneralValue("unidadVolumen"));
             await using var db=new SqlConnection(connectionString);
             await db.OpenAsync();
             await using var tx=(SqlTransaction)await db.BeginTransactionAsync();
@@ -381,6 +383,11 @@ public static class CatalogApi
                         " en el artículo "+rd.GetString(0)+" · "+rd.GetString(1)+".");
             }
             await Write(db,tx,p);
+            await using(var cmd=Cmd(db,tx,"UPDATE dbo.POS365_Product SET Weight=@weight,WeightUnit=@unit WHERE ProductId=@id",("@id",id),("@unit",weightUnit)))
+            {
+                var parameter=cmd.Parameters.Add("@weight",SqlDbType.Decimal);parameter.Precision=18;parameter.Scale=4;parameter.Value=(object?)weight??DBNull.Value;
+                await cmd.ExecuteNonQueryAsync();
+            }
             await using(var cmd=Cmd(db,tx,"""
                 UPDATE dbo.POS365_ProductExtended SET GeneralJson=@general,CostsJson=@costs,
                     PricesJson=@prices,OtherJson=@other,UpdatedAt=SYSUTCDATETIME()
@@ -477,6 +484,43 @@ public static class CatalogApi
             await tx.CommitAsync();return Results.Ok(new {imported=true,count=products.Count,hash});
         }));
     }
+    // Peso / Unidad (Especificaciones) live in POS365_Product.Weight / WeightUnit (schema 32). The screen keeps
+    // its old field names: volumen = the amount, unidadVolumen = g, kg, mg, l, ml, m3, und or hojas.
+    static readonly Dictionary<string,string> WeightUnitToDb=new(StringComparer.OrdinalIgnoreCase)
+        {["g"]="GR",["kg"]="KG",["mg"]="MG",["l"]="L",["ml"]="ML",["m3"]="M3",["und"]="UND",["hojas"]="HOJAS"};
+    static string WeightUnitToScreen(string? db)=>db is null?"":WeightUnitToDb.FirstOrDefault(x=>x.Value==db).Key??"";
+    static (decimal? Weight,string? Unit) WeightFromForm(string amount,string unit)
+    {
+        decimal? weight=null;
+        if(amount.Length>0)
+        {
+            if(!decimal.TryParse(amount,System.Globalization.NumberStyles.Number,System.Globalization.CultureInfo.InvariantCulture,out var w)||
+               w<0||w>99999999999999m||decimal.Round(w,4)!=w)
+                throw new ArgumentException("Peso inválido: use un número mayor o igual a 0 con hasta 4 decimales.");
+            weight=w;
+        }
+        string? dbUnit=null;
+        if(unit.Length>0&&!WeightUnitToDb.TryGetValue(unit,out dbUnit))throw new ArgumentException("Unidad de peso inválida.");
+        return (weight,dbUnit);
+    }
+    // The General fields as the screen reads them, with Peso / Unidad taken from their columns.
+    static JsonElement WithWeight(string generalJson,decimal? weight,string? unit)
+    {
+        var array=System.Text.Json.Nodes.JsonNode.Parse(generalJson) as System.Text.Json.Nodes.JsonArray;
+        if(array is null)return JsonSerializer.Deserialize<JsonElement>(generalJson);
+        void Set(string name,string value)
+        {
+            foreach(var entry in array)
+                if(entry is System.Text.Json.Nodes.JsonArray a&&a.Count>=3&&a[0] is System.Text.Json.Nodes.JsonValue v&&v.TryGetValue<string>(out var n)&&n==name)
+                { a[1]=System.Text.Json.Nodes.JsonValue.Create(value);return; }
+            if(value.Length>0)array.Add(new System.Text.Json.Nodes.JsonArray(System.Text.Json.Nodes.JsonValue.Create(name),System.Text.Json.Nodes.JsonValue.Create(value),null));
+        }
+        Set("volumen",weight is decimal w?w.ToString("0.####",System.Globalization.CultureInfo.InvariantCulture):"");
+        Set("unidadVolumen",WeightUnitToScreen(unit));
+        return JsonSerializer.Deserialize<JsonElement>(array.ToJsonString());
+    }
+    static decimal? NullableDecimal(SqlDataReader rd,int i)=>rd.IsDBNull(i)?null:rd.GetDecimal(i);
+    static string? NullableString(SqlDataReader rd,int i)=>rd.IsDBNull(i)?null:rd.GetString(i);
     static async Task Write(SqlConnection db,SqlTransaction tx,CatalogProduct p)
     {
         string sql=p.Version is null?"""

@@ -912,6 +912,10 @@ replace("config?.configured?'Se reemplazará la clave anterior de conexión. Los
  "config?.configured?'Se reemplazará la clave anterior de conexión y el programa de envío de esta PC dejará de funcionar hasta que el técnico ejecute Instalar-WhatsApp.ps1 -NuevaClave. Los documentos y el historial se conservan.'")
 replace("let pumping=false;const pump=async()=>{if(pumping||!navigator.onLine||window.parent===window)return;",
  "let pumping=false;const pump=async()=>{if(pumping||!navigator.onLine)return;")
+# Artículos -> Especificaciones: the amount is the Peso of the article (POS365_Product.Weight, schema 32) and the
+# unit is shown as it is written in the database (GR, KG, MG).
+replace('<legend>Especificaciones</legend><div class="grid"><label>Volumen<input type="number" name="volumen" min="0" step="any" placeholder="Cantidad"></label><label>Unidad<select name="unidadVolumen"><option value="">Seleccionar</option><optgroup label="Peso"><option value="kg">kg</option><option value="g">g</option><option value="mg">mg</option></optgroup>',
+ '<legend>Especificaciones</legend><div class="grid"><label>Peso<input type="number" name="volumen" min="0" step="any" placeholder="Cantidad"></label><label>Unidad<select name="unidadVolumen"><option value="">Seleccionar</option><optgroup label="Peso"><option value="kg">KG</option><option value="g">GR</option><option value="mg">MG</option></optgroup>')
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
