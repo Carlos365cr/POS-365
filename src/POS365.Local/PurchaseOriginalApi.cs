@@ -5,7 +5,7 @@ using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using Microsoft.Data.SqlClient;
 
-// Compras with the screen of version 1.97 (schema 34), part 1: new purchases.
+// Compras with the screen of version 1.97 (schemas 34 and 35): purchases, returns (D-00001), Modificación and Exclusión.
 // GET /products gives the articles in the shape that screen reads (codes, CABYS, Precio 1, costs, units per box,
 // stock by warehouse), searched in SQL instead of a catalog kept in the browser. POST saves the document the screen
 // builds: the server checks the supplier, the lines and their amounts, gives the consecutive (C-00001), posts the
@@ -78,32 +78,49 @@ internal static partial class PurchaseOriginalApi
     {
         var (d,_,_,_)=await WhatsappApi.PurchaseDocument(db,null,id,ct);
         if(d is null)return null;
-        await using var cmd=Cmd(db,null,"SELECT CreatedAt,PaymentType,CreditDays FROM dbo.POS365_Purchase WHERE PurchaseId=@id",("@id",id));
+        await using var cmd=Cmd(db,null,"SELECT CreatedAt,PaymentType,CreditDays,Status,AnnulledAt FROM dbo.POS365_Purchase WHERE PurchaseId=@id",("@id",id));
         await using var rd=await cmd.ExecuteReaderAsync(ct);
         if(await rd.ReadAsync(ct))
         {
             d["date"]=Iso(rd.GetDateTime(0));
             d["credit"]=rd.GetString(1)=="Credit"?rd.GetInt32(2)+" días":"Contado";
+            d["status"]=rd.GetString(3);
+            if(!rd.IsDBNull(4))d["annulledAt"]=Iso(rd.GetDateTime(4));
         }
         d["documentKind"]="purchase";d["sequence"]=Str(d["invoice"]);d["receivedDate"]=d["invoiceDate"]?.DeepClone();d["currency"]=Str(d["currency"])=="USD"?"Dólar":"Colón";
-        d["comment"]="Ingresada desde Cargas XML";d["status"]="active";
+        d["comment"]="Ingresada desde Cargas XML";
         return d;
     }
+    static string Version(JsonObject d)=>Str(d["modifiedAt"]) is {Length:>0} m?m:Str(d["date"]);
     internal static async Task<(JsonObject Document,string Version)?> Saved(SqlConnection db,Guid id,CancellationToken ct)
     {
-        await using var cmd=Cmd(db,null,"SELECT Payload FROM dbo.POS365_PurchaseRecord WHERE PurchaseId=@id",("@id",id));
+        await using var cmd=Cmd(db,null,"SELECT Payload FROM dbo.POS365_PurchaseRecord WHERE PurchaseId=@id UNION ALL SELECT Payload FROM dbo.POS365_PurchaseReturn WHERE ReturnId=@id",("@id",id));
         if(await cmd.ExecuteScalarAsync(ct) is not string payload||JsonNode.Parse(payload) is not JsonObject d)return null;
-        return (d,Str(d["modifiedAt"]) is {Length:>0} m?m:Str(d["date"]));
+        return (d,Version(d));
     }
 
     internal static void Map(WebApplication app,string cs)
     {
         var group=app.MapGroup("/api/purchases/original").RequireAuthorization(p=>p.RequireRole("Admin"));
-        group.MapGet("/products",async(string? code,string? q,CancellationToken ct)=>{
-            code=code?.Trim()??"";q=q?.Trim()??"";
-            if(code.Length>100||q.Length>100)return Results.BadRequest(new{error="Búsqueda demasiado larga."});
+        group.MapGet("/products",async(string? code,string? q,string? ids,CancellationToken ct)=>{
+            code=code?.Trim()??"";q=q?.Trim()??"";ids=ids?.Trim()??"";
+            if(code.Length>100||q.Length>100||ids.Length>40_000)return Results.BadRequest(new{error="Búsqueda demasiado larga."});
+            await using var db=new SqlConnection(cs);
+            // The articles of a saved purchase, by their SQL id, when it is opened for Modificación.
+            if(ids.Length>0)
+            {
+                var list=new List<Guid>();
+                foreach(var part in ids.Split(',',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries))
+                    if(Guid.TryParse(part,out var g)&&!list.Contains(g))list.Add(g);
+                if(list.Count is 0 or >1000)return Results.BadRequest(new{error="Artículos inválidos."});
+                await db.OpenAsync(ct);
+                var found=new List<JsonObject>();
+                foreach(var chunk in list.Chunk(100))
+                    found.AddRange(await Products(db,"WHERE p.ProductId IN("+string.Join(",",chunk.Select((_,i)=>"@g"+i))+")",chunk.Select((g,i)=>("@g"+i,(object?)g)).ToArray(),ct));
+                return Results.Ok(new{items=found});
+            }
             if(code.Length==0&&q.Length==0)return Results.Ok(new{items=System.Array.Empty<object>()});
-            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            await db.OpenAsync(ct);
             const string exact="""
                 (p.Code=@v OR p.Barcode=@v OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier=@v)
                  OR EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'referencia' AND f.FieldValue=@v))
@@ -116,9 +133,15 @@ internal static partial class PurchaseOriginalApi
         group.MapGet("",async(CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
             var rows=new List<(Guid Id,string? Payload)>();
-            await using(var cmd=Cmd(db,null,"SELECT TOP(2000) p.PurchaseId,r.Payload FROM dbo.POS365_Purchase p LEFT JOIN dbo.POS365_PurchaseRecord r ON r.PurchaseId=p.PurchaseId ORDER BY p.CreatedAt"))
+            await using(var cmd=Cmd(db,null,"""
+                SELECT TOP(2000) Id,Payload FROM (
+                  SELECT p.PurchaseId Id,r.Payload,p.CreatedAt FROM dbo.POS365_Purchase p LEFT JOIN dbo.POS365_PurchaseRecord r ON r.PurchaseId=p.PurchaseId
+                  UNION ALL SELECT ReturnId,Payload,CreatedAt FROM dbo.POS365_PurchaseReturn) x
+                ORDER BY CreatedAt DESC
+                """))
             await using(var rd=await cmd.ExecuteReaderAsync(ct))
                 while(await rd.ReadAsync(ct))rows.Add((rd.GetGuid(0),rd.IsDBNull(1)?null:rd.GetString(1)));
+            rows.Reverse();
             var records=new JsonArray();
             foreach(var (id,payload) in rows)
             {
@@ -132,42 +155,42 @@ internal static partial class PurchaseOriginalApi
             JsonObject? record;
             try{record=await JsonNode.ParseAsync(ctx.Request.Body,cancellationToken:ct) as JsonObject;}catch(JsonException){record=null;}
             if(record is null)return Results.BadRequest(new{error="Compra inválida."});
-            try{return Results.Ok(new{record=await Save(cs,record,ctx,ct)});}
-            catch(ArgumentException ex){return Results.BadRequest(new{error=ex.Message});}
-            catch(SqlException ex) when(ex.Number is 2601 or 2627){return Results.Conflict(new{error="Factura ya existe para este proveedor. Revise Compras registradas."});}
-            catch(SqlException ex){app.Logger.LogError(ex,"Error SQL guardando compra");return Results.Json(new{error="No se pudo confirmar la compra en SQL Server. No se guardó nada."},statusCode:500);}
+            return await Guard(app,async()=>{
+                await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+                await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
+                var saved=await Save(db,tx,record,ctx,ct);
+                await tx.CommitAsync(ct);
+                return Results.Ok(new{record=saved});
+            });
+        });
+        // Exclusión: annuls a purchase or a return; it stays in Consulta with a red X.
+        group.MapPost("/annul",async(AnnulRequest req,HttpContext ctx,CancellationToken ct)=>{
+            if(!Guid.TryParse(req.Id,out var id))return Results.BadRequest(new{error="Documento inválido."});
+            return await Guard(app,async()=>{
+                await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+                JsonObject? saved;
+                await using(var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct))
+                {
+                    saved=await Annul(db,tx,id,req.Version??"",ctx,ct);
+                    await tx.CommitAsync(ct);
+                }
+                saved??=await Built(db,id,ct);
+                return Results.Ok(new{record=saved});
+            });
         });
     }
-
-    static async Task<JsonObject> Save(string cs,JsonObject record,HttpContext ctx,CancellationToken ct)
+    internal sealed record AnnulRequest(string? Id,string? Version);
+    static async Task<IResult> Guard(WebApplication app,Func<Task<IResult>> fn)
     {
-        await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-        await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
-        var saved=await Save(db,tx,record,ctx,ct);
-        await tx.CommitAsync(ct);
-        return saved;
+        try{return await fn();}
+        catch(ArgumentException ex){return Results.BadRequest(new{error=ex.Message});}
+        catch(SqlException ex) when(ex.Number is 2601 or 2627){return Results.Conflict(new{error="Factura ya existe para este proveedor. Revise Compras registradas."});}
+        catch(SqlException ex){app.Logger.LogError(ex,"Error SQL en Compras");return Results.Json(new{error="No se pudo confirmar en SQL Server. No se guardó nada."},statusCode:500);}
     }
-    internal static async Task<JsonObject> Save(SqlConnection db,SqlTransaction tx,JsonObject record,HttpContext ctx,CancellationToken ct)
-    {
-        // Part 1 covers new purchases typed or searched on the screen.
-        if(Str(record["documentKind"])!="purchase")throw new ArgumentException("Las devoluciones llegan en la parte 2. No se guardó nada.");
-        if(record["xmlDocument"] is not null)throw new ArgumentException("Por ahora las compras con XML se ingresan desde Cargas XML → Ingresar compras. No se guardó nada.");
-        if(record["orderSequence"] is JsonNode order&&order.GetValueKind()!=JsonValueKind.Null)throw new ArgumentException("Las órdenes de compra llegan en la parte 2. No se guardó nada.");
-        if(record["changeHistory"] is not null||record["modifiedAt"] is not null)throw new ArgumentException("La modificación de compras llega en la parte 2. No se guardó nada.");
-        var invoice=Str(record["invoice"]).Trim();
-        if(invoice.Length is 0 or >100)throw new ArgumentException("Revise el número de factura (máximo 100 caracteres).");
-        var invoiceDate=Str(record["invoiceDate"]);var received=Str(record["receivedDate"]);
-        foreach(var day in new[]{invoiceDate,received})
-            if(!Day().IsMatch(day)||!DateOnly.TryParseExact(day,"yyyy-MM-dd",out _))throw new ArgumentException("Completá Fecha de factura y Fecha recibido.");
-        var warehouse=Str(record["warehouse"]).Trim();
-        if(warehouse.Length is 0 or >100)throw new ArgumentException("Seleccione la bodega.");
-        if(Str(record["currency"])!="Colón")throw new ArgumentException("El procesamiento está habilitado en colones.");
-        if(!Credits.TryGetValue(Str(record["credit"]),out var days))throw new ArgumentException("Seleccione el tipo de crédito.");
-        if(Str(record["comment"]).Length>300)throw new ArgumentException("El comentario supera 300 caracteres.");
-        var supplierId=Str((record["supplier"] as JsonObject)?["id"]);
-        if(record["lines"] is not JsonArray lines||lines.Count is 0 or >1000)throw new ArgumentException("Agregá al menos un artículo con cantidad y costo.");
 
-        // The supplier must be an active supplier saved in Contactos.
+    // ---- Checks shared by purchases and returns ----
+    static async Task<(JsonObject Supplier,string Key)> Supplier(SqlConnection db,SqlTransaction tx,string supplierId,CancellationToken ct)
+    {
         JsonObject supplier;
         await using(var read=Cmd(db,tx,"SELECT Code,Name,Cedula,RecordJson FROM dbo.POS365_Contact WHERE ContactId=@id AND IsSupplier=1 AND IsActive=1 AND Status='saved'",("@id",supplierId)))
         await using(var rd=await read.ExecuteReaderAsync(ct))
@@ -178,10 +201,15 @@ internal static partial class PurchaseOriginalApi
                 foreach(var f in fields)if(f is JsonArray field&&field.Count>1&&Str(field[0])=="correo"){email=Str(field[1]);break;}
             supplier=new JsonObject{["id"]=supplierId,["cedula"]=rd.GetString(2),["code"]=rd.GetString(0),["name"]=rd.GetString(1),["email"]=email};
         }
-        var supplierKey=Regex.Replace(Str(supplier["cedula"]),@"[\s-]","") is {Length:>0} cedula?cedula:supplierId;
-        if(supplierKey.Length>50)throw new ArgumentException("La cédula del proveedor es demasiado larga.");
-
-        // Each line: its article in SQL and amounts that add up the way the screen calculates them.
+        var key=Regex.Replace(Str(supplier["cedula"]),@"[\s-]","") is {Length:>0} cedula?cedula:supplierId;
+        if(key.Length>50)throw new ArgumentException("La cédula del proveedor es demasiado larga.");
+        return (supplier,key);
+    }
+    // Each line: its article in SQL and amounts that add up the way the screen calculates them. A return brings
+    // negative quantities and amounts (direction -1); they are checked and kept here as positive values.
+    static async Task<(PurchasePosting.Item[] Items,long Total)> Lines(SqlConnection db,SqlTransaction tx,JsonObject record,int direction,CancellationToken ct)
+    {
+        if(record["lines"] is not JsonArray lines||lines.Count is 0 or >1000)throw new ArgumentException("Agregá al menos un artículo con cantidad y costo.");
         var items=new List<PurchasePosting.Item>();long subtotal=0,discount=0,charges=0,vat=0,total=0;var number=0;
         foreach(var node in lines)
         {
@@ -190,9 +218,10 @@ internal static partial class PurchaseOriginalApi
             if(!Guid.TryParse(Str(line["lotProductKey"]),out var product))throw new ArgumentException("Línea "+number+": el código no corresponde a un artículo de SQL.");
             await using(var exists=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_Product WHERE ProductId=@id",("@id",product)))
                 if((int)(await exists.ExecuteScalarAsync(ct))! == 0)throw new ArgumentException("Línea "+number+": el artículo ya no existe en SQL.");
-            var qty=Number(line["quantity"]);var cost=Number(line["cost"]);var d1=Number(line["discount1"])??0;var d2=Number(line["discount2"])??0;var rate=Number(line["vatRate"]);
-            if(qty is not > 0||qty>1_000_000_000||cost is not >= 0||d1 is < 0 or > 100||d2 is < 0 or > 100||rate is not (>= 0 and <= 1))throw new ArgumentException("Línea "+number+": revisá cantidad, costo, descuentos y tarifa de IVA.");
-            long s=Cents(line["subtotalCents"],"subtotal"),dc=Cents(line["discountCents"],"de descuento"),oc=Cents(line["otherChargesCents"],"de otros cargos"),tax=Cents(line["vatCents"],"de IVA"),t=Cents(line["totalCents"],"total");
+            var qty=Number(line["quantity"])*direction;var cost=Number(line["cost"]);var d1=Number(line["discount1"])??0;var d2=Number(line["discount2"])??0;var rate=Number(line["vatRate"]);
+            if(qty is not > 0||qty>1_000_000_000||cost is not >= 0||d1 is < 0 or > 100||d2 is < 0 or > 100||rate is not (>= 0 and <= 1))
+                throw new ArgumentException("Línea "+number+": revisá cantidad"+(direction<0?" (negativa para devolver)":"")+", costo, descuentos y tarifa de IVA.");
+            long s=direction*Cents(line["subtotalCents"],"subtotal"),dc=direction*Cents(line["discountCents"],"de descuento"),oc=direction*Cents(line["otherChargesCents"],"de otros cargos"),tax=direction*Cents(line["vatCents"],"de IVA"),t=direction*Cents(line["totalCents"],"total");
             // Same formula as calculatePurchaseLine; one cent of margin for the browser's rounding.
             var es=Math.Round((decimal)qty!.Value*(decimal)cost!.Value*100m,MidpointRounding.AwayFromZero);
             var e1=Math.Round(s*(decimal)d1/100m,MidpointRounding.AwayFromZero);var e2=Math.Round((s-e1)*(decimal)d2/100m,MidpointRounding.AwayFromZero);
@@ -204,30 +233,243 @@ internal static partial class PurchaseOriginalApi
             items.Add(new(number,product,q,1,q,s/100m,dc/100m,(s-dc+oc)/100m,tax/100m,t/100m,lot));
             subtotal+=s;discount+=dc;charges+=oc;vat+=tax;total+=t;
         }
-        if(Cents(record["totalCents"],"total de la compra")!=total||Cents(record["subtotalCents"],"subtotal")!=subtotal||Cents(record["discountCents"],"de descuento")!=discount
-           ||Cents(record["otherChargesCents"],"de otros cargos")!=charges||Cents(record["vatCents"],"de IVA")!=vat)
-            throw new ArgumentException("Los totales de la compra no coinciden con sus líneas.");
-
-        // Consecutive of the screen, given here so two people never get the same one.
-        int next=1;
-        await using(var seq=Cmd(db,tx,"SELECT [Sequence] FROM dbo.POS365_PurchaseRecord WITH(UPDLOCK,HOLDLOCK) WHERE Kind='purchase'"))
+        if(direction*Cents(record["totalCents"],"total del documento")!=total||direction*Cents(record["subtotalCents"],"subtotal")!=subtotal||direction*Cents(record["discountCents"],"de descuento")!=discount
+           ||direction*Cents(record["otherChargesCents"],"de otros cargos")!=charges||direction*Cents(record["vatCents"],"de IVA")!=vat)
+            throw new ArgumentException("Los totales del documento no coinciden con sus líneas.");
+        return (items.ToArray(),total);
+    }
+    static async Task<string> NextSequence(SqlConnection db,SqlTransaction tx,bool returning,CancellationToken ct)
+    {
+        int next=1;var prefix=returning?"D-":"C-";
+        await using(var seq=Cmd(db,tx,returning?"SELECT [Sequence] FROM dbo.POS365_PurchaseReturn WITH(UPDLOCK,HOLDLOCK)":"SELECT [Sequence] FROM dbo.POS365_PurchaseRecord WITH(UPDLOCK,HOLDLOCK) WHERE Kind='purchase'"))
         await using(var rd=await seq.ExecuteReaderAsync(ct))
-            while(await rd.ReadAsync(ct))if(int.TryParse(rd.GetString(0).Replace("C-",""),out var n)&&n>=next)next=n+1;
+            while(await rd.ReadAsync(ct))if(int.TryParse(rd.GetString(0).Replace(prefix,""),out var n)&&n>=next)next=n+1;
         if(next>999_999_999)throw new ArgumentException("Se agotaron los consecutivos.");
-        var sequence="C-"+next.ToString("D5",CultureInfo.InvariantCulture);
+        return prefix+next.ToString("D5",CultureInfo.InvariantCulture);
+    }
+    static async Task NoActivePayments(SqlConnection db,SqlTransaction tx,Guid id,CancellationToken ct)
+    {
+        await using var cmd=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_CxpPaymentAllocation a JOIN dbo.POS365_CxpPayment p ON p.PaymentId=a.PaymentId WHERE a.PurchaseId=@id AND p.Status='active'",("@id",id));
+        if((int)(await cmd.ExecuteScalarAsync(ct))!>0)throw new ArgumentException("La compra tiene abonos o pagos activos en Cuentas por pagar.");
+    }
 
+    // ---- Replacement cost when a purchase is annulled or modified ----
+    sealed record Movement(Guid Product,string Warehouse,decimal Qty,bool Known,decimal? Net,decimal? Taxed);
+    static async Task<List<Movement>> Movements(SqlConnection db,SqlTransaction tx,Guid id,CancellationToken ct)
+    {
+        var list=new List<Movement>();
+        await using var cmd=Cmd(db,tx,"SELECT ProductId,Warehouse,Quantity,PreviousKnown,PreviousNetCostCRC,PreviousTaxedCostCRC FROM dbo.POS365_PurchaseStockMovement WHERE PurchaseId=@id ORDER BY ProductId",("@id",id));
+        await using var rd=await cmd.ExecuteReaderAsync(ct);
+        while(await rd.ReadAsync(ct))list.Add(new(rd.GetGuid(0),rd.GetString(1),rd.GetDecimal(2),!rd.IsDBNull(3)&&rd.GetBoolean(3),rd.IsDBNull(4)?null:rd.GetDecimal(4),rd.IsDBNull(5)?null:rd.GetDecimal(5)));
+        return list;
+    }
+    // True when an active purchase entered after this one already set the article's cost.
+    static async Task<bool> Later(SqlConnection db,SqlTransaction tx,Guid product,Guid id,DateTime created,CancellationToken ct)
+    {
+        await using var cmd=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_PurchaseStockMovement m JOIN dbo.POS365_Purchase p ON p.PurchaseId=m.PurchaseId WHERE m.ProductId=@product AND p.Status='active' AND p.PurchaseId<>@id AND p.CreatedAt>@created",("@product",product),("@id",id),("@created",created));
+        return (int)(await cmd.ExecuteScalarAsync(ct))!>0;
+    }
+    // The cost to put back when this purchase stops counting for the article: the one of the latest earlier active
+    // purchase, or else the cost it had before this purchase; untouched when a later purchase set it.
+    static async Task<PurchasePosting.CostChange> Restore(SqlConnection db,SqlTransaction tx,Movement m,Guid id,DateTime created,CancellationToken ct)
+    {
+        if(await Later(db,tx,m.Product,id,created,ct))return new(false,null,null);
+        await using(var cmd=Cmd(db,tx,"SELECT TOP(1) m.NetCostCRC,m.TaxedCostCRC FROM dbo.POS365_PurchaseStockMovement m JOIN dbo.POS365_Purchase p ON p.PurchaseId=m.PurchaseId WHERE m.ProductId=@product AND p.Status='active' AND p.PurchaseId<>@id AND p.CreatedAt<=@created ORDER BY p.CreatedAt DESC",("@product",m.Product),("@id",id),("@created",created)))
+        await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            if(await rd.ReadAsync(ct))return new(true,rd.GetDecimal(0),rd.GetDecimal(1));
+        return m.Known?new(true,m.Net,m.Taxed):new(false,null,null);
+    }
+
+    // ---- Saving ----
+    internal static async Task<JsonObject> Save(SqlConnection db,SqlTransaction tx,JsonObject record,HttpContext ctx,CancellationToken ct)
+    {
+        var kind=Str(record["documentKind"]);
+        if(kind is not ("purchase" or "return"))throw new ArgumentException("Tipo de documento inválido.");
+        var returning=kind=="return";
+        if(record["xmlDocument"] is not null)throw new ArgumentException("Por ahora las compras con XML se ingresan desde Cargas XML → Ingresar compras. No se guardó nada.");
+        if(record["orderSequence"] is JsonNode order&&order.GetValueKind()!=JsonValueKind.Null)throw new ArgumentException("Las órdenes de compra llegan en la siguiente entrega. No se guardó nada.");
+        var editing=record["modifiedAt"] is not null||record["changeHistory"] is not null;
+        var baseVersion=Str(record["sqlBase"]);record.Remove("sqlBase");
+        var invoice=Str(record["invoice"]).Trim();
+        if(invoice.Length is 0 or >100)throw new ArgumentException("Revise el número de factura (máximo 100 caracteres).");
+        var invoiceDate=Str(record["invoiceDate"]);var received=Str(record["receivedDate"]);
+        foreach(var day in new[]{invoiceDate,received})
+            if(!Day().IsMatch(day)||!DateOnly.TryParseExact(day,"yyyy-MM-dd",out _))throw new ArgumentException("Completá Fecha de factura y Fecha recibido.");
+        var warehouse=Str(record["warehouse"]).Trim();
+        if(warehouse.Length is 0 or >100)throw new ArgumentException("Seleccione la bodega.");
+        if(Str(record["currency"])!="Colón")throw new ArgumentException("El procesamiento está habilitado en colones.");
+        if(!Credits.TryGetValue(Str(record["credit"]),out var days))throw new ArgumentException("Seleccione el tipo de crédito.");
+        if(Str(record["comment"]).Length>300)throw new ArgumentException("El comentario supera 300 caracteres.");
+        var (supplier,supplierKey)=await Supplier(db,tx,Str((record["supplier"] as JsonObject)?["id"]),ct);
+        var (items,total)=await Lines(db,tx,record,returning?-1:1,ct);
+        var supplierName=Str(supplier["name"]) is {Length:>250} longName?longName[..250]:Str(supplier["name"]);
         var issued=new DateTimeOffset(DateOnly.ParseExact(invoiceDate,"yyyy-MM-dd").ToDateTime(TimeOnly.MinValue),TimeSpan.FromHours(-6));
-        var h=new PurchasePosting.Header(null,supplierKey,Str(supplier["name"]) is {Length:>250} name?name[..250]:Str(supplier["name"]),invoice,issued,"CRC",1,days==0?"Cash":"Credit",days,warehouse,0,total/100m);
-        var id=await PurchasePosting.Post(db,tx,h,items.ToArray(),ctx,ct);
-        DateTime created;
-        await using(var read=Cmd(db,tx,"SELECT CreatedAt FROM dbo.POS365_Purchase WHERE PurchaseId=@id",("@id",id)))created=(DateTime)(await read.ExecuteScalarAsync(ct))!;
-        record["id"]=id.ToString();record["sequence"]=sequence;record["date"]=Iso(created);
-        record["systemDate"]=created.AddHours(-6).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+        var h=new PurchasePosting.Header(null,supplierKey,supplierName,invoice,issued,"CRC",1,days==0?"Cash":"Credit",days,warehouse,0,total/100m);
+        var user=ctx.User.Identity?.Name??"";
         record["supplier"]=supplier;record["invoice"]=invoice;record["status"]="active";record["inventoryPostingVersion"]=1;
-        record.Remove("articleEffects");
+        record.Remove("articleEffects");record.Remove("annulledAt");
+
+        if(editing)
+        {
+            if(!Guid.TryParse(Str(record["id"]),out var id))throw new ArgumentException("Volvé a seleccionar el documento.");
+            var (stored,created)=await Stored(db,tx,id,returning,ct);
+            if(Version(stored)!=baseVersion)throw new ArgumentException("Este documento cambió mientras lo editabas. Volvé a seleccionarlo.");
+            var now=DateTime.UtcNow;
+            var before=(JsonObject)stored.DeepClone();before.Remove("changeHistory");before.Remove("xmlDocument");
+            var history=stored["changeHistory"] is JsonArray old?(JsonArray)old.DeepClone():new JsonArray();
+            history.Add(new JsonObject{["modifiedAt"]=Iso(now),["before"]=before});
+            foreach(var key in new[]{"id","sequence","date","systemDate"})record[key]=stored[key]?.DeepClone();
+            record["modifiedAt"]=Iso(now);record["changeHistory"]=history;
+            if(returning)await ModifyReturn(db,tx,id,h,items,record,now,ct);
+            else await ModifyPurchase(db,tx,id,created,h,items,record,ctx,ct);
+            return record;
+        }
+        var sequence=await NextSequence(db,tx,returning,ct);
+        if(returning)
+        {
+            var id=Guid.NewGuid();var created=DateTime.UtcNow;
+            Stamp(record,id,sequence,created);
+            await using(var save=Cmd(db,tx,"INSERT dbo.POS365_PurchaseReturn(ReturnId,[Sequence],SupplierId,Reference,Warehouse,Total,Payload,CreatedAt,CreatedBy) VALUES(@id,@sequence,@supplier,@reference,@warehouse,@total,@payload,@created,@user)",
+                ("@id",id),("@sequence",sequence),("@supplier",supplierKey),("@reference",invoice),("@warehouse",warehouse),("@total",total/100m),("@payload",record.ToJsonString()),("@created",created),("@user",user)))
+                await save.ExecuteNonQueryAsync(ct);
+            await TakeOut(db,tx,id,warehouse,items,ct);
+            return record;
+        }
+        var purchase=await PurchasePosting.Post(db,tx,h,items,ctx,ct);
+        DateTime at;
+        await using(var read=Cmd(db,tx,"SELECT CreatedAt FROM dbo.POS365_Purchase WHERE PurchaseId=@id",("@id",purchase)))at=(DateTime)(await read.ExecuteScalarAsync(ct))!;
+        Stamp(record,purchase,sequence,at);
         await using(var save=Cmd(db,tx,"INSERT dbo.POS365_PurchaseRecord(PurchaseId,Kind,[Sequence],Payload,CreatedBy) VALUES(@id,'purchase',@sequence,@payload,@user)",
-            ("@id",id),("@sequence",sequence),("@payload",record.ToJsonString()),("@user",ctx.User.Identity?.Name??"")))
+            ("@id",purchase),("@sequence",sequence),("@payload",record.ToJsonString()),("@user",user)))
             await save.ExecuteNonQueryAsync(ct);
         return record;
+    }
+    static void Stamp(JsonObject record,Guid id,string sequence,DateTime created)
+    {
+        record["id"]=id.ToString();record["sequence"]=sequence;record["date"]=Iso(created);
+        record["systemDate"]=created.AddHours(-6).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+    }
+    // The saved document, locked, for Modificación.
+    static async Task<(JsonObject Document,DateTime Created)> Stored(SqlConnection db,SqlTransaction tx,Guid id,bool returning,CancellationToken ct)
+    {
+        string? payload=null,status=null;DateTime created=default;var exists=false;
+        await using(var cmd=Cmd(db,tx,returning
+            ?"SELECT r.Payload,r.Status,r.CreatedAt FROM dbo.POS365_PurchaseReturn r WITH(UPDLOCK,HOLDLOCK) WHERE r.ReturnId=@id"
+            :"SELECT r.Payload,p.Status,p.CreatedAt FROM dbo.POS365_Purchase p WITH(UPDLOCK,HOLDLOCK) LEFT JOIN dbo.POS365_PurchaseRecord r ON r.PurchaseId=p.PurchaseId WHERE p.PurchaseId=@id",("@id",id)))
+        await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            if(await rd.ReadAsync(ct)){exists=true;payload=rd.IsDBNull(0)?null:rd.GetString(0);status=rd.GetString(1);created=rd.GetDateTime(2);}
+        if(!exists)throw new ArgumentException("El documento ya no existe. Volvé a seleccionarlo.");
+        if(payload is null)throw new ArgumentException("Las compras ingresadas desde Cargas XML todavía no se modifican en esta pantalla.");
+        if(status=="annulled")throw new ArgumentException("Este documento está anulado y se conserva para consulta.");
+        if(!returning)await NoActivePayments(db,tx,id,ct);
+        return ((JsonObject)JsonNode.Parse(payload)!,created);
+    }
+    // A return takes the quantities out of the warehouse; costs do not change.
+    static async Task TakeOut(SqlConnection db,SqlTransaction tx,Guid id,string warehouse,PurchasePosting.Item[] items,CancellationToken ct)
+    {
+        foreach(var (product,qty,_,_) in PurchasePosting.Groups(items,1))
+        {
+            await PurchasePosting.UpdateStock(db,tx,product,warehouse,-qty,new(false,null,null),ct);
+            await using var add=Cmd(db,tx,"INSERT dbo.POS365_PurchaseReturnStock(ReturnId,ProductId,Warehouse,Quantity) VALUES(@id,@product,@warehouse,@qty)",("@id",id),("@product",product),("@warehouse",warehouse),("@qty",qty));
+            await add.ExecuteNonQueryAsync(ct);
+        }
+    }
+    static async Task PutBackReturn(SqlConnection db,SqlTransaction tx,Guid id,CancellationToken ct)
+    {
+        var rows=new List<(Guid,string,decimal)>();
+        await using(var cmd=Cmd(db,tx,"SELECT ProductId,Warehouse,Quantity FROM dbo.POS365_PurchaseReturnStock WHERE ReturnId=@id ORDER BY ProductId",("@id",id)))
+        await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            while(await rd.ReadAsync(ct))rows.Add((rd.GetGuid(0),rd.GetString(1),rd.GetDecimal(2)));
+        foreach(var (product,warehouse,qty) in rows)await PurchasePosting.UpdateStock(db,tx,product,warehouse,qty,new(false,null,null),ct);
+        await using var del=Cmd(db,tx,"DELETE dbo.POS365_PurchaseReturnStock WHERE ReturnId=@id",("@id",id));
+        await del.ExecuteNonQueryAsync(ct);
+    }
+    static async Task ModifyReturn(SqlConnection db,SqlTransaction tx,Guid id,PurchasePosting.Header h,PurchasePosting.Item[] items,JsonObject record,DateTime now,CancellationToken ct)
+    {
+        await PutBackReturn(db,tx,id,ct);
+        await using(var upd=Cmd(db,tx,"UPDATE dbo.POS365_PurchaseReturn SET SupplierId=@supplier,Reference=@reference,Warehouse=@warehouse,Total=@total,Payload=@payload,ModifiedAt=@now WHERE ReturnId=@id",
+            ("@id",id),("@supplier",h.SupplierId),("@reference",h.Reference),("@warehouse",h.Warehouse),("@total",h.Total),("@payload",record.ToJsonString()),("@now",now)))
+            await upd.ExecuteNonQueryAsync(ct);
+        await TakeOut(db,tx,id,h.Warehouse,items,ct);
+    }
+    // Modificación: the old lines leave the stock, the new ones enter it, and the cost follows the 1.97 rules
+    // (a later purchase keeps the cost it set; an article taken out of the purchase gets its earlier cost back).
+    static async Task ModifyPurchase(SqlConnection db,SqlTransaction tx,Guid id,DateTime created,PurchasePosting.Header h,PurchasePosting.Item[] items,JsonObject record,HttpContext ctx,CancellationToken ct)
+    {
+        var old=await Movements(db,tx,id,ct);
+        foreach(var m in old)await PurchasePosting.UpdateStock(db,tx,m.Product,m.Warehouse,-m.Qty,new(false,null,null),ct);
+        await using(var del=Cmd(db,tx,"DELETE dbo.POS365_PurchaseStockMovement WHERE PurchaseId=@id; DELETE dbo.POS365_PurchaseLine WHERE PurchaseId=@id;",("@id",id)))
+            await del.ExecuteNonQueryAsync(ct);
+        await using(var upd=Cmd(db,tx,"""
+            UPDATE dbo.POS365_PurchaseSupplier SET SupplierName=@name WHERE SupplierId=@supplier; IF @@ROWCOUNT=0 INSERT dbo.POS365_PurchaseSupplier(SupplierId,SupplierName) VALUES(@supplier,@name);
+            UPDATE dbo.POS365_Purchase SET SupplierId=@supplier,SupplierName=@name,Reference=@reference,IssuedAt=@date,PaymentType=@payment,Total=@total,Warehouse=@warehouse,CreditDays=@days WHERE PurchaseId=@id;
+            IF @payment=N'Credit'
+             BEGIN
+              UPDATE dbo.POS365_PurchasePayable SET SupplierId=@supplier,OriginalAmount=@total,Balance=@total,DueDate=@due WHERE PurchaseId=@id;
+              IF @@ROWCOUNT=0 INSERT dbo.POS365_PurchasePayable(PurchaseId,SupplierId,Currency,OriginalAmount,Balance,DueDate) VALUES(@id,@supplier,'CRC',@total,@total,@due);
+             END
+            ELSE
+             BEGIN
+              DELETE dbo.POS365_PurchasePayable WHERE PurchaseId=@id AND NOT EXISTS(SELECT 1 FROM dbo.POS365_CxpPaymentAllocation WHERE PurchaseId=@id);
+              UPDATE dbo.POS365_PurchasePayable SET OriginalAmount=0,Balance=0 WHERE PurchaseId=@id;
+             END
+            UPDATE dbo.POS365_PurchaseRecord SET Payload=@payload WHERE PurchaseId=@id;
+            """,("@id",id),("@supplier",h.SupplierId),("@name",h.SupplierName),("@reference",h.Reference),("@date",h.Date),("@payment",h.Payment),("@total",h.Total),
+            ("@warehouse",h.Warehouse),("@days",h.Days),("@due",h.Date.Date.AddDays(h.Days)),("@payload",record.ToJsonString())))
+            await upd.ExecuteNonQueryAsync(ct);
+        await PurchasePosting.InsertLines(db,tx,id,items,ct);
+        var kept=new HashSet<Guid>();
+        foreach(var (product,qty,net,taxed) in PurchasePosting.Groups(items,1))
+        {
+            kept.Add(product);
+            var later=await Later(db,tx,product,id,created,ct);
+            var previous=await PurchasePosting.UpdateStock(db,tx,product,h.Warehouse,qty,new(!later,net,taxed),ct);
+            var before=old.FirstOrDefault(m=>m.Product==product);
+            await PurchasePosting.InsertMovement(db,tx,id,product,h.Warehouse,qty,net,taxed,before is null?previous:before.Known?(before.Net,before.Taxed):null,ct);
+        }
+        foreach(var m in old.Where(m=>!kept.Contains(m.Product)))
+        {
+            var cost=await Restore(db,tx,m,id,created,ct);
+            if(cost.Apply)await PurchasePosting.UpdateStock(db,tx,m.Product,m.Warehouse,0,cost,ct);
+        }
+        await WhatsappApi.EnqueuePurchase(ctx.RequestServices.GetRequiredService<ILoggerFactory>().CreateLogger("WhatsApp"),db,tx,id,ct);
+    }
+    // Exclusión: the stock goes back, the cost returns to the one before (unless a later purchase set it) and the
+    // CXP balance closes. Purchases with active payments in Cuentas por pagar cannot be annulled.
+    internal static async Task<JsonObject?> Annul(SqlConnection db,SqlTransaction tx,Guid id,string version,HttpContext ctx,CancellationToken ct)
+    {
+        var user=ctx.User.Identity?.Name??"";var now=DateTime.UtcNow;
+        string? payload=null,status=null;DateTime created=default;var isPurchase=false;
+        await using(var cmd=Cmd(db,tx,"SELECT r.Payload,p.Status,p.CreatedAt FROM dbo.POS365_Purchase p WITH(UPDLOCK,HOLDLOCK) LEFT JOIN dbo.POS365_PurchaseRecord r ON r.PurchaseId=p.PurchaseId WHERE p.PurchaseId=@id",("@id",id)))
+        await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            if(await rd.ReadAsync(ct)){isPurchase=true;payload=rd.IsDBNull(0)?null:rd.GetString(0);status=rd.GetString(1);created=rd.GetDateTime(2);}
+        if(!isPurchase)
+        {
+            await using var cmd=Cmd(db,tx,"SELECT Payload,Status FROM dbo.POS365_PurchaseReturn WITH(UPDLOCK,HOLDLOCK) WHERE ReturnId=@id",("@id",id));
+            await using var rd=await cmd.ExecuteReaderAsync(ct);
+            if(!await rd.ReadAsync(ct))throw new ArgumentException("El documento ya no existe.");
+            payload=rd.GetString(0);status=rd.GetString(1);
+        }
+        if(status=="annulled")throw new ArgumentException("Este documento ya está anulado.");
+        var doc=payload is null?null:JsonNode.Parse(payload) as JsonObject;
+        if((doc is null?Iso(created):Version(doc))!=version)throw new ArgumentException("Este documento cambió. Volvé a seleccionarlo antes de anular.");
+        if(doc is not null){doc["status"]="annulled";doc["annulledAt"]=Iso(now);}
+        if(!isPurchase)
+        {
+            await PutBackReturn(db,tx,id,ct);
+            await using var upd=Cmd(db,tx,"UPDATE dbo.POS365_PurchaseReturn SET Status='annulled',AnnulledAt=@now,AnnulledBy=@user,Payload=@payload WHERE ReturnId=@id",("@id",id),("@now",now),("@user",user),("@payload",doc!.ToJsonString()));
+            await upd.ExecuteNonQueryAsync(ct);
+            return doc;
+        }
+        await NoActivePayments(db,tx,id,ct);
+        foreach(var m in await Movements(db,tx,id,ct))
+            await PurchasePosting.UpdateStock(db,tx,m.Product,m.Warehouse,-m.Qty,await Restore(db,tx,m,id,created,ct),ct);
+        await using(var upd=Cmd(db,tx,"""
+            UPDATE dbo.POS365_Purchase SET Status='annulled',AnnulledAt=@now,AnnulledBy=@user WHERE PurchaseId=@id;
+            UPDATE dbo.POS365_PurchasePayable SET Balance=0 WHERE PurchaseId=@id;
+            UPDATE dbo.POS365_PurchaseRecord SET Payload=ISNULL(@payload,Payload) WHERE PurchaseId=@id;
+            """,("@id",id),("@now",now),("@user",user),("@payload",doc?.ToJsonString())))
+            await upd.ExecuteNonQueryAsync(ct);
+        return doc;
     }
 }

@@ -72,7 +72,7 @@ internal static partial class CommercialNotesApi
             }
         await using(var cmd=new SqlCommand("""
             SELECT CONVERT(varchar(36),PurchaseId),SupplierId,Reference,Currency,CONVERT(char(10),CONVERT(date,IssuedAt),23),CONVERT(bigint,ROUND(Total*100,0))
-            FROM dbo.POS365_Purchase WHERE SupplierId<>N'' ORDER BY IssuedAt,PurchaseId
+            FROM dbo.POS365_Purchase WHERE SupplierId<>N'' AND Status='active' ORDER BY IssuedAt,PurchaseId
             """,db,tx))
         await using(var rd=await cmd.ExecuteReaderAsync(ct))
             while(await rd.ReadAsync(ct))

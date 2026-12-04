@@ -481,7 +481,8 @@ item.onclick=()=>{showConfiguration(false);for(const view of Array.from(root.chi
 # Its articles come from SQL (by code when Enter/change is pressed, and in F2 · Buscar artículo) into the
 # same catalog map the screen reads; Procesar sends the document to /api/purchases/original, which posts the
 # stock, cost and CXP in one transaction. Returns, orders, modification, XML/Excel and the cash purchase from
-# Control de salidas come in part 2 and are stopped with a message before anything is saved.
+# Control de salidas come later and are stopped with a message before anything is saved.
+# Part 2 (schema 35): returns (D-00001), Modificación and Exclusión are saved in SQL too.
 replace("function searchPurchaseProducts(){\npurchaseProductMatches=searchPurchaseCatalog(purchaseSearchCandidates || allArticleRecords(),purchaseProductQuery.value);\npurchaseProductIndex=0;renderPurchaseProducts();\n}",
 r"""var sqlPurchaseFetched=new Set(),sqlPurchaseHooked=false,sqlPurchaseSearchSeq=0,sqlPurchaseSearchTimer=0;
 async function sqlPurchaseApi(url,options){const r=await fetch(url,{cache:'no-store',...options});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Compras SQL no respondió (HTTP '+r.status+').');return d;}
@@ -505,7 +506,11 @@ window.sqlPurchasesLoad=async()=>{
  try{const d=await sqlPurchaseApi('/api/purchases/original');trialPurchases=d.records;refreshPurchaseLedger();window.sqlShowPurchaseSequence?.();}
  catch(error){sqlPurchaseStatus('No se pudieron cargar las compras registradas: '+error.message);}
 };
-window.sqlPurchaseSave=async record=>{const d=await sqlPurchaseApi('/api/purchases/original',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(record)});sqlPurchaseFetched.clear();return d.record;};
+// Modificación sends the version it started from, so a change made meanwhile by someone else is not overwritten.
+window.sqlPurchaseSave=async(record,base)=>{const body=base?{...record,sqlBase:base.modifiedAt||base.date}:record;const d=await sqlPurchaseApi('/api/purchases/original',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});sqlPurchaseFetched.clear();return d.record;};
+window.sqlPurchaseAnnul=async record=>{const d=await sqlPurchaseApi('/api/purchases/original/annul',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:record.id,version:record.modifiedAt||record.date})});sqlPurchaseFetched.clear();return d.record;};
+// The articles of a saved purchase or return come from SQL before it opens in Modificación.
+window.sqlPurchasePrefetch=async record=>{const ids=[...new Set((record.lines||[]).map(line=>String(line.lotProductKey||'')).filter(key=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)))];if(ids.length)await sqlPurchaseProducts({ids:ids.join(',')});};
 function searchPurchaseProducts(){
  if(purchaseSearchCandidates){purchaseProductMatches=searchPurchaseCatalog(purchaseSearchCandidates,purchaseProductQuery.value);purchaseProductIndex=0;renderPurchaseProducts();return;}
  clearTimeout(sqlPurchaseSearchTimer);const seq=++sqlPurchaseSearchSeq,q=purchaseProductQuery.value.trim();
@@ -516,25 +521,32 @@ replace("const totals=['subtotalCents','discountCents','otherChargesCents','vatC
  "window.sqlShowPurchaseSequence=()=>displayProcessSequence();\nconst totals=['subtotalCents','discountCents','otherChargesCents','vatCents','totalCents'];\nfunction sequence(){")
 replace("const orderMode=main.querySelector('[name=compraProceso][value=orden]').checked;\n",
  "const orderMode=main.querySelector('[name=compraProceso][value=orden]').checked;\n"
- "if(returning)throw Error('Las devoluciones llegan en la parte 2 de Compras SQL. No se guardó nada.');\n"
- "if(orderMode)throw Error('Las órdenes de compra llegan en la parte 2 de Compras SQL. No se guardó nada.');\n"
- "if(purchaseModification)throw Error('La modificación de compras llega en la parte 2 de Compras SQL. No se guardó nada.');\n"
- "if(cashPurchaseReturn)throw Error('La compra de contado desde Control de salidas llega en la parte 2 de Compras SQL. No se guardó nada.');\n"
+ "if(orderMode)throw Error('Las órdenes de compra llegan en la siguiente entrega de Compras SQL. No se guardó nada.');\n"
+ "if(cashPurchaseReturn)throw Error('La compra de contado desde Control de salidas llega en la siguiente entrega de Compras SQL. No se guardó nada.');\n"
  "if(currentPurchaseXml)throw Error('Por ahora las compras con XML se ingresan desde Cargas XML → Ingresar compras. No se guardó nada.');\n")
 purchase_a=s.index('// Reuse a confirmed manual payment instead of creating a second cash outflow.')
 purchase_b=s.index("documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:record.id,version:record.modifiedAt||record.date},record.supplier.email||'',true);\n",purchase_a)
 purchase_b+=len("documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:record.id,version:record.modifiedAt||record.date},record.supplier.email||'',true);\n")
 assert s[purchase_b:].startswith("}catch(error){show('No se pudo ingresar la compra'")
 s=s[:purchase_a]+r"""// SQL: the server checks the document, gives the consecutive and posts stock, cost and CXP in one transaction.
-status.textContent='Guardando compra…';
-const saved=await window.sqlPurchaseSave(record);
-trialPurchases.push(saved);discardPurchaseDraft(false);
+status.textContent=returning?'Guardando devolución…':'Guardando compra…';
+const saved=await window.sqlPurchaseSave(record,editing?.record);
+const savedAt=editing?trialPurchases.findIndex(p=>p.id===editing.record.id):-1;
+if(savedAt>=0)trialPurchases[savedAt]=saved;else trialPurchases.push(saved);
+discardPurchaseDraft(false);
 refreshPurchaseLedger();refreshXmlInbox();
-status.textContent='Compra '+saved.sequence+' registrada. Existencias por bodega y costo de reposición actualizados en SQL.';
+status.textContent=(returning?'Devolución ':'Compra ')+saved.sequence+(editing?' modificada.':' registrada.')+' Existencias por bodega actualizadas en SQL.';
 cashPurchaseSucceeded=false;dialog.querySelector('[data-result-close]').textContent='Regresar';
-show('Compra ingresada correctamente',saved.sequence+': documento guardado con su detalle y totales. No se emite una factura electrónica.',saved);
+show((returning?'Devolución':'Compra')+(editing?' modificada correctamente':' ingresada correctamente'),saved.sequence+': documento guardado con su detalle y totales. No se emite una factura electrónica.',saved);
 documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:saved.id,version:saved.modifiedAt||saved.date},saved.supplier.email||'',true);
 """+s[purchase_b:]
+
+a=s.index("  const updates=purchaseAnnulmentUpdates(record);\n")
+b=s.index("[{kind:'purchase',id:record.id}]);\n",a)+len("[{kind:'purchase',id:record.id}]);\n")
+assert s.count("  const updates=purchaseAnnulmentUpdates(record);\n")==1
+s=s[:a]+"  trialPurchases[index]=await window.sqlPurchaseAnnul(record);\n"+s[b:]
+replace("if(selectionMode==='modify'){if(view){view.remove();view=null;}purchasesMain.hidden=false;loadPurchaseForModification(record);popup.close();return;}",
+ "if(selectionMode==='modify'){if(!/^[CD]-\\d+$/.test(String(record.sequence))){popup.querySelector('[data-count]').textContent='Las compras ingresadas desde Cargas XML todavía no se modifican en esta pantalla.';return;}if(view){view.remove();view=null;}purchasesMain.hidden=false;popup.close();const opening=purchasesMain.querySelector('[data-purchase-status]');opening.textContent='Cargando artículos del documento…';window.sqlPurchasePrefetch(record).then(()=>loadPurchaseForModification(record)).catch(error=>{opening.textContent='No se pudo abrir el documento: '+error.message;});return;}")
 
 # Original main layouts and promotion rules, adapted to SQL catalog and transactional edits.
 a=s.index("const dynamicsMenu=document.createElement('button');")

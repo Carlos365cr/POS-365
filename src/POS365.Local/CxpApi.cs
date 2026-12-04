@@ -51,7 +51,7 @@ internal static class CxpApi
                 var invoices=new List<object>();var providers=new List<object>();var seen=new HashSet<string>();
                 await using(var cmd=new SqlCommand("""
                     SELECT p.PurchaseId,p.SupplierId,p.SupplierName,p.Warehouse,p.Reference,p.IssuedAt,a.DueDate,a.OriginalAmount,a.Currency
-                    FROM dbo.POS365_PurchasePayable a JOIN dbo.POS365_Purchase p ON p.PurchaseId=a.PurchaseId
+                    FROM dbo.POS365_PurchasePayable a JOIN dbo.POS365_Purchase p ON p.PurchaseId=a.PurchaseId AND p.Status='active'
                     ORDER BY p.SupplierName,p.IssuedAt,p.Reference
                     """,db))
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))

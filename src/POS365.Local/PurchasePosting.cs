@@ -87,7 +87,7 @@ internal static class PurchasePosting
         },app));
         group.MapGet("/history",async(CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-            await using var cmd=Cmd(db,null,"SELECT TOP(500) p.PurchaseId,p.Reference,p.SupplierName,p.IssuedAt,p.Currency,p.Total,p.PaymentType,p.Warehouse,a.Balance,a.DueDate FROM dbo.POS365_Purchase p LEFT JOIN dbo.POS365_PurchasePayable a ON a.PurchaseId=p.PurchaseId ORDER BY p.CreatedAt DESC");
+            await using var cmd=Cmd(db,null,"SELECT TOP(500) p.PurchaseId,p.Reference,p.SupplierName,p.IssuedAt,p.Currency,p.Total,p.PaymentType,p.Warehouse,a.Balance,a.DueDate FROM dbo.POS365_Purchase p LEFT JOIN dbo.POS365_PurchasePayable a ON a.PurchaseId=p.PurchaseId WHERE p.Status='active' ORDER BY p.CreatedAt DESC");
             var rows=new List<object>();await using var rd=await cmd.ExecuteReaderAsync(ct);
             while(await rd.ReadAsync(ct))rows.Add(new{id=rd.GetGuid(0),reference=rd.GetString(1),supplier=rd.GetString(2),date=rd.GetFieldValue<DateTimeOffset>(3),currency=rd.GetString(4).Trim(),total=rd.GetDecimal(5),payment=rd.GetString(6),warehouse=rd.GetString(7),balance=rd.IsDBNull(8)?(decimal?)null:rd.GetDecimal(8),dueDate=rd.IsDBNull(9)?(DateTime?)null:rd.GetDateTime(9)});
             return Results.Ok(rows);
@@ -123,12 +123,11 @@ internal static class PurchasePosting
         var id=Guid.NewGuid();
         await Run(db,tx,"UPDATE dbo.POS365_PurchaseSupplier SET SupplierName=@name WHERE SupplierId=@supplier; IF @@ROWCOUNT=0 INSERT dbo.POS365_PurchaseSupplier(SupplierId,SupplierName) VALUES(@supplier,@name);",ct,("@supplier",h.SupplierId),("@name",h.SupplierName));
         await Run(db,tx,"INSERT dbo.POS365_Purchase(PurchaseId,DocumentKey,SupplierId,SupplierName,Reference,IssuedAt,Currency,PaymentType,Total,CreatedBy,Warehouse,ExchangeRate,OtherCharges,CreditDays) VALUES(@id,@key,@supplier,@name,@reference,@date,@currency,@payment,@total,@user,@warehouse,@rate,@charges,@days)",ct,("@id",id),("@key",h.Key),("@supplier",h.SupplierId),("@name",h.SupplierName),("@reference",h.Reference),("@date",h.Date),("@currency",h.Currency),("@payment",h.Payment),("@total",h.Total),("@user",ctx.User.Identity?.Name??"Admin"),("@warehouse",h.Warehouse),("@rate",h.Rate),("@charges",h.Charges),("@days",h.Days));
-        foreach(var item in items.OrderBy(x=>x.ProductId).ThenBy(x=>x.Number))
-            await Run(db,tx,"INSERT dbo.POS365_PurchaseLine(PurchaseId,LineNumber,ProductId,Quantity,UnitCost,Discount,Tax,Total,InvoiceQuantity,ConversionFactor,NetAmount,GrossAmount,Lot) VALUES(@id,@line,@product,@quantity,@cost,@discount,@tax,@total,@invoiceQty,@factor,@net,@gross,@lot)",ct,("@lot",item.Lot),("@id",id),("@line",item.Number),("@product",item.ProductId),("@quantity",item.Quantity),("@cost",Money(R(item.Gross/item.Quantity))),("@discount",item.Discount),("@tax",item.Tax),("@total",item.Total),("@invoiceQty",item.InvoiceQuantity),("@factor",item.Factor),("@net",item.Net),("@gross",item.Gross));
-        foreach(var g in items.GroupBy(x=>x.ProductId).OrderBy(x=>x.Key))
+        await InsertLines(db,tx,id,items,ct);
+        foreach(var (product,qty,net,taxed) in Groups(items,h.Rate))
         {
-            var qty=Positive(g.Sum(x=>x.Quantity));var net=Money(R(g.Sum(x=>x.Net)*h.Rate/qty));var taxed=Money(R(g.Sum(x=>x.Total)*h.Rate/qty));
-            await UpdateStock(db,tx,g.Key,h.Warehouse,qty,net,taxed,id,ct);
+            var previous=await UpdateStock(db,tx,product,h.Warehouse,qty,new CostChange(true,net,taxed),ct);
+            await InsertMovement(db,tx,id,product,h.Warehouse,qty,net,taxed,previous,ct);
         }
         if(h.Payment=="Credit")await Run(db,tx,"INSERT dbo.POS365_PurchasePayable(PurchaseId,SupplierId,Currency,OriginalAmount,Balance,DueDate) VALUES(@id,@supplier,@currency,@total,@total,@due)",ct,("@id",id),("@supplier",h.SupplierId),("@currency",h.Currency),("@total",h.Total),("@due",h.Date.Date.AddDays(h.Days)));
         if(h.Key is not null)await Run(db,tx,"UPDATE dbo.POS365_PurchaseInbox SET Status=N'Registered' WHERE DocumentKey=@key AND Status=N'Pending'; IF @@ROWCOUNT<>1 THROW 51000,'XML no pendiente',1;",ct,("@key",h.Key));
@@ -147,7 +146,38 @@ internal static class PurchasePosting
         foreach(var entry in array.OfType<JsonArray>())if(entry.Count>=3&&entry[0]?.ToString()==field){entry[1]=value.ToString(CultureInfo.InvariantCulture);return;}
         array.Add(new JsonArray(JsonValue.Create(field),JsonValue.Create(value.ToString(CultureInfo.InvariantCulture)),null));
     }
-    static async Task UpdateStock(SqlConnection db,SqlTransaction tx,Guid product,string warehouse,decimal qty,decimal net,decimal taxed,Guid purchase,CancellationToken ct)
+    // The replacement cost to write with a stock change: Apply=false leaves it as it is; a null value leaves that field empty.
+    internal readonly record struct CostChange(bool Apply,decimal? Net,decimal? Taxed);
+    internal static async Task InsertLines(SqlConnection db,SqlTransaction tx,Guid id,Item[] items,CancellationToken ct)
+    {
+        foreach(var item in items.OrderBy(x=>x.ProductId).ThenBy(x=>x.Number))
+            await Run(db,tx,"INSERT dbo.POS365_PurchaseLine(PurchaseId,LineNumber,ProductId,Quantity,UnitCost,Discount,Tax,Total,InvoiceQuantity,ConversionFactor,NetAmount,GrossAmount,Lot) VALUES(@id,@line,@product,@quantity,@cost,@discount,@tax,@total,@invoiceQty,@factor,@net,@gross,@lot)",ct,("@lot",item.Lot),("@id",id),("@line",item.Number),("@product",item.ProductId),("@quantity",item.Quantity),("@cost",Money(R(item.Gross/item.Quantity))),("@discount",item.Discount),("@tax",item.Tax),("@total",item.Total),("@invoiceQty",item.InvoiceQuantity),("@factor",item.Factor),("@net",item.Net),("@gross",item.Gross));
+    }
+    // One stock entry per article: quantity and unit cost in colones without and with VAT.
+    internal static IEnumerable<(Guid Product,decimal Qty,decimal Net,decimal Taxed)> Groups(Item[] items,decimal rate)
+    {
+        foreach(var g in items.GroupBy(x=>x.ProductId).OrderBy(x=>x.Key))
+        {
+            var qty=Positive(g.Sum(x=>x.Quantity));
+            yield return (g.Key,qty,Money(R(g.Sum(x=>x.Net)*rate/qty)),Money(R(g.Sum(x=>x.Total)*rate/qty)));
+        }
+    }
+    internal static Task InsertMovement(SqlConnection db,SqlTransaction tx,Guid purchase,Guid product,string warehouse,decimal qty,decimal net,decimal taxed,(decimal? Net,decimal? Taxed)? previous,CancellationToken ct)=>
+        Run(db,tx,"INSERT dbo.POS365_PurchaseStockMovement(PurchaseId,ProductId,Warehouse,Quantity,NetCostCRC,TaxedCostCRC,PreviousKnown,PreviousNetCostCRC,PreviousTaxedCostCRC) VALUES(@purchase,@id,@warehouse,@qty,@net,@taxed,@known,@pnet,@ptaxed)",ct,
+            ("@purchase",purchase),("@id",product),("@warehouse",warehouse),("@qty",qty),("@net",net),("@taxed",taxed),("@known",previous is null?null:true),("@pnet",previous?.Net),("@ptaxed",previous?.Taxed));
+    static decimal? FieldNumber(JsonArray array,string field)
+    {
+        foreach(var entry in array.OfType<JsonArray>())
+            if(entry.Count>=2&&entry[0]?.ToString()==field&&decimal.TryParse(entry[1]?.ToString(),NumberStyles.AllowLeadingSign|NumberStyles.AllowDecimalPoint,CultureInfo.InvariantCulture,out var value))return value;
+        return null;
+    }
+    static void SetField(JsonArray array,string field,decimal? value)
+    {
+        if(value is decimal v){PutField(array,field,v);return;}
+        foreach(var entry in array.OfType<JsonArray>())if(entry.Count>=2&&entry[0]?.ToString()==field)entry[1]="";
+    }
+    // Adds qty (negative takes stock out) to the article in the warehouse and returns the replacement cost it had before.
+    internal static async Task<(decimal? Net,decimal? Taxed)> UpdateStock(SqlConnection db,SqlTransaction tx,Guid product,string warehouse,decimal qty,CostChange cost,CancellationToken ct)
     {
         JsonObject source;JsonArray general,costs;string prices,other;
         await using(var cmd=Cmd(db,tx,"SELECT p.SourceJson,e.GeneralJson,e.CostsJson,e.PricesJson,e.OtherJson FROM dbo.POS365_Product p WITH(UPDLOCK,HOLDLOCK) LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId WHERE p.ProductId=@id",("@id",product)))
@@ -176,7 +206,9 @@ internal static class PurchasePosting
         var actualWarehouse=stocks.Keys.FirstOrDefault(x=>string.Equals(x,warehouse,StringComparison.OrdinalIgnoreCase))??warehouse;
         stocks[actualWarehouse]=stocks.GetValueOrDefault(actualWarehouse)+qty;
         await Run(db,tx,"UPDATE dbo.POS365_ProductStock SET Quantity=@qty WHERE ProductId=@id AND Warehouse=@warehouse; IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductStock(ProductId,Warehouse,Quantity) VALUES(@id,@warehouse,@qty);",ct,("@id",product),("@warehouse",actualWarehouse),("@qty",stocks[actualWarehouse]));
-        var sum=stocks.Values.Sum();PutField(general,"disponible",sum);PutField(costs,"crc_reposicion",net);PutField(costs,"crc_reposicion_con_iva",taxed);
+        var previous=(FieldNumber(costs,"crc_reposicion"),FieldNumber(costs,"crc_reposicion_con_iva"));
+        var sum=stocks.Values.Sum();PutField(general,"disponible",sum);
+        if(cost.Apply){SetField(costs,"crc_reposicion",cost.Net);SetField(costs,"crc_reposicion_con_iva",cost.Taxed);}
         var stockJson=new JsonObject();foreach(var entry in stocks)stockJson[entry.Key]=entry.Value;
         source["stockByWarehouse"]=stockJson;source["availableStock"]=sum;
         var details=source["details"] as JsonObject;if(details is null){details=new JsonObject();source["details"]=details;}
@@ -189,6 +221,6 @@ internal static class PurchasePosting
                 bool? check=f[2] is JsonValue v&&v.TryGetValue<bool>(out var b)?b:null;
                 await Run(db,tx,"INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES(@id,@section,@index,@name,@value,@checked)",ct,("@id",product),("@section",section),("@index",i),("@name",f[0]!.ToString()),("@value",f[1]?.ToString()??""),("@checked",check));
             }
-        await Run(db,tx,"INSERT dbo.POS365_PurchaseStockMovement(PurchaseId,ProductId,Warehouse,Quantity,NetCostCRC,TaxedCostCRC) VALUES(@purchase,@id,@warehouse,@qty,@net,@taxed)",ct,("@purchase",purchase),("@id",product),("@warehouse",actualWarehouse),("@qty",qty),("@net",net),("@taxed",taxed));
+        return previous;
     }
 }
