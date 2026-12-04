@@ -235,20 +235,20 @@ lookup_span('function priceMatches(value){','photo.addEventListener',r'''let loo
   const r=await fetch(url,{cache:'no-store'});const d=await r.json().catch(()=>({}));
   if(!r.ok)throw Error(d.error||'HTTP '+r.status);return d;
  }
+ // One SQL round trip of up to 200 rows: an empty F2 search or a common word must still list products.
+ const lookupLimit=200;
  async function priceMatches(value){
-  const rows=[];for(let p=1;p<=50;p++){
-   const d=await handheldApi('/api/handheld/search?'+new URLSearchParams({q:value,page:p}));
-   rows.push(...d.items.map(x=>({...x,currency:x.currency||'Colón',details:{general:x.general||[]}})));
-   if(!d.hasMore)break;if(p===50)throw Error('Más de 1000 coincidencias; refine la búsqueda.');
-  }return rows;
+  const d=await handheldApi('/api/handheld/search?'+new URLSearchParams({q:value,page:1,size:lookupLimit}));
+  return {rows:d.items.map(x=>({...x,currency:x.currency||'Colón',details:{general:x.general||[]}})),truncated:Boolean(d.hasMore)};
  }
  async function lookupSearch(value,direct=false){
   const seq=++lookupSequence;status.textContent='Consultando SQL…';matches=[];
   try{
-   const rows=await priceMatches(value);if(seq!==lookupSequence||!dialog.open)return;
+   const {rows,truncated}=await priceMatches(value);if(seq!==lookupSequence||!dialog.open)return;
    matches=rows;page=0;
    if(direct&&rows.length===1){await showProduct(rows[0]);return;}
-   matchesPanel.hidden=false;renderMatches();status.textContent=rows.length?'Seleccione un artículo.':'No se encontraron artículos.';
+   matchesPanel.hidden=false;renderMatches();
+   status.textContent=!rows.length?'No se encontraron artículos.':truncated?'Se muestran los primeros '+lookupLimit+' artículos; escriba más para refinar la búsqueda.':'Seleccione un artículo.';
   }catch(e){if(seq===lookupSequence){matchesPanel.hidden=false;renderMatches();status.textContent=e.message;}}
  }
  function openPricePicker(){

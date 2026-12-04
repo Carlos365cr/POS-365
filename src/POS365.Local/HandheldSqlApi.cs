@@ -6,11 +6,13 @@ public static class HandheldSqlApi
     // Consulta SQL de solo lectura. No altera precios ni existencias.
     public static void Map(WebApplication app, string cs)
     {
-        app.MapGet("/api/handheld/search", async (string? q,int? page,CancellationToken ct) =>
+        app.MapGet("/api/handheld/search", async (string? q,int? page,int? size,CancellationToken ct) =>
         {
             q=(q??"").Trim();
             int p=page??1;
-            if(q.Length>100 || p<1 || p>10000)
+            // Default 20 keeps existing callers unchanged; the picker asks for up to 200 in one round trip.
+            int n=size??20;
+            if(q.Length>100 || p<1 || p>10000 || n<1 || n>200)
                 return Results.BadRequest(new {error="Filtro o página inválidos."});
             try
             {
@@ -28,11 +30,12 @@ public static class HandheldSqlApi
                           EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i
                                  WHERE i.ProductId=x.ProductId AND i.Identifier=@q)
                     ORDER BY x.Name,x.Code
-                    OFFSET @offset ROWS FETCH NEXT 21 ROWS ONLY
+                    OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
                     """;
                 await using var cmd=new SqlCommand(sql,db);
                 cmd.Parameters.Add("@q",SqlDbType.NVarChar,100).Value=q;
-                cmd.Parameters.Add("@offset",SqlDbType.Int).Value=(p-1)*20;
+                cmd.Parameters.Add("@offset",SqlDbType.Int).Value=(p-1)*n;
+                cmd.Parameters.Add("@take",SqlDbType.Int).Value=n+1;
                 var items=new List<object>();
                 await using var rd=await cmd.ExecuteReaderAsync(ct);
                 while(await rd.ReadAsync(ct))
@@ -45,7 +48,7 @@ public static class HandheldSqlApi
                       general=System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(rd.IsDBNull(8)?"[]":rd.GetString(8))
                     });
                 }
-                return Results.Ok(new{items=items.Take(20),page=p,hasMore=items.Count>20});
+                return Results.Ok(new{items=items.Take(n),page=p,hasMore=items.Count>n});
             }
             catch(SqlException e)
             {
