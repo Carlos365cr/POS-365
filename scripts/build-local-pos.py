@@ -196,7 +196,50 @@ design=design[:a]+(root/'scripts/native-designs.js').read_text(encoding='utf-8')
 design_replace("item.onclick=()=>{showConfiguration(false);","item.onclick=async()=>{showConfiguration(false);")
 design_replace("item.setAttribute('aria-current','page');};","item.setAttribute('aria-current','page');await sqlLoadDesigns();};")
 design_replace("closingPrinting=event.target.value;persistTrialSnapshot();","closingPrinting=event.target.value;scheduleDesignDraftSave();")
-design_replace("setPreview:value=>{previewEnabled=value===true;persistTrialSnapshot();}","setPreview:value=>{previewEnabled=value===true;sqlSavePreview(previewEnabled);},loadPreview:value=>{previewEnabled=value===true;}")
+design_replace("setPreview:value=>{previewEnabled=value===true;persistTrialSnapshot();}","setPreview:value=>{previewEnabled=value===true;sqlSavePreview(previewEnabled);},loadPreview:value=>{previewEnabled=value===true;},loadOrientations:value=>loadPrintOrientations(value)")
+# Label printers (Xprinter XP-80T, 80 mm roll, 72 mm printable): each gondola/handheld design keeps a print
+# orientation in the saved state. Horizontal prints the label turned 90 degrees, so a wide label fits the roll.
+design_replace("previewEnabled,documents:['consulta-precios-f12'","previewEnabled,orientations:{...printOrientations},documents:['consulta-precios-f12'")
+design_replace("previewEnabled=state?.previewEnabled!==false;closingPrinting=","previewEnabled=state?.previewEnabled!==false;loadPrintOrientations(state?.orientations);closingPrinting=")
+design_replace(" function renderBatch(products,printing,models=printActiveDesigns){",r''' var printOrientations;const xprinterRollMm=72;
+ function loadPrintOrientations(value){
+  printOrientations={};
+  if(value&&typeof value==='object'&&!Array.isArray(value))for(const [key,mode] of Object.entries(value))if(/^(gondola|handheld)-(regular|scanner|scale)$/.test(key)&&mode==='horizontal')printOrientations[key]='horizontal';
+  main.querySelectorAll('[data-cedi-orientation]').forEach(box=>box.dispatchEvent(new Event('cedi-orientation-sync')));
+ }
+ {const style=document.createElement('style');style.textContent='.cedi-orientation{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}.cedi-orientation small{font-size:12px;color:#244235}.cedi-orientation small.over{color:#b42318;font-weight:600}';main.append(style);}
+ for(const editor of main.querySelectorAll('[id^=cedi-design-]')){
+  const match=/^cedi-design-(normal|studio|scale)(-handheld)?$/.exec(editor.id);if(!match)continue;
+  const key=(match[2]?'handheld-':'gondola-')+({normal:'regular',studio:'scanner',scale:'scale'})[match[1]];
+  const format=editor.querySelector('#ds-format'),width=editor.querySelector('#ds-width'),height=editor.querySelector('#ds-height');if(!format||!width||!height)continue;
+  const box=document.createElement('span');box.className='cedi-orientation';box.dataset.cediOrientation=key;
+  box.innerHTML='<label>Orientación al imprimir<select data-orientation-mode><option value="vertical">Vertical (como se ve)</option><option value="horizontal">Horizontal (girada)</option></select></label><button type="button" data-orientation-fit title="Pone 72 mm, lo que imprime la Xprinter en el rollo de 80 mm">Ajustar a Xprinter 80 mm</button><small data-orientation-note></small>';
+  height.closest('label').after(box);
+  const mode=box.querySelector('[data-orientation-mode]'),fit=box.querySelector('[data-orientation-fit]'),note=box.querySelector('[data-orientation-note]');
+  const sync=()=>{
+   const letter=format.value==='letter',horizontal=printOrientations?.[key]==='horizontal';mode.value=horizontal?'horizontal':'vertical';mode.disabled=letter;fit.disabled=letter;
+   if(letter){note.textContent='Tamaño carta: se imprime en impresora normal.';note.classList.remove('over');return;}
+   const w=Number(width.value)||0,h=Number(height.value)||0,across=horizontal?h:w,along=horizontal?w:h,over=across>xprinterRollMm;
+   note.textContent='En el rollo: '+across+' mm de ancho × '+along+' mm de largo'+(over?' · más ancho que los 72 mm que imprime la Xprinter':' · cabe en la Xprinter');note.classList.toggle('over',over);
+  };
+  mode.onchange=()=>{if(!printOrientations)printOrientations={};if(mode.value==='horizontal')printOrientations[key]='horizontal';else delete printOrientations[key];sync();scheduleDesignDraftSave();};
+  fit.onclick=()=>{const target=printOrientations?.[key]==='horizontal'?height:width;target.value=String(xprinterRollMm);target.dispatchEvent(new Event('change'));sync();const status=editor.querySelector('#ds-status');if(status)status.textContent='Medida ajustada a 72 mm para la Xprinter. Revise que todo quepa y presione Guardar.';};
+  for(const input of [format,width,height])input.addEventListener('change',()=>setTimeout(sync));
+  width.addEventListener('input',sync);height.addEventListener('input',sync);
+  box.addEventListener('cedi-orientation-sync',sync);main.addEventListener('cedi:design-state',()=>setTimeout(sync));editor.addEventListener('click',()=>setTimeout(sync));
+  sync();
+ }
+ function renderBatch(products,printing,models=printActiveDesigns){''')
+design_replace("for(const name of holder.querySelectorAll('[data-cedi-auto-fit]'))cediFitPrintedName(name);",r'''for(const name of holder.querySelectorAll('[data-cedi-auto-fit]'))cediFitPrintedName(name);
+   for(const sheet of [...holder.children]){
+    const key=sheet.dataset.design;if(printOrientations?.[key]!=='horizontal'||key.startsWith('carta-'))continue;
+    const w=sheet.style.width,h=sheet.style.height,page=document.createElement('section');
+    page.className='cedi-label-sheet';page.dataset.design=key;page.dataset.orientation='horizontal';
+    page.style.cssText='position:relative;box-sizing:border-box;background:#ffffff;color:#000000;overflow:hidden;break-after:page;width:'+h+';height:'+w+';page:cedi-'+key+'-h';
+    sheet.before(page);page.append(sheet);sheet.className='cedi-label-rotated';sheet.style.removeProperty('page');sheet.style.breakAfter='auto';
+    sheet.style.position='absolute';sheet.style.left='0';sheet.style.top='0';sheet.style.transformOrigin='top left';sheet.style.transform='translateX('+h+') rotate(90deg)';
+    rules.push('@page cedi-'+key+'-h{size:'+h+' '+w+';margin:0}');
+   }''')
 s=s[:design_start]+design+s[design_end:]
 
 # SQL-backed original Handheld and F12 lookup; preserve original layout and keyboard handlers.
@@ -305,6 +348,7 @@ lookup_replace("printList.clear();renderPrintList();query.value='';clearResult()
 lookup_span('function latestPrintModels(){',' let preparingPrint=false;',r'''async function latestPrintModels(){
   const result=await handheldApi('/api/designs');
   if(result.state)cediValidatePrintDesigns(result.state);
+  printDesignService.loadOrientations?.(result.state?.orientations);
   return result.state?.printModels;
  }
 ''')
