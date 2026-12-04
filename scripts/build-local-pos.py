@@ -483,6 +483,7 @@ item.onclick=()=>{showConfiguration(false);for(const view of Array.from(root.chi
 # stock, cost and CXP in one transaction. Returns, orders, modification, XML/Excel and the cash purchase from
 # Control de salidas come later and are stopped with a message before anything is saved.
 # Part 2 (schema 35): returns (D-00001), Modificación and Exclusión are saved in SQL too.
+# Schema 36: purchases Contado (also the one opened from Control de salidas → Ir compras) get their entry there.
 replace("function searchPurchaseProducts(){\npurchaseProductMatches=searchPurchaseCatalog(purchaseSearchCandidates || allArticleRecords(),purchaseProductQuery.value);\npurchaseProductIndex=0;renderPurchaseProducts();\n}",
 r"""var sqlPurchaseFetched=new Set(),sqlPurchaseHooked=false,sqlPurchaseSearchSeq=0,sqlPurchaseSearchTimer=0;
 async function sqlPurchaseApi(url,options){const r=await fetch(url,{cache:'no-store',...options});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'Compras SQL no respondió (HTTP '+r.status+').');return d;}
@@ -507,7 +508,16 @@ window.sqlPurchasesLoad=async()=>{
  catch(error){sqlPurchaseStatus('No se pudieron cargar las compras registradas: '+error.message);}
 };
 // Modificación sends the version it started from, so a change made meanwhile by someone else is not overwritten.
-window.sqlPurchaseSave=async(record,base)=>{const body=base?{...record,sqlBase:base.modifiedAt||base.date}:record;const d=await sqlPurchaseApi('/api/purchases/original',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});sqlPurchaseFetched.clear();return d.record;};
+// A purchase Contado makes its Control de salidas entry; a manual entry for the same invoice is linked only after the person confirms it.
+window.sqlPurchaseSave=async(record,base)=>{
+ let body=base?{...record,sqlBase:base.modifiedAt||base.date}:record;
+ for(let attempt=0;attempt<2;attempt++){
+  const r=await fetch('/api/purchases/original',{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const d=await r.json().catch(()=>({}));
+  if(r.ok){sqlPurchaseFetched.clear();return d.record;}
+  if(r.status===409&&d.confirmCashOut&&attempt===0){if(!window.confirm(d.error))throw Error('Compra pendiente. No se vinculó ni creó una salida.');body={...body,sqlLinkCashOut:d.confirmCashOut};continue;}
+  throw Error(d.error||'Compras SQL no respondió (HTTP '+r.status+').');
+ }
+};
 window.sqlPurchaseAnnul=async record=>{const d=await sqlPurchaseApi('/api/purchases/original/annul',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:record.id,version:record.modifiedAt||record.date})});sqlPurchaseFetched.clear();return d.record;};
 // The articles of a saved purchase or return come from SQL before it opens in Modificación.
 window.sqlPurchasePrefetch=async record=>{const ids=[...new Set((record.lines||[]).map(line=>String(line.lotProductKey||'')).filter(key=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(key)))];if(ids.length)await sqlPurchaseProducts({ids:ids.join(',')});};
@@ -522,7 +532,6 @@ replace("const totals=['subtotalCents','discountCents','otherChargesCents','vatC
 replace("const orderMode=main.querySelector('[name=compraProceso][value=orden]').checked;\n",
  "const orderMode=main.querySelector('[name=compraProceso][value=orden]').checked;\n"
  "if(orderMode)throw Error('Las órdenes de compra llegan en la siguiente entrega de Compras SQL. No se guardó nada.');\n"
- "if(cashPurchaseReturn)throw Error('La compra de contado desde Control de salidas llega en la siguiente entrega de Compras SQL. No se guardó nada.');\n"
  "if(currentPurchaseXml)throw Error('Por ahora las compras con XML se ingresan desde Cargas XML → Ingresar compras. No se guardó nada.');\n")
 purchase_a=s.index('// Reuse a confirmed manual payment instead of creating a second cash outflow.')
 purchase_b=s.index("documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:record.id,version:record.modifiedAt||record.date},record.supplier.email||'',true);\n",purchase_a)
@@ -535,8 +544,8 @@ const savedAt=editing?trialPurchases.findIndex(p=>p.id===editing.record.id):-1;
 if(savedAt>=0)trialPurchases[savedAt]=saved;else trialPurchases.push(saved);
 discardPurchaseDraft(false);
 refreshPurchaseLedger();refreshXmlInbox();
-status.textContent=(returning?'Devolución ':'Compra ')+saved.sequence+(editing?' modificada.':' registrada.')+' Existencias por bodega actualizadas en SQL.';
-cashPurchaseSucceeded=false;dialog.querySelector('[data-result-close]').textContent='Regresar';
+status.textContent=(returning?'Devolución ':'Compra ')+saved.sequence+(editing?' modificada.':' registrada.')+' Existencias por bodega actualizadas en SQL.'+(saved.cashOutId&&saved.credit==='Contado'?' Salida de contado registrada en Control de salidas.':'');
+cashPurchaseSucceeded=Boolean(cashPurchaseReturn);dialog.querySelector('[data-result-close]').textContent=cashPurchaseSucceeded?'Aceptar':'Regresar';
 show((returning?'Devolución':'Compra')+(editing?' modificada correctamente':' ingresada correctamente'),saved.sequence+': documento guardado con su detalle y totales. No se emite una factura electrónica.',saved);
 documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:saved.id,version:saved.modifiedAt||saved.date},saved.supplier.email||'',true);
 """+s[purchase_b:]

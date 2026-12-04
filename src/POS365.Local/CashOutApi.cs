@@ -72,6 +72,9 @@ internal static class CashOutApi
                     // An entry created by a CXP payment follows that payment (schema 21).
                     await using var linked=new SqlCommand("SELECT PaymentId FROM dbo.POS365_CxpPayment WHERE CashOutId=@id",db,tx);P(linked,"@id",SqlDbType.UniqueIdentifier,req.Id);
                     if(await linked.ExecuteScalarAsync(ct) is string cxpPayment)return Results.Conflict(new {error="Esta salida viene del abono CXP "+cxpPayment+". Modifíquela o anúlela desde CXP."});
+                    // An entry of a purchase Contado follows that purchase (schema 36).
+                    await using var purchase=new SqlCommand("SELECT ISNULL(r.[Sequence],p.Reference) FROM dbo.POS365_PurchaseCashOut l JOIN dbo.POS365_Purchase p ON p.PurchaseId=l.PurchaseId LEFT JOIN dbo.POS365_PurchaseRecord r ON r.PurchaseId=l.PurchaseId WHERE l.CashOutId=@id",db,tx);P(purchase,"@id",SqlDbType.UniqueIdentifier,req.Id);
+                    if(await purchase.ExecuteScalarAsync(ct) is string fromPurchase)return Results.Conflict(new {error="Esta salida viene de la compra "+fromPurchase+". Modifíquela o anúlela desde Compras."});
                 }
                 Entry record;
                 if(previous is null){

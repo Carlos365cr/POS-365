@@ -183,6 +183,7 @@ internal static partial class PurchaseOriginalApi
     static async Task<IResult> Guard(WebApplication app,Func<Task<IResult>> fn)
     {
         try{return await fn();}
+        catch(CashOutConfirm ex){return Results.Conflict(new{error=ex.Message,confirmCashOut=ex.Id});}
         catch(ArgumentException ex){return Results.BadRequest(new{error=ex.Message});}
         catch(SqlException ex) when(ex.Number is 2601 or 2627){return Results.Conflict(new{error="Factura ya existe para este proveedor. Revise Compras registradas."});}
         catch(SqlException ex){app.Logger.LogError(ex,"Error SQL en Compras");return Results.Json(new{error="No se pudo confirmar en SQL Server. No se guardó nada."},statusCode:500);}
@@ -290,6 +291,7 @@ internal static partial class PurchaseOriginalApi
         if(record["orderSequence"] is JsonNode order&&order.GetValueKind()!=JsonValueKind.Null)throw new ArgumentException("Las órdenes de compra llegan en la siguiente entrega. No se guardó nada.");
         var editing=record["modifiedAt"] is not null||record["changeHistory"] is not null;
         var baseVersion=Str(record["sqlBase"]);record.Remove("sqlBase");
+        var confirmed=Str(record["sqlLinkCashOut"]);record.Remove("sqlLinkCashOut");
         var invoice=Str(record["invoice"]).Trim();
         if(invoice.Length is 0 or >100)throw new ArgumentException("Revise el número de factura (máximo 100 caracteres).");
         var invoiceDate=Str(record["invoiceDate"]);var received=Str(record["receivedDate"]);
@@ -321,7 +323,7 @@ internal static partial class PurchaseOriginalApi
             foreach(var key in new[]{"id","sequence","date","systemDate"})record[key]=stored[key]?.DeepClone();
             record["modifiedAt"]=Iso(now);record["changeHistory"]=history;
             if(returning)await ModifyReturn(db,tx,id,h,items,record,now,ct);
-            else await ModifyPurchase(db,tx,id,created,h,items,record,ctx,ct);
+            else{await SyncCashOut(db,tx,id,record,confirmed,user,ct);await ModifyPurchase(db,tx,id,created,h,items,record,ctx,ct);}
             return record;
         }
         var sequence=await NextSequence(db,tx,returning,ct);
@@ -338,6 +340,7 @@ internal static partial class PurchaseOriginalApi
         var purchase=await PurchasePosting.Post(db,tx,h,items,ctx,ct);
         DateTime at;
         await using(var read=Cmd(db,tx,"SELECT CreatedAt FROM dbo.POS365_Purchase WHERE PurchaseId=@id",("@id",purchase)))at=(DateTime)(await read.ExecuteScalarAsync(ct))!;
+        await SyncCashOut(db,tx,purchase,record,confirmed,user,ct);
         Stamp(record,purchase,sequence,at);
         await using(var save=Cmd(db,tx,"INSERT dbo.POS365_PurchaseRecord(PurchaseId,Kind,[Sequence],Payload,CreatedBy) VALUES(@id,'purchase',@sequence,@payload,@user)",
             ("@id",purchase),("@sequence",sequence),("@payload",record.ToJsonString()),("@user",user)))
@@ -462,6 +465,7 @@ internal static partial class PurchaseOriginalApi
             return doc;
         }
         await NoActivePayments(db,tx,id,ct);
+        await SyncCashOut(db,tx,id,null,"",user,ct);
         foreach(var m in await Movements(db,tx,id,ct))
             await PurchasePosting.UpdateStock(db,tx,m.Product,m.Warehouse,-m.Qty,await Restore(db,tx,m,id,created,ct),ct);
         await using(var upd=Cmd(db,tx,"""
@@ -471,5 +475,77 @@ internal static partial class PurchaseOriginalApi
             """,("@id",id),("@now",now),("@user",user),("@payload",doc?.ToJsonString())))
             await upd.ExecuteNonQueryAsync(ct);
         return doc;
+    }
+    // ---- Control de salidas for purchases Contado (schema 36), as syncPurchaseCashOut in 1.97 ----
+    internal sealed class CashOutConfirm(string message,Guid id):ArgumentException(message){internal Guid Id{get;}=id;}
+    const string CashExitType="FC - Facturas Contado",CashRubro="Pagos de facturas contado";
+    static string Identity(string v)=>Regex.Replace(v,@"[\s-]","").ToUpperInvariant();
+    static string Cut(string v,int max)=>v.Length>max?v[..max]:v;
+    static string Money(long cents)=>"₡"+(cents/100m).ToString("N2",CultureInfo.GetCultureInfo("es-CR"));
+    // A purchase Contado gets its entry FC - Facturas Contado; one that stops being Contado (or is annulled) annuls it.
+    // A manual entry with the same supplier, invoice and amount is linked instead, once the person confirms it.
+    static async Task SyncCashOut(SqlConnection db,SqlTransaction tx,Guid purchase,JsonObject? record,string confirmed,string user,CancellationToken ct)
+    {
+        await using(var lk=Cmd(db,tx,"DECLARE @r int; EXEC @r=sys.sp_getapplock @Resource=N'POS365.CashOut',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=10000; SELECT @r;"))
+            if(Convert.ToInt32(await lk.ExecuteScalarAsync(ct))<0)throw new ArgumentException("Control de salidas está ocupado. Reintente.");
+        var eligible=record is not null&&Str(record["credit"])=="Contado"&&Str(record["documentKind"])=="purchase"&&Cents(record["totalCents"],"total")>0;
+        CashOutApi.Entry? entry=null;var linked=false;
+        await using(var read=Cmd(db,tx,"SELECT "+CashOutApi.Columns+" FROM dbo.POS365_PurchaseCashOut l JOIN dbo.POS365_CashOut c ON c.Id=l.CashOutId WHERE l.PurchaseId=@id",("@id",purchase)))
+        await using(var rd=await read.ExecuteReaderAsync(ct))
+            if(await rd.ReadAsync(ct)){entry=CashOutApi.Read(rd);linked=true;}
+        var now=DateTime.UtcNow;
+        if(!eligible)
+        {
+            if(entry is {Status:"active"})await UpdateCash(db,tx,entry,entry with{Status="annulled",AnnulledAt=now},now,user,ct);
+            return;
+        }
+        var supplier=(JsonObject)record!["supplier"]!;
+        var name=Cut(Str(supplier["name"]),500);var cedula=Cut(Str(supplier["cedula"]),200);var invoice=Str(record["invoice"]);var cents=Cents(record["totalCents"],"total");var comment=Str(record["comment"]);
+        if(entry is null)
+        {
+            var candidates=new List<CashOutApi.Entry>();
+            await using(var find=Cmd(db,tx,"SELECT "+CashOutApi.Columns+" FROM dbo.POS365_CashOut c WHERE c.Status='active' AND LTRIM(RTRIM(c.Reference))=@reference AND NOT EXISTS(SELECT 1 FROM dbo.POS365_CxpPayment x WHERE x.CashOutId=c.Id) AND NOT EXISTS(SELECT 1 FROM dbo.POS365_PurchaseCashOut x WHERE x.CashOutId=c.Id)",("@reference",invoice)))
+            await using(var rd=await find.ExecuteReaderAsync(ct))
+                while(await rd.ReadAsync(ct))candidates.Add(CashOutApi.Read(rd));
+            candidates=candidates.Where(c=>cedula.Length>0?Identity(c.Identification)==Identity(cedula):string.Equals(c.ContactName.Trim(),name.Trim(),StringComparison.CurrentCultureIgnoreCase)).ToList();
+            if(candidates.Count>1)throw new ArgumentException("Hay varias salidas manuales para este proveedor y factura. Revise Control de salidas antes de procesar; no se creó otra salida.");
+            if(candidates.Count==1)
+            {
+                var c=candidates[0];
+                if(c.AmountCents!=cents)throw new ArgumentException("La salida "+c.Sequence+" tiene un monto de "+Money(c.AmountCents)+" y la compra de "+Money(cents)+". Revise los importes antes de vincular; no se creó otra salida.");
+                if(confirmed!=c.Id.ToString())throw new CashOutConfirm("Ya existe la salida "+c.Sequence+" para "+name+", factura "+invoice+" por "+Money(cents)+". ¿Vincularla con esta compra? Se conserva su fecha de pago. El monto, referencia, comentario y rubro quedarán controlados desde Compras.",c.Id);
+                entry=c;
+            }
+        }
+        Guid id;
+        if(entry is not null)
+        {
+            id=entry.Id;
+            await UpdateCash(db,tx,entry,entry with{Status="active",AnnulledAt=null,ContactName=name,Identification=cedula,Reference=invoice,Rubro=CashRubro,ExitType=CashExitType,Comment=comment,AmountCents=cents},now,user,ct);
+        }
+        else
+        {
+            var day=now.AddHours(-6).Date;var year=CashOutApi.Day(day)[..4];int n;
+            await using(var next=Cmd(db,tx,"SELECT ISNULL(MAX(CONVERT(int,RIGHT([Sequence],7))),0)+1 FROM dbo.POS365_CashOut WHERE [Sequence] LIKE @y",("@y",year+"-%")))n=Convert.ToInt32(await next.ExecuteScalarAsync(ct));
+            if(n>9999999)throw new ArgumentException("Consecutivos de salidas agotados para este año.");
+            id=Guid.NewGuid();
+            await using var insert=Cmd(db,tx,"INSERT dbo.POS365_CashOut("+CashOutApi.Columns+") VALUES(@id,@sequence,@day,@day,@name,@ident,@reference,@rubro,@type,@comment,@cents,'active',1,@now,@now,NULL,@user,@user,N'[]')",
+                ("@id",id),("@sequence",year+"-"+n.ToString("D7",CultureInfo.InvariantCulture)),("@day",day),("@name",name),("@ident",cedula),("@reference",invoice),("@rubro",CashRubro),("@type",CashExitType),("@comment",comment),("@cents",cents),("@now",now),("@user",user));
+            await insert.ExecuteNonQueryAsync(ct);
+        }
+        if(!linked)
+        {
+            await using var link=Cmd(db,tx,"INSERT dbo.POS365_PurchaseCashOut(PurchaseId,CashOutId) VALUES(@purchase,@id)",("@purchase",purchase),("@id",id));
+            await link.ExecuteNonQueryAsync(ct);
+        }
+        record["cashOutId"]=id.ToString();
+    }
+    static async Task UpdateCash(SqlConnection db,SqlTransaction tx,CashOutApi.Entry before,CashOutApi.Entry after,DateTime now,string user,CancellationToken ct)
+    {
+        var history=new List<CashOutApi.History>(before.History){new(now,user,before.ContactName,before.Identification,before.Reference,before.Rubro,before.ExitType,before.Comment,before.AmountCents,before.PaymentDate,before.Status)};
+        await using var update=Cmd(db,tx,"UPDATE dbo.POS365_CashOut SET ContactName=@name,Identification=@ident,Reference=@reference,Rubro=@rubro,ExitType=@type,Comment=@comment,AmountCents=@cents,Status=@status,AnnulledAt=@annulled,UpdatedAt=@now,UpdatedBy=@user,Revision=Revision+1,HistoryJson=@history WHERE Id=@id",
+            ("@id",after.Id),("@name",after.ContactName),("@ident",after.Identification),("@reference",after.Reference),("@rubro",after.Rubro),("@type",after.ExitType),("@comment",after.Comment),("@cents",after.AmountCents),
+            ("@status",after.Status),("@annulled",after.AnnulledAt),("@now",now),("@user",user),("@history",JsonSerializer.Serialize(history,CashOutApi.Json)));
+        await update.ExecuteNonQueryAsync(ct);
     }
 }
