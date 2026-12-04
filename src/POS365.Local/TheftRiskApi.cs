@@ -9,14 +9,23 @@ internal static class TheftRiskApi
 {
     internal sealed record Update(Guid ProductId,string? Level,string? Note,bool Active);
     internal sealed record Request(Update[]? Updates);
+    internal sealed record Status(bool Suspended);
     static readonly string[] Levels=["low","medium","high"];
+    // An administrator can suspend the module for a while; the switch is kept in POS365_AppState.
+    const string StatusKey="theftRiskStatus";
+    static async Task<bool> Suspended(SqlConnection db,SqlTransaction? tx,CancellationToken ct)
+    {
+        await using var cmd=new SqlCommand("SELECT Json FROM dbo.POS365_AppState WHERE StateKey=@key",db,tx);
+        cmd.Parameters.Add("@key",SqlDbType.VarChar,50).Value=StatusKey;
+        return await cmd.ExecuteScalarAsync(ct) is string json&&JsonNode.Parse(json)?["suspended"]?.GetValue<bool>()==true;
+    }
     static string Iso(DateTime d)=>DateTime.SpecifyKind(d,DateTimeKind.Utc).ToString("O");
     static JsonObject Risk(SqlDataReader r,int i)=>new(){["level"]=r.GetString(i),["note"]=r.GetString(i+1),["reviewedAt"]=Iso(r.GetDateTime(i+2)),["active"]=r.GetBoolean(i+3),
         ["annulledAt"]=r.IsDBNull(i+4)?null:Iso(r.GetDateTime(i+4))};
     internal static void Map(WebApplication app,string cs)
     {
         var group=app.MapGroup("/api/theft-risk").RequireAuthorization();
-        group.MapGet("",async Task<IResult> (CancellationToken ct)=>{
+        group.MapGet("",async Task<IResult> (HttpContext context,CancellationToken ct)=>{
             try{
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
                 var codes=new Dictionary<Guid,JsonArray>();
@@ -40,7 +49,8 @@ internal static class TheftRiskApi
                         products.Add(new JsonArray(id.ToString(),rd.GetString(1),rd.GetString(2),rd.GetString(3),codes.TryGetValue(id,out var c)?c:new JsonArray(),
                             references.TryGetValue(id,out var reference)?reference:"",rd.IsDBNull(4)?null:Risk(rd,4)));
                     }
-                return Results.Text(new JsonObject{["products"]=products}.ToJsonString(),"application/json");
+                var suspended=await Suspended(db,null,ct);
+                return Results.Text(new JsonObject{["products"]=products,["suspended"]=suspended,["canToggle"]=context.User.IsInRole("Admin")}.ToJsonString(),"application/json");
             }catch(SqlException ex){app.Logger.LogWarning("TheftRisk GET SQL {Number}",ex.Number);return Results.Json(new {error="No se pudo consultar Riesgo de hurto. Inicialice el esquema 23."},statusCode:503);}
         });
         // Active=true saves Alto, Medio or Bajo with a new review date. Active=false annuls the follow-up
@@ -61,6 +71,7 @@ internal static class TheftRiskApi
                 await using var tx=(SqlTransaction)await db.BeginTransactionAsync(ct);
                 await using(var lk=new SqlCommand("DECLARE @r int; EXEC @r=sys.sp_getapplock @Resource=N'POS365.TheftRisk',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=10000; SELECT @r;",db,tx))
                     if(Convert.ToInt32(await lk.ExecuteScalarAsync(ct))<0)return Results.Conflict(new {error="Otra clasificación se está guardando. Reintente."});
+                if(await Suspended(db,tx,ct))return Results.Conflict(new {error="Riesgo de hurto está suspendido. Un administrador debe activarlo."});
                 await using(var create=new SqlCommand("CREATE TABLE #u(ProductId uniqueidentifier NOT NULL PRIMARY KEY,[Level] varchar(12) NOT NULL,Note nvarchar(600) NOT NULL,Active bit NOT NULL);",db,tx))
                     await create.ExecuteNonQueryAsync(ct);
                 using(var bulk=new SqlBulkCopy(db,SqlBulkCopyOptions.Default,tx){DestinationTableName="#u"})
@@ -88,5 +99,30 @@ internal static class TheftRiskApi
             }catch(SqlException ex) when(ex.Number==51023){return Results.Conflict(new {error="Un artículo ya no existe. Actualice la lista."});}
             catch(SqlException ex){app.Logger.LogWarning("TheftRisk POST SQL {Number}",ex.Number);return Results.Json(new {error="No se guardó la clasificación en SQL. Inicialice el esquema 23."},statusCode:503);}
         });
+        // Suspend or activate the module. Takes the same lock as saving, so no save slips past a suspension.
+        group.MapPost("/status",async Task<IResult> (Status req,HttpContext context,CancellationToken ct)=>{
+            var user=context.User.Identity?.Name??"";
+            if(user.Length is <1 or >256)return Results.Forbid();
+            try{
+                await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+                await using var tx=(SqlTransaction)await db.BeginTransactionAsync(ct);
+                await using(var lk=new SqlCommand("DECLARE @r int; EXEC @r=sys.sp_getapplock @Resource=N'POS365.TheftRisk',@LockMode='Exclusive',@LockOwner='Transaction',@LockTimeout=10000; SELECT @r;",db,tx))
+                    if(Convert.ToInt32(await lk.ExecuteScalarAsync(ct))<0)return Results.Conflict(new {error="Otra clasificación se está guardando. Reintente."});
+                await using(var cmd=new SqlCommand("""
+                    IF EXISTS(SELECT 1 FROM dbo.POS365_AppState WHERE StateKey=@key)
+                     UPDATE dbo.POS365_AppState SET Json=@json,Revision=Revision+1,UpdatedAt=SYSUTCDATETIME(),UpdatedBy=@user WHERE StateKey=@key;
+                    ELSE
+                     INSERT dbo.POS365_AppState(StateKey,Json,Revision,UpdatedAt,UpdatedBy) VALUES(@key,@json,1,SYSUTCDATETIME(),@user);
+                    """,db,tx))
+                {
+                    cmd.Parameters.Add("@key",SqlDbType.VarChar,50).Value=StatusKey;
+                    cmd.Parameters.Add("@json",SqlDbType.NVarChar,-1).Value=new JsonObject{["suspended"]=req.Suspended}.ToJsonString();
+                    cmd.Parameters.Add("@user",SqlDbType.NVarChar,256).Value=user;
+                    await cmd.ExecuteNonQueryAsync(ct);
+                }
+                await tx.CommitAsync(ct);
+                return Results.Ok(new {suspended=req.Suspended});
+            }catch(SqlException ex){app.Logger.LogWarning("TheftRisk status SQL {Number}",ex.Number);return Results.Json(new {error="No se pudo cambiar el estado de Riesgo de hurto en SQL."},statusCode:503);}
+        }).RequireAuthorization(p=>p.RequireRole("Admin"));
     }
 }
