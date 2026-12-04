@@ -134,6 +134,26 @@ async function sqlLoadSuppliers(){
 form.elements.proveedor?.addEventListener('focus',sqlFillSuppliers);
 form.elements.proveedor?.addEventListener('mousedown',sqlFillSuppliers);
 sqlLoadSuppliers();
+// Every code of the article in SQL (POS365_ProductIdentifier) that is not already in Código interno,
+// Código de barras, SKU or a code box goes into the next empty "Código de barras adicional" box
+// (adding boxes when needed), so the article shows all its codes and keeps them when saved.
+function sqlShowExtraCodes(codes){
+ const boxes=()=>Array.from(root.querySelectorAll('#art-codigos input'));
+ const shown=new Set([form.elements.codigo.value,form.elements.barras.value,form.elements.sku?.value,
+   ...boxes().map(input=>input.value)].map(value=>String(value??'').trim()).filter(Boolean));
+ for(const raw of codes){
+  const code=String(raw??'').trim();
+  if(!code||shown.has(code))continue;
+  let input=boxes().find(box=>!box.value.trim());
+  if(!input){
+   if(boxes().length>=28)break;
+   root.querySelector('#art-agregar').click();
+   input=boxes().find(box=>!box.value.trim());
+   if(!input)break;
+  }
+  input.value=code;shown.add(code);
+ }
+}
 async function sqlArticleLoad(id){
  const data=await sqlArticleRequest(sqlCatalogUrl+'native/'+id);
  if(!data.product)throw Error('Articulo SQL no encontrado.');
@@ -149,6 +169,7 @@ async function sqlArticleLoad(id){
      photo:data.other?.photo||null,photoSuspended:data.other?.photoSuspended===true};
  // Existing native renderer populates all three tabs and their dependent controls.
  loadTrialProduct(oldStyle);
+ sqlShowExtraCodes(p.codes||[]);
  applyCategoryDefaults(Object.fromEntries((data.general||[]).filter(f=>sqlCategoryNames.includes(f[0])).map(f=>[f[0],f[1]])));
  sqlFillSuppliers();
  sqlNativeCurrent=data;
