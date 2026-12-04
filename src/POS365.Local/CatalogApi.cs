@@ -321,119 +321,10 @@ public static class CatalogApi
         {
             if(article.Product is null || article.Product.Id!=id)
                 throw new ArgumentException("Identificador de artículo incorrecto.");
-            var p=CatalogValidation.Normalize(article.Product);
-            static string CheckedJson(JsonElement value,string field)
-            {
-                if(value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
-                    throw new ArgumentException("Falta información de "+field);
-                var json=value.GetRawText();
-                if(json.Length>(field=="Metadatos"?6000000:1000000))throw new ArgumentException(field+" supera el tamaño permitido.");
-                return json;
-            }
-            var general=CheckedJson(article.General,"General");
-            var costs=CheckedJson(article.Costs,"Costos");
-            var prices=CheckedJson(article.Prices,"Precios");
-            var other=CheckedJson(article.Other,"Metadatos");
-            if(article.General.ValueKind!=JsonValueKind.Array || article.Costs.ValueKind!=JsonValueKind.Array ||
-               article.Prices.ValueKind!=JsonValueKind.Array || article.Other.ValueKind!=JsonValueKind.Object)
-                throw new ArgumentException("Formato de campos del mantenimiento original inválido.");
-            static List<(string Section,int Index,string Name,string Value,bool? Checked)> ParseFields(JsonElement fields,string section)
-            {
-                var rows=new List<(string,int,string,string,bool?)>();
-                var index=0;
-                foreach(var entry in fields.EnumerateArray())
-                {
-                    if(entry.ValueKind!=JsonValueKind.Array || entry.GetArrayLength()<3 ||
-                       entry[0].ValueKind!=JsonValueKind.String)
-                        throw new ArgumentException("Estructura de campos inválida en "+section);
-                    var name=entry[0].GetString()??"";
-                    var value=entry[1].ValueKind==JsonValueKind.String?entry[1].GetString()??"":entry[1].ToString();
-                    var check=entry[2].ValueKind switch
-                    {
-                        JsonValueKind.True => (bool?)true,
-                        JsonValueKind.False => false,
-                        JsonValueKind.Null => null,
-                        _ => throw new ArgumentException("Selección inválida en "+section)
-                    };
-                    if(name.Length is <1 or >150 || value.Length>200000)
-                        throw new ArgumentException("Campo demasiado grande o sin nombre en "+section);
-                    rows.Add((section,index++,name,value,check));
-                    if(index>1500)throw new ArgumentException("Demasiados campos en "+section);
-                }
-                return rows;
-            }
-            var allFields=ParseFields(article.General,"General");
-            allFields.AddRange(ParseFields(article.Costs,"Costos"));
-            allFields.AddRange(ParseFields(article.Prices,"Precios"));
-            if(article.TaxRate is decimal rate &&
-                (rate<0m || rate>100m || decimal.Round(rate,4)!=rate))
-                throw new ArgumentException("Tarifa IVA inválida.");
-            // Supplier-code rules of the original program: a Código proveedor needs a Proveedor, and
-            // one supplier cannot use the same code on two articles.
-            string GeneralValue(string name)=>(allFields.FirstOrDefault(f=>f.Section=="General"&&f.Name==name).Value??"").Trim();
-            var supplierCode=GeneralValue("referencia");
-            var supplier=GeneralValue("proveedor");
-            if(supplier=="Sin asignar")supplier="";
-            if(supplierCode.Length>0&&supplier.Length==0)
-                throw new ArgumentException("Seleccioná un proveedor porque ingresaste un Código proveedor.");
-            var (weight,weightUnit)=WeightFromForm(GeneralValue("volumen"),GeneralValue("unidadVolumen"));
             await using var db=new SqlConnection(connectionString);
             await db.OpenAsync();
             await using var tx=(SqlTransaction)await db.BeginTransactionAsync();
-            if(supplierCode.Length>0)
-            {
-                await using var dup=Cmd(db,tx,"""
-                    SELECT TOP(1) p.Code,p.Name
-                    FROM dbo.POS365_ProductField r WITH (UPDLOCK,HOLDLOCK)
-                    JOIN dbo.POS365_ProductField s WITH (UPDLOCK,HOLDLOCK) ON s.ProductId=r.ProductId
-                        AND s.Section=N'General' AND s.FieldName=N'proveedor' AND LTRIM(RTRIM(s.FieldValue))=@supplier
-                    JOIN dbo.POS365_Product p ON p.ProductId=r.ProductId
-                    WHERE r.Section=N'General' AND r.FieldName=N'referencia' AND LTRIM(RTRIM(r.FieldValue))=@code
-                      AND r.ProductId<>@id
-                    ORDER BY p.Code
-                    """,("@supplier",supplier),("@code",supplierCode),("@id",id));
-                await using var rd=await dup.ExecuteReaderAsync();
-                if(await rd.ReadAsync())
-                    throw new ArgumentException("Producto repetido: este proveedor ya utiliza el código "+supplierCode+
-                        " en el artículo "+rd.GetString(0)+" · "+rd.GetString(1)+".");
-            }
-            await Write(db,tx,p);
-            await using(var cmd=Cmd(db,tx,"UPDATE dbo.POS365_Product SET Weight=@weight,WeightUnit=@unit WHERE ProductId=@id",("@id",id),("@unit",weightUnit)))
-            {
-                var parameter=cmd.Parameters.Add("@weight",SqlDbType.Decimal);parameter.Precision=18;parameter.Scale=4;parameter.Value=(object?)weight??DBNull.Value;
-                await cmd.ExecuteNonQueryAsync();
-            }
-            await using(var cmd=Cmd(db,tx,"""
-                UPDATE dbo.POS365_ProductExtended SET GeneralJson=@general,CostsJson=@costs,
-                    PricesJson=@prices,OtherJson=@other,UpdatedAt=SYSUTCDATETIME()
-                WHERE ProductId=@id;
-                IF @@ROWCOUNT=0
-                   INSERT dbo.POS365_ProductExtended(ProductId,GeneralJson,CostsJson,PricesJson,OtherJson)
-                   VALUES(@id,@general,@costs,@prices,@other);
-                """,("@id",id),("@general",general),("@costs",costs),("@prices",prices),("@other",other)))
-                await cmd.ExecuteNonQueryAsync();
-            await using(var clear=Cmd(db,tx,
-                "DELETE dbo.POS365_ProductField WHERE ProductId=@id",("@id",id)))
-                await clear.ExecuteNonQueryAsync();
-            foreach(var field in allFields)
-            {
-                await using var cmd=Cmd(db,tx,"""
-                    INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked)
-                    VALUES(@id,@section,@index,@name,@value,@checked)
-                    """,("@id",id),("@section",field.Section),("@index",field.Index),
-                    ("@name",field.Name),("@value",field.Value),("@checked",field.Checked));
-                await cmd.ExecuteNonQueryAsync();
-            }
-            if(article.TaxRate is decimal tax)
-            {
-                await using var cmd=Cmd(db,tx,"""
-                    UPDATE dbo.POS365_ProductTax SET TaxRate=@rate,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;
-                    IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductTax(ProductId,TaxRate) VALUES(@id,@rate);
-                    """,("@id",id));
-                var parameter=cmd.Parameters.Add("@rate",SqlDbType.Decimal);
-                parameter.Precision=7;parameter.Scale=4;parameter.Value=tax;
-                await cmd.ExecuteNonQueryAsync();
-            }
+            await SaveNative(db,tx,article);
             var saved=await Read(db,tx,id);
             await tx.CommitAsync();
             return Results.Ok(new {product=saved,extendedSaved=true,fields=new[]{"General","Costos","Precios"}});
@@ -536,6 +427,121 @@ public static class CatalogApi
     }
     static decimal? NullableDecimal(SqlDataReader rd,int i)=>rd.IsDBNull(i)?null:rd.GetDecimal(i);
     static string? NullableString(SqlDataReader rd,int i)=>rd.IsDBNull(i)?null:rd.GetString(i);
+    // The Artículos screen save (also used by Compras for the new articles of an XML, in the purchase transaction).
+    internal static async Task SaveNative(SqlConnection db,SqlTransaction tx,NativeArticle article)
+    {
+        var id=article.Product.Id;
+        var p=CatalogValidation.Normalize(article.Product);
+        static string CheckedJson(JsonElement value,string field)
+        {
+            if(value.ValueKind is JsonValueKind.Null or JsonValueKind.Undefined)
+                throw new ArgumentException("Falta información de "+field);
+            var json=value.GetRawText();
+            if(json.Length>(field=="Metadatos"?6000000:1000000))throw new ArgumentException(field+" supera el tamaño permitido.");
+            return json;
+        }
+        var general=CheckedJson(article.General,"General");
+        var costs=CheckedJson(article.Costs,"Costos");
+        var prices=CheckedJson(article.Prices,"Precios");
+        var other=CheckedJson(article.Other,"Metadatos");
+        if(article.General.ValueKind!=JsonValueKind.Array || article.Costs.ValueKind!=JsonValueKind.Array ||
+           article.Prices.ValueKind!=JsonValueKind.Array || article.Other.ValueKind!=JsonValueKind.Object)
+            throw new ArgumentException("Formato de campos del mantenimiento original inválido.");
+        static List<(string Section,int Index,string Name,string Value,bool? Checked)> ParseFields(JsonElement fields,string section)
+        {
+            var rows=new List<(string,int,string,string,bool?)>();
+            var index=0;
+            foreach(var entry in fields.EnumerateArray())
+            {
+                if(entry.ValueKind!=JsonValueKind.Array || entry.GetArrayLength()<3 ||
+                   entry[0].ValueKind!=JsonValueKind.String)
+                    throw new ArgumentException("Estructura de campos inválida en "+section);
+                var name=entry[0].GetString()??"";
+                var value=entry[1].ValueKind==JsonValueKind.String?entry[1].GetString()??"":entry[1].ToString();
+                var check=entry[2].ValueKind switch
+                {
+                    JsonValueKind.True => (bool?)true,
+                    JsonValueKind.False => false,
+                    JsonValueKind.Null => null,
+                    _ => throw new ArgumentException("Selección inválida en "+section)
+                };
+                if(name.Length is <1 or >150 || value.Length>200000)
+                    throw new ArgumentException("Campo demasiado grande o sin nombre en "+section);
+                rows.Add((section,index++,name,value,check));
+                if(index>1500)throw new ArgumentException("Demasiados campos en "+section);
+            }
+            return rows;
+        }
+        var allFields=ParseFields(article.General,"General");
+        allFields.AddRange(ParseFields(article.Costs,"Costos"));
+        allFields.AddRange(ParseFields(article.Prices,"Precios"));
+        if(article.TaxRate is decimal rate &&
+            (rate<0m || rate>100m || decimal.Round(rate,4)!=rate))
+            throw new ArgumentException("Tarifa IVA inválida.");
+        // Supplier-code rules of the original program: a Código proveedor needs a Proveedor, and
+        // one supplier cannot use the same code on two articles.
+        string GeneralValue(string name)=>(allFields.FirstOrDefault(f=>f.Section=="General"&&f.Name==name).Value??"").Trim();
+        var supplierCode=GeneralValue("referencia");
+        var supplier=GeneralValue("proveedor");
+        if(supplier=="Sin asignar")supplier="";
+        if(supplierCode.Length>0&&supplier.Length==0)
+            throw new ArgumentException("Seleccioná un proveedor porque ingresaste un Código proveedor.");
+        var (weight,weightUnit)=WeightFromForm(GeneralValue("volumen"),GeneralValue("unidadVolumen"));
+        if(supplierCode.Length>0)
+        {
+            await using var dup=Cmd(db,tx,"""
+                SELECT TOP(1) p.Code,p.Name
+                FROM dbo.POS365_ProductField r WITH (UPDLOCK,HOLDLOCK)
+                JOIN dbo.POS365_ProductField s WITH (UPDLOCK,HOLDLOCK) ON s.ProductId=r.ProductId
+                    AND s.Section=N'General' AND s.FieldName=N'proveedor' AND LTRIM(RTRIM(s.FieldValue))=@supplier
+                JOIN dbo.POS365_Product p ON p.ProductId=r.ProductId
+                WHERE r.Section=N'General' AND r.FieldName=N'referencia' AND LTRIM(RTRIM(r.FieldValue))=@code
+                  AND r.ProductId<>@id
+                ORDER BY p.Code
+                """,("@supplier",supplier),("@code",supplierCode),("@id",id));
+            await using var rd=await dup.ExecuteReaderAsync();
+            if(await rd.ReadAsync())
+                throw new ArgumentException("Producto repetido: este proveedor ya utiliza el código "+supplierCode+
+                    " en el artículo "+rd.GetString(0)+" · "+rd.GetString(1)+".");
+        }
+        await Write(db,tx,p);
+        await using(var cmd=Cmd(db,tx,"UPDATE dbo.POS365_Product SET Weight=@weight,WeightUnit=@unit WHERE ProductId=@id",("@id",id),("@unit",weightUnit)))
+        {
+            var parameter=cmd.Parameters.Add("@weight",SqlDbType.Decimal);parameter.Precision=18;parameter.Scale=4;parameter.Value=(object?)weight??DBNull.Value;
+            await cmd.ExecuteNonQueryAsync();
+        }
+        await using(var cmd=Cmd(db,tx,"""
+            UPDATE dbo.POS365_ProductExtended SET GeneralJson=@general,CostsJson=@costs,
+                PricesJson=@prices,OtherJson=@other,UpdatedAt=SYSUTCDATETIME()
+            WHERE ProductId=@id;
+            IF @@ROWCOUNT=0
+               INSERT dbo.POS365_ProductExtended(ProductId,GeneralJson,CostsJson,PricesJson,OtherJson)
+               VALUES(@id,@general,@costs,@prices,@other);
+            """,("@id",id),("@general",general),("@costs",costs),("@prices",prices),("@other",other)))
+            await cmd.ExecuteNonQueryAsync();
+        await using(var clear=Cmd(db,tx,
+            "DELETE dbo.POS365_ProductField WHERE ProductId=@id",("@id",id)))
+            await clear.ExecuteNonQueryAsync();
+        foreach(var field in allFields)
+        {
+            await using var cmd=Cmd(db,tx,"""
+                INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked)
+                VALUES(@id,@section,@index,@name,@value,@checked)
+                """,("@id",id),("@section",field.Section),("@index",field.Index),
+                ("@name",field.Name),("@value",field.Value),("@checked",field.Checked));
+            await cmd.ExecuteNonQueryAsync();
+        }
+        if(article.TaxRate is decimal tax)
+        {
+            await using var cmd=Cmd(db,tx,"""
+                UPDATE dbo.POS365_ProductTax SET TaxRate=@rate,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;
+                IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductTax(ProductId,TaxRate) VALUES(@id,@rate);
+                """,("@id",id));
+            var parameter=cmd.Parameters.Add("@rate",SqlDbType.Decimal);
+            parameter.Precision=7;parameter.Scale=4;parameter.Value=tax;
+            await cmd.ExecuteNonQueryAsync();
+        }
+    }
     static async Task Write(SqlConnection db,SqlTransaction tx,CatalogProduct p)
     {
         string sql=p.Version is null?"""

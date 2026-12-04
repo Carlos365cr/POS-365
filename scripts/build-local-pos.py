@@ -555,11 +555,15 @@ if(!returning)for(const row of main.querySelectorAll('.purchase-table tbody tr')
  sqlPrice1.push({product:String(articleRecordKey(product)),price:normalizePrimaryPrice(Number(raw),product.currency)});
 }
 record.sqlPrice1=sqlPrice1;
+// Articles created from the XML ("¿Desea crear este producto nuevo?") are saved in SQL with the purchase.
+const sqlNewIds=new Set((record.lines||[]).map(line=>String(line.xmlProductId||'')).filter(id=>id.startsWith('xml-')));
+record.sqlNewArticles=xmlPendingArticles.filter(p=>sqlNewIds.has(p.id)).map(p=>({id:p.id,name:p.name,cabys:p.cabys,codes:p.codes,general:p.details.general,costs:p.details.costs,prices:p.details.prices,promotions:p.details.promotions}));
 status.textContent=returning?'Guardando devolución…':'Guardando compra…';
 const saved=await window.sqlPurchaseSave(record,editing?.record);
 const savedAt=editing?trialPurchases.findIndex(p=>p.id===editing.record.id):-1;
 if(savedAt>=0)trialPurchases[savedAt]=saved;else trialPurchases.push(saved);
 discardPurchaseDraft(false);
+xmlPendingArticles=xmlPendingArticles.filter(p=>!sqlNewIds.has(p.id));
 refreshPurchaseLedger();refreshXmlInbox();
 status.textContent=(returning?'Devolución ':'Compra ')+saved.sequence+(editing?' modificada.':' registrada.')+' Existencias por bodega actualizadas en SQL.'+(saved.cashOutId&&saved.credit==='Contado'?' Salida de contado registrada en Control de salidas.':'');
 cashPurchaseSucceeded=Boolean(cashPurchaseReturn);dialog.querySelector('[data-result-close]').textContent=cashPurchaseSucceeded?'Aceptar':'Regresar';
@@ -581,9 +585,8 @@ replace("const rows=await book.rows(sheet),staged=[],skippedCodes=new Set();","c
 # original XML and the server takes the amounts from it, and keeps the XML in Cargas XML as registered.
 replace("async function resolveCatalog(){\nconst data=currentPurchaseXml;if(!data){return;}",
  "async function resolveCatalog(){\nconst data=currentPurchaseXml;if(!data){return;}await window.sqlPurchaseCodesPrefetch(data.rows.flatMap(line=>[line.providerCode,...(line.commercial||[]).map(c=>c.code)]));")
-replace("if(!product&&matches.length===0){const decision=allNew?'yes':await ask('¿Desea crear este producto nuevo?',line.providerCode+' · '+line.name+' · CABYS '+line.cabys,true);if(decision==='all'){allNew=true;}if(decision==='yes'||decision==='all'){product=createXmlPendingProduct(line,supplier.id);catalogChanged=true;}}","")
-replace("' líneas sin artículo vinculado. '","' líneas sin artículo en SQL'+(missing?' (créelas en Artículos con su código de proveedor y este proveedor, y presione Resolver pendientes XML)':'')+'. '")
-replace("'Los artículos nuevos quedan en Propiedad artículo → Pendientes por XML.';refreshXmlImportStatus();}","'';refreshXmlImportStatus();}")
+replace("' líneas sin artículo vinculado. '","' líneas sin artículo vinculado'+(missing?' (presione Resolver pendientes XML para elegirlo o crearlo)':'')+'. '")
+replace("'Los artículos nuevos quedan en Propiedad artículo → Pendientes por XML.';refreshXmlImportStatus();}","'Los artículos nuevos se guardan en SQL (con código, proveedor y código de proveedor) al Procesar la compra.';refreshXmlImportStatus();}")
 replace("||savedTrialProducts.get(id)||null;}\nfunction articleRecordKey","||savedTrialProducts.get(id)||Array.from(savedTrialProducts.values()).find(p=>p.id===id)||null;}\nfunction articleRecordKey")
 # Schema 37: Proceso → Orden de compra saves OC-00001 in SQL and Buscar órdenes loads its articles from SQL.
 replace("try{trialHasEdits=true;await persistPurchaseConfirmed();}\n catch(error){purchaseOrders.pop();",

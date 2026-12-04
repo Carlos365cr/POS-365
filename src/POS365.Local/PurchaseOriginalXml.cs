@@ -22,7 +22,58 @@ internal static partial class PurchaseOriginalApi
     static decimal R5(decimal x)=>Math.Round(x,5,MidpointRounding.AwayFromZero);
     static long C(decimal x)=>(long)Math.Round(x*100m,MidpointRounding.AwayFromZero);
 
-    static async Task<(PurchasePosting.Item[] Items,decimal Charges,decimal Total,string Key)> XmlLines(SqlConnection db,SqlTransaction tx,JsonObject record,string supplierKey,CancellationToken ct)
+    static void SetGeneral(JsonArray fields,string name,string value)
+    {
+        foreach(var f in fields)if(f is JsonArray e&&e.Count>=2&&Str(e[0])==name){e[1]=value;return;}
+        fields.Add(new JsonArray(name,value,null));
+    }
+    static async Task<bool> CodeUsed(SqlConnection db,SqlTransaction tx,string code,CancellationToken ct)
+    {
+        await using var cmd=Cmd(db,tx,"SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE Code=@c) OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier WITH(UPDLOCK,HOLDLOCK) WHERE Identifier=@c) THEN 1 ELSE 0 END",("@c",code));
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct))==1;
+    }
+    // The articles the screen offered to create for XML lines without one ("¿Desea crear este producto nuevo?"),
+    // saved in SQL as the Artículos screen does, with the next numeric code, this supplier and its supplier code.
+    static async Task<Dictionary<string,(Guid Id,string Code)>> NewArticles(SqlConnection db,SqlTransaction tx,JsonObject record,string supplierId,List<XmlRow> rows,CancellationToken ct)
+    {
+        var created=new Dictionary<string,(Guid Id,string Code)>();
+        var list=record["sqlNewArticles"] as JsonArray;record.Remove("sqlNewArticles");
+        if(list is null||list.Count==0)return created;
+        if(list.Count>1000)throw new ArgumentException("Demasiados artículos nuevos en el XML.");
+        var lines=(record["lines"] as JsonArray)?.OfType<JsonObject>().ToList()??[];
+        long next;
+        await using(var max=Cmd(db,tx,"SELECT ISNULL(MAX(CONVERT(bigint,Code)),0) FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE Code NOT LIKE N'%[^0-9]%' AND LEN(Code) BETWEEN 1 AND 15"))
+            next=Convert.ToInt64(await max.ExecuteScalarAsync(ct));
+        foreach(var node in list)
+        {
+            if(node is not JsonObject a||Str(a["id"]) is not {Length:>4 and <=200} key||!key.StartsWith("xml-")||created.ContainsKey(key)
+               ||a["general"] is not JsonArray general||a["costs"] is not JsonArray costs||a["prices"] is not JsonArray prices)
+                throw new ArgumentException("Un artículo nuevo del XML no es válido. Vuelva a cargar el XML.");
+            var used=lines.FirstOrDefault(l=>Str(l["xmlProductId"])==key);
+            if(used is null)continue;
+            var row=int.TryParse(Str((used["xmlSource"] as JsonObject)?["number"]),out var n)&&n>=1&&n<=rows.Count?rows[n-1]:throw new ArgumentException("Un artículo nuevo no corresponde a una línea del XML.");
+            general=(JsonArray)general.DeepClone();
+            string Field(string name)=>general.OfType<JsonArray>().Where(f=>f.Count>=2&&Str(f[0])==name).Select(f=>Str(f[1]).Trim()).FirstOrDefault()??"";
+            var name=Str(a["name"]).Trim();var cabys=Str(a["cabys"]).Trim();var browserCode=Field("codigo");
+            if(name.Length is 0 or >250||!Regex.IsMatch(cabys,@"^\d{13}$")||Field("referencia").Length==0)throw new ArgumentException("El artículo nuevo "+name+" necesita nombre, CABYS y código de proveedor.");
+            string code;
+            do{next++;code=next.ToString(CultureInfo.InvariantCulture).PadLeft(5,'0');}while(await CodeUsed(db,tx,code,ct));
+            SetGeneral(general,"codigo",code);SetGeneral(general,"barras","");SetGeneral(general,"nombre",name);SetGeneral(general,"cabys",cabys);SetGeneral(general,"proveedor",supplierId);
+            // The other commercial codes of the XML line go as extra codes, unless another article already has them.
+            var codes=new List<string>{code};
+            foreach(var c in (a["codes"] as JsonArray)?.Select(Str)??[])
+                if(c.Trim() is {Length:>0 and <=100} extra&&extra!=browserCode&&!codes.Contains(extra,StringComparer.OrdinalIgnoreCase)&&!await CodeUsed(db,tx,extra,ct))codes.Add(extra);
+            var id=Guid.NewGuid();
+            static System.Text.Json.JsonElement El(JsonNode node)=>System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(node.ToJsonString());
+            var other=new JsonObject{["promotions"]=a["promotions"]?.DeepClone()??new JsonObject{["scannerEnabled"]=false,["scaleEnabled"]=false},["origin"]="xml"};
+            await CatalogApi.SaveNative(db,tx,new(new CatalogProduct(id,code,"",name,cabys,true,codes.ToArray(),[new CatalogPrice(0,null,"Colón")],null,null),
+                El(general),El(costs),El(prices),El(other),row.Rate));
+            created[key]=(id,code);
+        }
+        return created;
+    }
+
+    static async Task<(PurchasePosting.Item[] Items,decimal Charges,decimal Total,string Key,Dictionary<string,(Guid Id,string Code)> Created)> XmlLines(SqlConnection db,SqlTransaction tx,JsonObject record,string supplierKey,string supplierId,CancellationToken ct)
     {
         var document=record["xmlDocument"] as JsonObject;
         var base64=Str((document?["originalXml"] as JsonObject)?["base64"]);
@@ -71,6 +122,7 @@ internal static partial class PurchaseOriginalApi
         if(dosPinos){if(assumed>charges)throw new ArgumentException("Los impuestos asumidos de Dos Pinos superan los otros cargos: revisá la conciliación.");charges-=assumed;}
 
         if(record["lines"] is not JsonArray lines||lines.Count!=rows.Count)throw new ArgumentException("Todas las líneas del XML deben quedar en la compra, una vez cada una ("+rows.Count+" líneas).");
+        var created=await NewArticles(db,tx,record,supplierId,rows,ct);
         var items=new PurchasePosting.Item[rows.Count];long sumCents=0;
         foreach(var (node,n) in lines.Select((x,n)=>(x,n+1)))
         {
@@ -78,7 +130,11 @@ internal static partial class PurchaseOriginalApi
                 throw new ArgumentException("Línea "+n+": no corresponde a una línea del XML. Vuelva a cargar el XML.");
             var src=rows[number-1];
             var keyText=Str(line["xmlProductId"]) is {Length:>0} x?x:Str(line["lotProductKey"]);
-            if(!Guid.TryParse(keyText,out var product))throw new ArgumentException("Línea "+n+": "+Str(source["providerCode"])+" no tiene artículo en SQL. Créelo en Artículos con su código de proveedor y vuelva a cargar el XML.");
+            if(created.TryGetValue(keyText,out var made))
+            {
+                keyText=made.Id.ToString();line["xmlProductId"]=keyText;line["lotProductKey"]=keyText;line["code"]=made.Code;
+            }
+            if(!Guid.TryParse(keyText,out var product))throw new ArgumentException("Línea "+n+": "+Str(source["providerCode"])+" no tiene artículo. Vuelva a cargar el XML y créelo cuando la pantalla lo pregunte.");
             await using(var exists=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_Product WHERE ProductId=@id",("@id",product)))
                 if((int)(await exists.ExecuteScalarAsync(ct))! == 0)throw new ArgumentException("Línea "+n+": el artículo ya no existe en SQL.");
             var factorValue=Number(line["xmlBoxFactor"])??1;
@@ -128,6 +184,6 @@ internal static partial class PurchaseOriginalApi
                 ("@key",key),("@supplier",issuerId),("@name",name),("@receiver",receiver),("@date",issued),("@total",XNum(XText(summary,"TotalComprobante"),"el total")),("@xml",doc.ToString(SaveOptions.DisableFormatting)),("@hash",SHA256.HashData(bytes)));
             await save.ExecuteNonQueryAsync(ct);
         }
-        return (items,charges,grand,key);
+        return (items,charges,grand,key,created);
     }
 }
