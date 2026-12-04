@@ -8,8 +8,9 @@ using Microsoft.Data.SqlClient;
 // CXC receipts in SQL Server (schema 20), a port of the original manageCxcReceipts.
 // GET returns clients (Contactos marked as client), their open invoices, balances, receipts and the
 // next number; ?exclude= leaves a receipt out of the invoice balances (modifying it), ?history= lists
-// its versions. POST includes, modifies or annuls a receipt. Invoices come from the balances recorded
-// in Contactos (pendingInvoices); Facturación interna is not migrated yet, so it adds nothing. Notas
+// its versions. POST includes, modifies or annuls a receipt. Invoices are the Facturación interna invoices
+// on credit (schema 41) and the balances recorded in Contactos (pendingInvoices); the credit invoices and
+// returns of the client add to its balance, as in 1.97. Notas
 // Comercial Internos (schema 26) adjust the balances and appear in the ledger. Every write runs under one lock, so two receipts cannot pay the same balance twice.
 internal static partial class CxcApi
 {
@@ -30,6 +31,7 @@ internal static partial class CxcApi
     internal static long? SafeInt(JsonNode? n)
     {
         if(n is null||n.GetValueKind()!=JsonValueKind.Number)return null;
+        if(n is JsonValue v&&v.TryGetValue<long>(out var whole))return Math.Abs(whole)<=9007199254740991?whole:null;
         var d=n.GetValue<double>();
         return Math.Floor(d)==d&&Math.Abs(d)<=9007199254740991d?(long)d:null;
     }
@@ -61,6 +63,12 @@ internal static partial class CxcApi
         if(raw.Trim().Length==0)return 0;
         return (long)Math.Floor(double.Parse(raw,NumberStyles.Float,CultureInfo.InvariantCulture)*100+0.5);
     }
+    // parseInt of JavaScript: the leading whole number of the text, 0 when there is none.
+    internal static int LeadingInt(string raw)
+    {
+        var m=Regex.Match(raw,@"^\s*([+-]?\d{1,6})");
+        return m.Success?int.Parse(m.Groups[1].Value,CultureInfo.InvariantCulture):0;
+    }
     static bool Numeric(string raw)=>raw.Trim().Length==0||double.TryParse(raw,NumberStyles.Float,CultureInfo.InvariantCulture,out var d)&&double.IsFinite(d);
     internal static JsonObject Row(string id,int version,string payload)
     {
@@ -80,8 +88,20 @@ internal static partial class CxcApi
             while(await rd.ReadAsync(ct))receipts.Add(Row(rd.GetString(0),rd.GetInt32(1),rd.GetString(2)));
         var clients=contacts.Select(c=>new JsonObject{["id"]=Str(c["id"]),["code"]=Str(c["code"]),["name"]=Truthy(c["name"])?Str(c["name"]):Str(c["code"]),
             ["cedula"]=Str(c["cedula"]),["phone"]=Field(c,"telefono"),["email"]=Field(c,"correo"),["collector"]=Field(c,"cobrador")}).ToList();
-        // Balances recorded in Contactos (the original's "Saldo registrado").
+        // Facturación interna: each invoice on credit is an invoice to collect, due after its days of credit.
+        var documents=(await InternalDocumentsApi.Records(db,tx,ct)).OfType<JsonObject>().Where(b=>SafeInt(b["inventoryPostingVersion"])==1&&Str(b["status"])!="annulled"&&b["header"] is JsonObject h&&Str(h["credito"])=="Crédito").ToList();
         var invoices=new List<JsonObject>();
+        foreach(var bill in documents)
+        {
+            var header=(JsonObject)bill["header"]!;
+            if(Str(bill["documentKind"])=="return")continue;
+            var amount=(SafeInt(bill["gross"])??0)-(SafeInt(bill["discount"])??0);if(amount<=0)continue;
+            var date=Or(header["fecha"],bill["recordedAt"]);if(date.Length>10)date=date[..10];
+            var due=ValidDate(date)?DateTime.ParseExact(date,"yyyy-MM-dd",CultureInfo.InvariantCulture).AddDays(LeadingInt(Or(header["plazo"],header["diasCredito"]))).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture):"";
+            invoices.Add(new JsonObject{["id"]="internal:"+Str(bill["number"]),["number"]=Str(bill["number"]),["clientId"]=Str(header["clientId"]),["currency"]=Currency(header["moneda"]),
+                ["date"]=date,["due"]=due,["warehouse"]=Str(header["bodega"]),["original"]=amount,["opening"]=amount,["source"]="Facturación interna"});
+        }
+        // Balances recorded in Contactos (the original's "Saldo registrado"), unless the internal invoice is already listed.
         foreach(var contact in contacts)
         {
             var seen=new HashSet<string>();var cid=Str(contact["id"]);
@@ -92,6 +112,7 @@ internal static partial class CxcApi
                 var key=Or(b["id"],b["account"]);var original=SafeInt(b["original"]);var balance=SafeInt(b["balance"]);
                 if(key.Length==0||seen.Contains(key)||original is null||balance is null||balance<0)continue;
                 seen.Add(key);
+                if(invoices.Any(i=>Str(i["clientId"])==cid&&Str(i["number"])==Str(b["account"])))continue;
                 invoices.Add(new JsonObject{["id"]="legacy:"+cid+":"+key,["number"]=Truthy(b["account"])?Str(b["account"]):key,["clientId"]=cid,
                     ["currency"]=Currency(b["currency"]),["date"]=Or(b["date"],null),["due"]=Or(b["due"],null),["warehouse"]=Or(b["warehouse"],null),
                     ["original"]=original,["opening"]=balance,["source"]="Saldo registrado"});
@@ -116,13 +137,14 @@ internal static partial class CxcApi
         foreach(var currency in new[]{"CRC","USD"})
         {
             var cid=Str(contact["id"]);
-            var legacy=invoices.Where(i=>Str(i["clientId"])==cid&&Str(i["currency"])==currency).ToList();
+            var legacy=invoices.Where(i=>Str(i["clientId"])==cid&&Str(i["currency"])==currency&&Str(i["source"])=="Saldo registrado").ToList();
             var raw=currency=="CRC"?Field(contact,"saldoCliente"):Field(contact,"saldoClienteUSD");
             long? explicitOpening=raw!=""&&Numeric(raw)?Cents(raw):null;
             var opening=explicitOpening??legacy.Sum(i=>SafeInt(i["opening"])??0);
             var paid=active.Where(r=>Str(r["clientId"])==cid&&Str(r["currency"])==currency).Sum(r=>SafeInt(r["amount"])??0);
+            var internalTotal=documents.Where(b=>Str(b["header"]!["clientId"])==cid&&Currency(b["header"]!["moneda"])==currency).Sum(b=>(SafeInt(b["gross"])??0)-(SafeInt(b["discount"])??0));
             balances.Add(new JsonObject{["clientId"]=cid,["currency"]=currency,["openingKnown"]=explicitOpening is not null||legacy.Count>0,
-                ["opening"]=opening,["documents"]=0,["notes"]=notes.GetValueOrDefault((cid,currency)),["paid"]=paid,["balance"]=opening+notes.GetValueOrDefault((cid,currency))-paid});
+                ["opening"]=opening,["documents"]=internalTotal,["notes"]=notes.GetValueOrDefault((cid,currency)),["paid"]=paid,["balance"]=opening+internalTotal+notes.GetValueOrDefault((cid,currency))-paid});
         }
         return new Context(clients,invoices,receipts,balances);
     }
@@ -176,6 +198,15 @@ internal static partial class CxcApi
             try{
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
                 var entries=await CommercialNotesApi.LedgerEntries(db,ct);
+                // Facturación interna on credit: invoices raise the balance and returns lower it.
+                foreach(var bill in (await InternalDocumentsApi.Records(db,null,ct)).OfType<JsonObject>())
+                {
+                    if(SafeInt(bill["inventoryPostingVersion"])!=1||bill["header"] is not JsonObject h||Str(h["credito"])!="Crédito")continue;
+                    var amount=(SafeInt(bill["gross"])??0)-(SafeInt(bill["discount"])??0);
+                    entries.Add(new {note=Str(bill["number"]),account="CXC",party=Str(h["clientId"]),partyName=Str(h["clienteNombre"]),currency=Str(h["moneda"])=="Dólar"?"USD":"CRC",
+                        reference=Str(bill["number"]),amount,originalAmount=amount,state="Activa",source=Str(bill["documentKind"])=="return"?"Devolución interna":"Factura interna",
+                        date=Str(h["fecha"]),user=Str(bill["user"])});
+                }
                 await using var cmd=new SqlCommand("SELECT Id,Version,Payload FROM dbo.POS365_CxcReceipt ORDER BY Seq DESC",db);
                 await using var rd=await cmd.ExecuteReaderAsync(ct);
                 while(await rd.ReadAsync(ct))

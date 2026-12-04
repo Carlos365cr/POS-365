@@ -118,6 +118,14 @@ internal static partial class InternalDocumentsApi
         var s=Series(Str(bill["documentKind"]));var number=int.Parse(Str(bill["number"])[s.Prefix.Length..],CultureInfo.InvariantCulture);
         var key=user+"/"+Str(bill["draft"]);
         await Lock(db,tx,ct);
+        var digest=Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(bill.ToJsonString())));
+        // A retry of the same request (the answer was lost) gets the saved document, as in 1.97.
+        await using(var c=Cmd(db,tx,"SELECT Payload FROM dbo.POS365_InternalDocument WHERE Kind=@k AND DraftKey=@d",("@k",s.Kind.ToString()),("@d",key)))
+            if(await c.ExecuteScalarAsync(ct) is string saved&&JsonNode.Parse(saved) is JsonObject previous)
+            {
+                if(Str(previous["requestDigest"])==digest)return previous;
+                throw new Rejected("El documento del reintento no coincide con el ya registrado. Consulte los movimientos antes de volver a incluirlo.",409);
+            }
         await using(var c=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_InternalDocument WHERE Kind=@k AND (Number=@n OR DraftKey=@d)",("@k",s.Kind.ToString()),("@n",number),("@d",key)))
             if(Convert.ToInt32(await c.ExecuteScalarAsync(ct))>0)throw new Rejected("Este documento ya se registró. Consulte los movimientos antes de volver a incluirlo.",409);
         await using(var c=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_InternalDocumentNumber WHERE Kind=@k AND Number=@n AND DraftKey=@d",("@k",s.Kind.ToString()),("@n",number),("@d",key)))
@@ -154,7 +162,7 @@ internal static partial class InternalDocumentsApi
         var record=(JsonObject)bill.DeepClone();
         ((JsonObject)record["header"]!)["clienteNombre"]=clientName;
         record["inventoryPostingVersion"]=1;
-        record["requestDigest"]=Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(bill.ToJsonString())));
+        record["requestDigest"]=digest;
         record["user"]=user;
         record["recordedAt"]=DateTime.UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",CultureInfo.InvariantCulture);
         var documentId=Guid.NewGuid();

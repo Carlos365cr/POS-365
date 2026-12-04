@@ -81,6 +81,14 @@ internal static partial class CommercialNotesApi
                 invoices.Add(new JsonObject{["id"]="purchase:"+id,["number"]=reference.Length>0?reference:id,["party"]=rd.GetString(1),["type"]="proveedor",
                     ["currency"]=rd.GetString(3).Trim()=="USD"?"USD":"CRC",["date"]=rd.GetString(4),["total"]=rd.GetInt64(5),["source"]="Compras"});
             }
+        // Facturación interna (schema 41): the invoices of each client, as 1.97 lists them for a note.
+        foreach(var bill in (await InternalDocumentsApi.Records(db,tx,ct)).OfType<JsonObject>())
+        {
+            if(Str(bill["documentKind"])=="return"||bill["header"] is not JsonObject h||!Truthy(h["clientId"]))continue;
+            var date=Or(h["fecha"],h["date"]);if(date.Length>10)date=date[..10];
+            invoices.Add(new JsonObject{["id"]="internal:"+Str(bill["number"]),["number"]=Str(bill["number"]),["party"]=Str(h["clientId"]),["type"]="cliente",
+                ["currency"]=Currency(Truthy(h["moneda"])?h["moneda"]:h["currency"]),["date"]=date,["total"]=(SafeInt(bill["gross"])??0)-(SafeInt(bill["discount"])??0),["source"]="Facturación interna"});
+        }
         return new Catalog(parties,invoices);
     }
 
