@@ -1088,6 +1088,7 @@ replace('#articulos-cedi .property-scroll th:first-child,#articulos-cedi .proper
 # Usuarios y permisos 1.97 -> Usuarios from SQL Server (schema 39): perfiles and the users (name, last name,
 # profile, e-mail, phone, Usuario de acceso) load from /api/user-directory and each change sends the records
 # that changed; the server answers with both lists. A clave is set by an administrator (/api/auth/users/{id}/password).
+# Permisos saves the assignment of each profile or user in SQL too (as in 1.97 it only keeps it; nothing reads it yet).
 replace("try{await persistPurchaseConfirmed(blockEmail);refresh();status.textContent='Cambio guardado.';return true;}",
  "try{const saved=await sqlDirectorySave(oldUsers,nextUsers,oldProfiles,nextProfiles);userDirectory=saved.users;profileDirectory=saved.profiles;refresh();status.textContent='Cambio guardado.';return true;}")
 replace("function savePassword(userId,secret){","function savePassword(userId,secret){if(window.parent===window)return sqlDirectoryPassword(userId,secret);")
@@ -1139,7 +1140,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  }
  const users=[...menu.querySelectorAll('button')].find(b=>name(b)==='Usuarios y permisos');
  const logout=[...menu.querySelectorAll('button')].find(b=>name(b)==='Cerrar sesión');
- if(users)users.disabled=true;for(const i of [1,2]){const tab=document.getElementById('users-permissions-view-tab-'+i);if(tab){tab.disabled=true;tab.title='Pendiente de migración a SQL Server';}}
+ if(users)users.disabled=true;for(const i of [2]){const tab=document.getElementById('users-permissions-view-tab-'+i);if(tab){tab.disabled=true;tab.title='Pendiente de migración a SQL Server';}}
  if(logout){logout.disabled=false;logout.addEventListener('click',async e=>{e.preventDefault();e.stopImmediatePropagation();try{const r=await fetch('/api/auth/logout',{method:'POST',credentials:'same-origin'});if(!r.ok)throw Error('No se pudo cerrar la sesión');location.replace('/login');}catch(err){alert(err.message);}},true);}
  fetch('/api/auth/me',{cache:'no-store'}).then(r=>{if(!r.ok)throw Error('Sesión no disponible');return r.json();}).then(u=>{shell.dataset.businessName='POS365_DEV';shell.dataset.signedInUser=u.username||'';if(users)users.disabled=!u.admin;if(u.admin)window.sqlDirectoryLoad?.();}).catch(()=>{if(users)users.disabled=true;});
  const props=[...menu.querySelectorAll('button')].filter(b=>['Propiedad artículo','Propiedad de artículo'].includes(name(b))||['Propiedad artículo','Propiedad de artículo'].includes(b.textContent.trim()));
