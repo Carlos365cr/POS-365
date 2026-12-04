@@ -110,7 +110,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -833,6 +833,26 @@ s=s[:fmg_a]+fmg_head+r"""let applied={from:q('[data-fmg-from]').value,to:today,q
 """+fmg_remove+r"""q('[data-fmg-delete]').onclick=()=>{if(!busy&&marked.size)remove.showModal();};remove.querySelector('[data-no]').onclick=()=>{if(!busy)remove.close();};remove.oncancel=e=>{if(busy)e.preventDefault();};remove.querySelector('[data-yes]').onclick=async()=>{if(busy||!marked.size)return;remove.querySelectorAll('button').forEach(b=>b.disabled=true);await saveList({remove:[...marked]},()=>remove.close());remove.querySelectorAll('button').forEach(b=>b.disabled=false);};
  refreshFmgProducts=refresh;refresh();
 }"""+s[fmg_b:]
+# Dashboard POS from SQL Server: the inventory tab reads every SQL product (/api/dashboard/inventory)
+# rebuilt with the fields the original reads, instead of the empty trial catalog. The sales tabs asked
+# the cloud for sales; SQL has no saved sales yet, so they get the SQL products and no sales at once.
+replace("function inventoryStock(product,warehouse=''){",r"""let sqlDashboardData=null;
+async function sqlDashboardLoad(){
+ const r=await fetch('/api/dashboard/inventory',{cache:'no-store'});const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'No se pudo consultar el inventario en SQL Server (HTTP '+r.status+').');
+ sqlDashboardData=data.products.map(([id,code,barcode,name,cabys,includesVAT,price,currency,general,costs,prices,codes,stock])=>({id,code,barcode,name,cabys,includesVAT,price:typeof price==='number'?price:null,currency,codes:[...new Set([code,barcode,...codes].filter(Boolean))],details:{general,costs,prices},...(stock?{stockByWarehouse:stock}:{})}));
+}
+function sqlDashboardProducts(){return sqlDashboardData||[];}
+function sqlSalesAnalysis(port){sqlDashboardLoad().then(()=>port.postMessage({ok:true,data:{sales:[],products:sqlDashboardProducts(),purchases:[],suppliers:[]}}),e=>port.postMessage({ok:false,data:{error:e.message}}));}
+function inventoryStock(product,warehouse=''){""")
+replace("function refreshOptions(){const products=allArticleRecords();","function refreshOptions(){const products=sqlDashboardProducts();")
+replace("const stocks=allArticleRecords().map(p=>inventoryStock(","const stocks=sqlDashboardProducts().map(p=>inventoryStock(")
+replace("rows=[];if(!invalid)for(const product of allArticleRecords()){","rows=[];if(!invalid)for(const product of sqlDashboardProducts()){")
+replace("main.hidden=false;item.classList.add('selected');item.setAttribute('aria-current','page');refreshInventoryDashboard();};",
+ "main.hidden=false;item.classList.add('selected');item.setAttribute('aria-current','page');refreshInventoryDashboard();main.querySelector('[data-inv-status]').textContent='Cargando inventario desde SQL Server…';sqlDashboardLoad().then(()=>refreshInventoryDashboard(),e=>{main.querySelector('[data-inv-status]').textContent=e.message;});};")
+sales_anchor="parent.postMessage({type:'pos365-sales-analysis'},'*',[channel.port2]);"
+if s.count(sales_anchor)!=3: raise RuntimeError('Original POS changed; review sales analysis anchors')
+s=s.replace(sales_anchor,"sqlSalesAnalysis(channel.port2);")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -841,7 +861,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
