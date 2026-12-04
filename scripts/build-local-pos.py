@@ -110,7 +110,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -603,6 +603,31 @@ replace("""installCatalog(root.querySelector('.categories-view'));
 installCategorySearch();""","""installCatalog(root.querySelector('.categories-view'));
 installCategorySearch();
 sqlCategoryLoad();""")
+# Bodegas in SQL Server (schema 15): names and active flags load from /api/warehouses and each
+# rename or switch waits for the server before it is shown.
+replace("warehouseView.append(warehouseStyle,warehouseScroll);","""warehouseView.append(warehouseStyle,warehouseScroll);
+const sqlWarehouseStatus=document.createElement('p');sqlWarehouseStatus.setAttribute('role','status');warehouseView.append(sqlWarehouseStatus);
+function sqlWarehouseApply(items){
+ for(const item of items||[]){const w=warehouseDirectory.find(w=>w.id===item.id);if(w){w.name=item.name;w.active=item.active;w.revision=item.revision;}}
+ refreshWarehouseLabels();renderWarehouseDirectory();
+}
+async function sqlWarehouseLoad(){
+ try{const r=await fetch('/api/warehouses',{cache:'no-store'});const data=await r.json().catch(()=>({}));if(!r.ok)throw Error(data.error||'HTTP '+r.status);sqlWarehouseApply(data.items);}
+ catch(e){sqlWarehouseStatus.textContent='No se pudieron cargar las bodegas desde SQL Server: '+e.message;}
+}
+async function sqlWarehouseSave(w,change){
+ const r=await fetch('/api/warehouses/'+encodeURIComponent(w.id),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({...change,revision:w.revision||0})});
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'No se guardó la bodega en SQL Server (HTTP '+r.status+').');
+ sqlWarehouseStatus.textContent='Bodega guardada en SQL Server.';sqlWarehouseApply(data.items);
+}""")
+replace("w.name=value;refreshWarehouseLabels();persistTrialSnapshot();renderWarehouseDirectory();",
+ "save.disabled=true;sqlWarehouseSave(w,{name:value,active:w.active}).catch(e=>{save.disabled=false;input.setCustomValidity(e.message);input.reportValidity();sqlWarehouseStatus.textContent=e.message;});")
+replace("toggle.onclick=()=>{w.active=!w.active;refreshWarehouseLabels();persistTrialSnapshot();renderWarehouseDirectory();};",
+ "toggle.onclick=()=>{toggle.disabled=true;sqlWarehouseSave(w,{name:w.name,active:!w.active}).catch(e=>{toggle.disabled=false;sqlWarehouseStatus.textContent=e.message;});};")
+replace("""warehouseMenu.addEventListener('click',renderWarehouseDirectory);
+refreshWarehouseLabels();renderWarehouseDirectory();""","""warehouseMenu.addEventListener('click',()=>{sqlWarehouseStatus.textContent='';renderWarehouseDirectory();});
+refreshWarehouseLabels();renderWarehouseDirectory();sqlWarehouseLoad();""")
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>
@@ -611,7 +636,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
