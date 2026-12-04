@@ -33,10 +33,18 @@ public static class CatalogApi
     public static void Map(WebApplication app,string connectionString)
     {
         // Shared read model for the original provider-code and dynamics screens.
-        app.MapGet("/api/catalog/modules", (int? page,int? size)=>Guard(async()=>{
+        app.MapGet("/api/catalog/modules", (int? page,int? size,string? scope,Guid? id)=>Guard(async()=>{
             int n=page??1;if(n<1||n>100000)throw new ArgumentException("Página inválida.");
             // Loading 18k products 100 at a time took ~77 s; the screens ask for 2000 per page (~5 s total).
             int s=size??100;if(s<1||s>2000)throw new ArgumentException("Tamaño de página inválido.");
+            // scope=dynamics: only the products that have a dynamic (switched on, or off but with its dates in
+            // Precios), so Dinámicas does not download the whole catalog; id: one product (Agregar producto).
+            if(scope is not (null or "" or "dynamics"))throw new ArgumentException("Consulta inválida.");
+            var where=id is not null?"WHERE p.ProductId=@id":scope=="dynamics"?"""
+                WHERE CHARINDEX(N'"scannerEnabled":true',e.OtherJson)>0 OR CHARINDEX(N'"scaleEnabled":true',e.OtherJson)>0
+                   OR EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'Precios'
+                      AND f.FieldName IN(N'scannerInicio',N'scannerFin',N'escalaInicio',N'escalaFin') AND LTRIM(RTRIM(f.FieldValue))<>N'')
+                """:"";
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
             // SQL Server 2014 has no JSON functions: identifiers come back as FOR XML and the
             // promotions object is extracted in C#. OtherJson is only sent when it holds promotions,
@@ -54,8 +62,9 @@ public static class CatalogApi
                     ORDER BY f.FieldIndex) provider
                 LEFT JOIN dbo.POS365_PurchaseSupplier supplier ON supplier.SupplierId=provider.FieldValue
                 LEFT JOIN dbo.POS365_Contact contact ON contact.ContactId=provider.FieldValue
+                """+" "+where+" "+"""
                 ORDER BY p.Code,p.ProductId OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
-                """,("@offset",(n-1)*s),("@take",s+1));
+                """,("@offset",(n-1)*s),("@take",s+1),("@id",id));
             await using var rd=await cmd.ExecuteReaderAsync();var items=new List<object>();
             while(await rd.ReadAsync()){
                 JsonElement Fields(int i,string fallback)=>JsonSerializer.Deserialize<JsonElement>(rd.IsDBNull(i)?fallback:rd.GetString(i));

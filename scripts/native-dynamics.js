@@ -5,10 +5,11 @@ async function sqlModulesRequest(url,options={}){
  const r=await fetch(url,{cache:'no-store',...options});const data=await r.json().catch(()=>({}));
  if(!r.ok)throw Error(data.error||'Error SQL HTTP '+r.status);return data;
 }
-async function sqlModulesRead(){
+// extra: '&scope=dynamics' brings only the products that have a dynamic (Dinámicas); none, the whole catalog.
+async function sqlModulesRead(extra=''){
  const products=[];
  for(let page=1;;page++){
-  const data=await sqlModulesRequest('/api/catalog/modules?page='+page+'&size=2000');
+  const data=await sqlModulesRequest('/api/catalog/modules?page='+page+'&size=2000'+extra);
   products.push(...data.items.map(p=>({...p,details:{general:p.general,prices:p.prices,promotions:p.promotions||{}}})));
   if(!data.hasMore)return products;
   if(page===100000)throw Error('El catálogo excede el límite de consulta.');
@@ -79,11 +80,11 @@ function sqlDynamicsRows(products,filters,today){
 async function sqlRefreshDynamics(){
  if(sqlDynamicsLoading)return;
  sqlDynamicsLoading=true;const add=dynamicsMain.querySelector('[data-dynamics-add]');if(add)add.disabled=true;
- dynamicsMain.querySelector('[data-dynamics-count]').textContent='Consultando catálogo SQL…';
+ dynamicsMain.querySelector('[data-dynamics-count]').textContent='Consultando dinámicas en SQL…';
  // Clear the previous list so an old state (e.g. before a change in Artículos) is never shown as current.
  dynamicsMain.querySelector('tbody').replaceChildren();
  try{
-  const products=await sqlModulesRead();sqlDynamicsProducts.clear();
+  const products=await sqlModulesRead('&scope=dynamics');sqlDynamicsProducts.clear();
   for(const p of products)sqlDynamicsProducts.set(p.id,p);renderDynamics();
  }catch(e){sqlDynamicsProducts.clear();renderDynamics();dynamicsMain.querySelector('[data-dynamics-count]').textContent=e.message;}
  finally{sqlDynamicsLoading=false;if(add)add.disabled=false;}
@@ -200,61 +201,69 @@ const dialog=document.createElement('dialog');dialog.className='cabys-dialog';di
 dialog.innerHTML='<header><h3 id="dynamics-add-title">Agregar producto a una dinámica</h3><button type="button" data-cancel>Cancelar</button></header><form novalidate><div style="display:flex;gap:8px;align-items:end"><label style="flex:1">Buscar producto<input type="search" name="busqueda" placeholder="Cualquier código o nombre"></label><button type="button" data-pick>Buscar</button></div><small data-matches aria-live="polite"></small><label>Producto<input name="productoNombre" readonly placeholder="Buscá y seleccioná un producto"></label><input type="hidden" name="producto"><p data-note></p><div class="grid"><label>Precio actual · Precio 1<input name="actual" readonly></label><label>Tipo de dinámica<select name="tipo"><option value="scanner">Venta escáner</option><option value="scale">Venta escala</option></select></label><label data-scanner>Descuento (%)<input name="descuento" inputmode="decimal" type="number" min="0" max="100" step="0.01"></label><label data-scale>Unid. por combo<input name="unidades" type="number" min="1" step="1"></label><label data-scale>Precio por unidad<input name="precio" type="number" min="0" step="0.01"></label><label data-scanner>Precio final<input name="final" readonly></label><label data-scale>Precio del combo<input name="combo" readonly></label><label>Fecha de inicio<input type="date" name="inicio"></label><label>Fecha de finalización<input type="date" name="fin"></label></div><p data-state role="status"></p><p data-error role="alert"></p><footer><button type="submit" class="primary">Guardar dinámica</button></footer></form>';
 dynamicsMain.append(dialog);
 const target=dialog.querySelector('form');const fields=target.elements;
-// Search: a code typed or scanned in full (any of the product's codes) is chosen at once and shown in
-// Producto. A name or a partial code opens a medium picker window listing the similar products.
-const searchLimit=200;
-const normalizeSearch=s=>String(s ?? '').normalize('NFD').replace(/[̀-ͯ]/g,'').toLocaleLowerCase('es').trim();
-// Every code a product can be found by: internal code, main and additional barcodes, supplier
-// reference (the Código proveedor screen's code), SKU and the extra identifiers table.
-const generalCodeFields=['codigo','barras','barras2','barras3','barras4','referencia','sku'];
-function productCodes(product){
-const general=product.details?.general || product.general || [];
-return [product.code,product.barcode,...(product.codes || []),...general.filter(row=>generalCodeFields.includes(row[0])).map(row=>row[1])]
- .map(value=>String(value ?? '').trim()).filter(Boolean);
+// Search in SQL (only the dynamics are loaded on this screen): a code typed or scanned in full (internal,
+// barcode, extra code or supplier reference) is chosen at once and shown in Producto; a name opens a medium
+// picker window listing the matching products. The chosen product is then read in full from SQL.
+let searchSequence=0,searchTimer=0,chosenSequence=0;
+const fullProduct=p=>({...p,details:{general:p.general,prices:p.prices,promotions:p.promotions||{}}});
+async function loadProduct(id){
+const cached=sqlDynamicsProducts.get(id);if(cached){return cached;}
+const data=await sqlModulesRequest('/api/catalog/modules?id='+encodeURIComponent(id));
+if(!data.items?.length){throw new Error('El artículo ya no existe.');}
+const product=fullProduct(data.items[0]);sqlDynamicsProducts.set(product.id,product);return product;
 }
-function findProducts(text){
-const query=normalizeSearch(text);const matches=[],exact=[];let found=0;
-if(query){
-for(const product of sqlDynamicsProducts.values()){
-const codes=productCodes(product).map(normalizeSearch);
-if(codes.includes(query)){exact.push(product);}
-if(!codes.some(code=>code.includes(query)) && !normalizeSearch(product.name).includes(query)){continue;}
-found++;if(matches.length<searchLimit){matches.push(product);}
+async function findProducts(text){
+const query=String(text ?? '').trim();
+if(!query){return {query,exact:[],matches:[],found:0,more:false};}
+const data=await sqlModulesRequest('/api/catalog/products?'+new URLSearchParams({q:query,page:'1'}));
+const items=data.items || [];
+return {query,exact:items.filter(item=>item.exact),matches:items,found:items.length,more:data.hasMore===true};
 }
+async function setProduct(item){
+const sequence=++chosenSequence;
+fields.producto.value='';fields.productoNombre.value=item?(item.code || item.barcode)+' · '+item.name:'';
+if(!item){preview();return null;}
+try{
+const product=await loadProduct(item.id);if(sequence!==chosenSequence){return null;}
+fields.producto.value=product.id;preview();return product;
+}catch(error){if(sequence===chosenSequence){dialog.querySelector('[data-matches]').textContent=error.message;preview();}return null;}
 }
-return {query,exact,matches,found};
-}
-function setProduct(product){
-fields.producto.value=product?product.id:'';
-fields.productoNombre.value=product?(product.code || product.barcode)+' · '+product.name:'';
-preview();
-}
-function chooseProduct(product){
-setProduct(product);
+async function chooseProduct(item){
+const product=await setProduct(item);if(!product){return;}
 dialog.querySelector('[data-matches]').textContent='';
 fields[fields.tipo.value==='scanner'?'descuento':'unidades'].focus();
 }
-function search(){
-const {query,exact,matches,found}=findProducts(fields.busqueda.value);const message=dialog.querySelector('[data-matches]');
-// A code typed or scanned in full wins over products whose codes or names merely contain it.
-if(exact.length===1){setProduct(exact[0]);message.textContent='Código encontrado.';return;}
-if(!exact.length && found===1){setProduct(matches[0]);message.textContent='1 producto encontrado.';return;}
+async function search(){
+const sequence=++searchSequence;const message=dialog.querySelector('[data-matches]');
+if(!fields.busqueda.value.trim()){setProduct(null);message.textContent='Escribí el código o parte del nombre.';return;}
+message.textContent='Buscando en SQL…';
+let result;
+try{result=await findProducts(fields.busqueda.value);}catch(error){if(sequence===searchSequence){message.textContent=error.message;}return;}
+if(sequence!==searchSequence){return;}
+const {exact,matches,found,more}=result;
+// A code typed or scanned in full wins over products whose names merely contain it.
+if(exact.length===1){await setProduct(exact[0]);message.textContent='Código encontrado.';return;}
+if(!exact.length && found===1){await setProduct(matches[0]);message.textContent='1 producto encontrado.';return;}
 setProduct(null);
-message.textContent=!query?'Escribí el código o parte del nombre.':
- !found?'No se encontró ningún producto con ese código o nombre.':
- (exact.length>1?exact.length+' productos tienen ese mismo código':found+' productos parecidos')+'. Presioná Enter o Buscar para elegir uno.';
+message.textContent=!found?'No se encontró ningún producto con ese código o nombre.':
+ (exact.length>1?exact.length+' productos tienen ese mismo código':(more?'Más de '+found:found)+' productos parecidos')+'. Presioná Enter o Buscar para elegir uno.';
 }
 const picker=document.createElement('dialog');picker.className='cabys-dialog';picker.setAttribute('aria-labelledby','dynamics-pick-title');picker.style.width='min(640px,92vw)';
 picker.innerHTML='<header><h3 id="dynamics-pick-title">Seleccionar producto</h3><button type="button" data-cancel>Cancelar</button></header><label>Buscar por nombre o código<input type="search" data-pick-query placeholder="Nombre o código"></label><small data-pick-count aria-live="polite"></small><div data-pick-list role="listbox" aria-label="Productos parecidos" style="max-height:min(360px,55vh);overflow:auto;border:1px solid var(--line,#d9dee3);border-radius:6px;margin-top:6px"></div>';
 dynamicsMain.append(picker);
 const pickQuery=picker.querySelector('[data-pick-query]'),pickList=picker.querySelector('[data-pick-list]');
-function renderPicker(){
-const {query,exact,matches,found}=findProducts(pickQuery.value);
-const shown=exact.length>1?exact.slice(0,searchLimit):exact.length===1?exact:matches;const total=exact.length>1?exact.length:exact.length===1?1:found;
+let pickSequence=0,pickTimer=0;
+async function renderPicker(){
+const sequence=++pickSequence;const count=picker.querySelector('[data-pick-count]');
+if(!pickQuery.value.trim()){pickList.replaceChildren();count.textContent='Escribí el nombre o parte del código.';return;}
+count.textContent='Buscando en SQL…';
+let result;
+try{result=await findProducts(pickQuery.value);}catch(error){if(sequence===pickSequence){pickList.replaceChildren();count.textContent=error.message;}return;}
+if(sequence!==pickSequence){return;}
+const {exact,matches,more}=result;const shown=exact.length?exact:matches;const total=shown.length;
 pickList.replaceChildren();
-picker.querySelector('[data-pick-count]').textContent=!query?'Escribí el nombre o parte del código.':
- !total?'No hay productos parecidos.':
- total+(total===1?' producto':' productos')+(total>searchLimit?'; se muestran los primeros '+searchLimit+'. Escribí más para refinar.':'');
+count.textContent=!total?'No hay productos parecidos.':
+ total+(total===1?' producto':' productos')+(more && !exact.length?'; se muestran los primeros '+total+'. Escribí más para refinar.':'');
 for(const product of shown){
 const item=document.createElement('button');item.type='button';item.setAttribute('role','option');
 item.style.cssText='display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;min-height:0;margin:0;padding:7px 10px;border:0;border-bottom:1px solid var(--line,#eef0f2);border-radius:0;background:none;color:inherit;text-align:left;font:inherit;cursor:pointer';
@@ -264,9 +273,9 @@ const price=document.createElement('span');price.style.whiteSpace='nowrap';price
 item.append(label,price);item.onclick=()=>{picker.close();chooseProduct(product);};pickList.append(item);
 }
 }
-function openPicker(){
-pickQuery.value=fields.busqueda.value.trim();renderPicker();picker.showModal();
-const first=pickList.querySelector('button');(pickQuery.value && first?first:pickQuery).focus();
+async function openPicker(){
+pickQuery.value=fields.busqueda.value.trim();picker.showModal();pickQuery.focus();await renderPicker();
+const first=pickList.querySelector('button');if(pickQuery.value && first && picker.open){first.focus();}
 }
 function preview(){
 const product=sqlDynamicsProducts.get(fields.producto.value);const scanner=fields.tipo.value==='scanner';
@@ -284,17 +293,17 @@ const state=promotionState(true,fields.inicio.value,fields.fin.value);dialog.que
 add.onclick=()=>{
 target.reset();fields.inicio.value=costaRicaDay();fields.fin.value=costaRicaDay();fields.unidades.value='2';fields.descuento.value='';dialog.querySelector('[data-error]').textContent='';search();dialog.showModal();fields.busqueda.focus();
 };
-fields.busqueda.addEventListener('input',search);target.addEventListener('input',preview);target.addEventListener('change',preview);
+fields.busqueda.addEventListener('input',()=>{clearTimeout(searchTimer);searchTimer=setTimeout(search,300);});target.addEventListener('input',preview);target.addEventListener('change',preview);
 // Handled on the field itself so the form-level Enter (which saves) never sees it: Enter, or a
 // scanner's trailing Enter, takes an exact code at once; otherwise it opens the picker window.
-fields.busqueda.addEventListener('keydown',event=>{
+fields.busqueda.addEventListener('keydown',async event=>{
 if(event.key!=='Enter' || event.isComposing){return;}
-event.preventDefault();event.stopPropagation();search();
+event.preventDefault();event.stopPropagation();clearTimeout(searchTimer);await search();
 const product=sqlDynamicsProducts.get(fields.producto.value);
 if(product){chooseProduct(product);}else if(fields.busqueda.value.trim()){openPicker();}
 });
 dialog.querySelector('[data-pick]').onclick=openPicker;
-pickQuery.addEventListener('input',renderPicker);
+pickQuery.addEventListener('input',()=>{clearTimeout(pickTimer);pickTimer=setTimeout(renderPicker,300);});
 pickQuery.addEventListener('keydown',event=>{
 if(event.key==='Enter' && !event.isComposing){event.preventDefault();event.stopPropagation();const items=pickList.querySelectorAll('button');if(items.length===1){items[0].click();}else{items[0]?.focus();}}
 else if(event.key==='ArrowDown'){event.preventDefault();pickList.querySelector('button')?.focus();}
