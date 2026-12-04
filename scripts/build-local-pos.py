@@ -103,125 +103,50 @@ s=s[:start]+'''async function searchPosProducts(){
  }catch(error){if(sequence===sqlSearchSequence)posProductDialog.querySelector('[data-count]').textContent=error.message;}
 }
 '''+s[end:]
-replace('function openPaymentMethod(){',"function openPaymentMethod(){paymentPanel.querySelector('[data-pos-balance]').textContent='Cobro pendiente de migración. No se guardó ninguna venta.';return;\n")
-replace('async function completeTrialPayment(method){',"async function completeTrialPayment(method){throw Error('Ventas SQL pendientes de migración.');\n")
+# Facturación POS sales in SQL Server (schema 27): the original payment flow builds the receipt as before and
+# sends it to /api/pos/sales, which checks the amounts, links each line to a SQL product and gives the box's
+# next invoice number. The sales list is read from SQL so numbering, reports and the returns lookup see them.
+# A lost answer is retried with the same receipt id, so it cannot create a second invoice. Paying with a
+# commercial note and saving returns are not migrated yet and say so without saving anything.
+replace("trialCompletedSales.push(receipt);\ntry{\n await persistPurchaseConfirmed(undefined,activePosVoucher?{kind:'redeem',code:activePosVoucher.code,recordId:receipt.id,cents:activePosVoucher.cents}:undefined);\n}catch(error){",
+ "try{\n Object.assign(receipt,await sqlPosSaleSave(receipt));trialCompletedSales.push(receipt);\n}catch(error){")
+replace("function nextPosInvoiceNumber(sales,box='01'){",r"""let sqlPosPending=null;
+async function sqlPosSalesLoad(){
+ const r=await fetch('/api/pos/sales',{cache:'no-store'});const data=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(data.error||'No se pudieron consultar las ventas en SQL Server (HTTP '+r.status+').');
+ trialCompletedSales=data.sales;try{refreshPosInvoiceNumber();}catch{}
+ return trialCompletedSales;
+}
+async function sqlPosSaleSave(receipt){
+ // crypto.randomUUID needs a secure page; plain HTTP by IP gets a random id built from getRandomValues.
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(receipt.id)){const b=crypto.getRandomValues(new Uint8Array(16));b[6]=b[6]&15|64;b[8]=b[8]&63|128;const h=[...b].map(x=>x.toString(16).padStart(2,'0')).join('');receipt.id=h.slice(0,8)+'-'+h.slice(8,12)+'-'+h.slice(12,16)+'-'+h.slice(16,20)+'-'+h.slice(20);}
+ const key=JSON.stringify([receipt.box,receipt.invoiceDate,receipt.method,receipt.totalCents,receipt.receivedCents,receipt.lines]);
+ if(sqlPosPending?.key===key)receipt.id=sqlPosPending.id;else sqlPosPending={key,id:receipt.id};
+ let r;
+ try{r=await fetch('/api/pos/sales',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(receipt)});}
+ catch(e){throw Error('No hubo respuesta de SQL Server. Vuelva a elegir el pago: no se duplicará la factura.');}
+ const data=await r.json().catch(()=>({}));
+ if(!r.ok){if(r.status<500)sqlPosPending=null;throw Error(data.error||'SQL Server no respondió (HTTP '+r.status+').');}
+ sqlPosPending=null;
+ return data.sale;
+}
+function nextPosInvoiceNumber(sales,box='01'){""")
+replace("paymentDoneDialog.innerHTML='<header><h3 id=\"pos-payment-done-title\">Venta de prueba completada</h3></header><p data-receipt></p><p>Registro local de prueba. Sin cobro bancario ni emisión electrónica.</p>",
+ "paymentDoneDialog.innerHTML='<header><h3 id=\"pos-payment-done-title\">Venta guardada en SQL Server</h3></header><p data-receipt></p><p>Documento interno. Sin cobro bancario ni emisión electrónica.</p>")
+replace("if(trialPosReturns.some(r=>r.id===draftId))throw Error('Esta devolución ya fue registrada.');",
+ "throw Error('Las devoluciones están pendientes de migración a SQL Server. No se guardó nada.');if(trialPosReturns.some(r=>r.id===draftId))throw Error('Esta devolución ya fue registrada.');")
 # 1.97 added more optional parameters (boxSizeOp, internalBillOp, whatsappOps); any list is accepted.
 snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=false,blockEmail,voucherOp[^)]*\)\{',s)
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
 replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
-replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
+replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Las ventas se guardan en SQL Server (sin pago con nota comercial ni devoluciones) y no mueven inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
 # Disable clear while a lookup is in flight, so delayed responses cannot refill a cleared cart.
 s=s.replace("posMain.querySelector('[data-pos-clear]').onclick=()=>{", "posMain.querySelector('[data-pos-clear]').onclick=()=>{if(sqlBusy)return;")
-# Add a draft-only action beside the original payment controls.
-# This NEVER invokes completeTrialPayment or the fiscal/stock paths.
-sql_payment_bridge = r"""
-(() => {
- const sqlKnownProducts = new Map();
- const oldSqlProduct = sqlProduct;
- sqlProduct = async function(code) {
-   const p = await oldSqlProduct(code);
-   if(p && p.id) {
-     for(const key of [p.code,p.barcode,p.name,code]) {
-       if(key)sqlKnownProducts.set(String(key).trim().toLowerCase(),p);
-     }
-   }
-   return p;
- };
- let sqlDraftBusy=false, lastDraftRequest=null;
- function sqlMoney(v){return Number(Number(v).toFixed(4));}
- function findSqlLine(line) {
-   const source=line.product||line.article||line.articulo||line;
-   for(const key of [source.id,source.productId,source.code,source.barcode,source.name,
-                     line.code,line.barcode,line.name,line.description]) {
-     const product=sqlKnownProducts.get(String(key??'').trim().toLowerCase());
-     if(product)return product;
-   }
-   if(lines.length===1 && new Set(sqlKnownProducts.values()).size===1) {
-      const only=[...sqlKnownProducts.values()][0];
-      if(posMain.textContent.includes(only.name))return only;
-   }
-   throw Error('No se pudo identificar de forma segura un articulo de la pantalla. Vuelva a escanearlo.');
- }
- function quantityOf(line,index) {
-   for(const value of [line.quantity,line.qty,line.cantidad,line.cant,line.units,line.count]) {
-     const n=Number(value);
-     if(Number.isInteger(n)&&n>0&&n<=99999)return n;
-   }
-   // Read visible first column only for the single-line POS test.
-   if(lines.length===1 && index===0) {
-      const cells=[...posMain.querySelectorAll('td')];
-      const n=Number(cells[0]?.textContent?.trim());
-      if(Number.isInteger(n)&&n>0&&n<=99999)return n;
-   }
-   throw Error('No se pudo validar la cantidad de la linea '+(index+1)+'.');
- }
- async function sqlSaveDraft() {
-   if(sqlDraftBusy)return;
-   sqlDraftBusy=true;
-   const button=paymentPanel.querySelector('[data-sql-draft-button]');
-   if(button)button.disabled=true;
-   try {
-     if(!Array.isArray(lines)||lines.length===0)throw Error('Agregue articulos antes de guardar.');
-     if(lines.length>100)throw Error('Limite de 100 renglones para la prueba.');
-     const mapped=lines.map((l,i)=>({product:findSqlLine(l),quantity:quantityOf(l,i)}));
-     // Never reuse an idempotency key for different cart contents.
-     const total=sqlMoney(mapped.reduce((sum,l)=>sum+Number(l.product.price)*l.quantity,0));
-     if(!Number.isFinite(total)||total<=0)throw Error('Importes invalidos.');
-     // Confirm the displayed amount agrees before sending any data.
-     const shown=Number(saleExactTotalCents)/100;
-     if(!Number.isFinite(shown)||Math.abs(shown-total)>0.0001)
-       throw Error('El total original no coincide con el precio SQL. Descuentos, promociones e impuestos pendientes de migracion.');
-     if(mapped.length!==1)
-       throw Error('La prueba de IVA automatico admite un solo renglon por ahora.');
-     const productId=mapped[0].product.id;
-     const taxResponse=await fetch('/api/catalog/products/'+encodeURIComponent(productId)+'/tax',{cache:'no-store'});
-     const taxData=await taxResponse.json().catch(()=>({}));
-     if(!taxResponse.ok)throw Error(taxData.error||'No se pudo consultar la tarifa IVA.');
-     if(taxData.rate===null || taxData.rate===undefined)
-       throw Error('Configure una tarifa IVA en Articulos SQL antes de guardar.');
-     if(taxData.includesVAT!==true)
-       throw Error('El calculo con precio sin IVA aun no esta migrado.');
-     const rate=Number(taxData.rate);
-     if(!Number.isFinite(rate)||rate<0||rate>100)throw Error('Tarifa SQL no valida.');
-     const tax=sqlMoney(Math.round((total-total/(1+rate/100))*100)/100);
-     const subtotal=sqlMoney(total-tax);
-     const body={registerCode:'Caja-DEV',expectedTotal:total,
-        lines:[{productId,quantity:mapped[0].quantity,tax:null}],
-        payments:[{method:'EFECTIVO-PRUEBA',amount:total}]};
-     const fingerprint=JSON.stringify(body);
-     if(lastDraftRequest?.fingerprint!==fingerprint)
-       lastDraftRequest={fingerprint,requestId:crypto.randomUUID()};
-     body.requestId=lastDraftRequest.requestId;
-     if(!await pos365Confirm('Guardar BORRADOR SQL de prueba? Total: '+total.toFixed(2)+'; subtotal: '+subtotal.toFixed(2)+'; IVA calculado con tarifa SQL '+rate+'%: '+tax.toFixed(2)+'. No hay validacion fiscal oficial, pago real ni inventario.'))return;
-     const response=await fetch('/api/pos/drafts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-     const data=await response.json().catch(()=>({}));
-     if(!response.ok)throw Error(data.error||'No se confirmo el borrador.');
-     alert('Borrador SQL '+(data.alreadySaved?'ya existente':'guardado')+': '+data.draftId+
-        '\nEstado: Draft. No es factura fiscal. Total: '+data.total);
-   }catch(error){alert('No se guardo el borrador SQL: '+error.message);}
-   finally{sqlDraftBusy=false;if(button)button.disabled=false;}
- }
- // The payment pane is part of the original POS. Add a distinct button rather
- // than hijacking the original Guardar handler, which still must remain blocked.
- setTimeout(()=>{
-   if(!paymentPanel || paymentPanel.querySelector('[data-sql-draft-button]'))return;
-   const button=document.createElement('button');
-   button.type='button';button.dataset.sqlDraftButton='true';
-   button.textContent='Guardar borrador SQL (prueba)';
-   button.style.cssText='padding:8px 12px;background:#176b8b;color:white;border:0;border-radius:6px;margin:8px';
-   button.onclick=sqlSaveDraft;
-   const target=[...paymentPanel.querySelectorAll('button')].find(b=>b.textContent.trim()==='Guardar');
-   if(target)target.after(button);else paymentPanel.append(button);
- },0);
-})();
-"""
-# Inject inside initializePos body so lines and saleExactTotalCents resolve in the
-# same lexical scope. Runtime initialization is deferred until its DOM is ready.
-replace('function initializePos(){', 'function initializePos(){\n'+sql_payment_bridge+'\n')
+
 
 # The original module already captures General, Costs and Prices through
 # captureTrialForm(). Replace its historical Process handler with a SQL transaction.
@@ -748,7 +673,7 @@ async function sqlAppStateLoad(){
   costBasis.addEventListener('change',()=>window.sqlConfigSync());expectedSwitch.addEventListener('click',()=>window.sqlConfigSync());defaultExpectedInput.addEventListener('change',()=>window.sqlConfigSync());
  }catch(e){console.warn('Configuración SQL',e);alert('No se pudo cargar la configuración desde SQL Server: '+e.message);}
 }
-async function restoreTrialState(){sqlAppStateLoad();return;
+async function restoreTrialState(){sqlAppStateLoad();sqlPosSalesLoad().catch(e=>{console.warn('Ventas SQL',e);alert(e.message);});return;
 """)
 # CXC in SQL Server (schema 20): receipts, balances and open invoices come from /api/cxc-receipts
 # with the same rules as the original server. The commercial ledger shows the receipts and the
@@ -849,7 +774,7 @@ s=s[:fmg_a]+fmg_head+r"""let applied={from:q('[data-fmg-from]').value,to:today,q
 }"""+s[fmg_b:]
 # Dashboard POS from SQL Server: the inventory tab reads every SQL product (/api/dashboard/inventory)
 # rebuilt with the fields the original reads, instead of the empty trial catalog. The sales tabs asked
-# the cloud for sales; SQL has no saved sales yet, so they get the SQL products and no sales at once.
+# the cloud for sales; they get the SQL products and the SQL POS sales (schema 27).
 replace("function inventoryStock(product,warehouse=''){",r"""let sqlDashboardData=null;
 async function sqlDashboardLoad(){
  const r=await fetch('/api/dashboard/inventory',{cache:'no-store'});const data=await r.json().catch(()=>({}));
@@ -857,7 +782,7 @@ async function sqlDashboardLoad(){
  sqlDashboardData=data.products.map(([id,code,barcode,name,cabys,includesVAT,price,currency,general,costs,prices,codes,stock])=>({id,code,barcode,name,cabys,includesVAT,price:typeof price==='number'?price:null,currency,codes:[...new Set([code,barcode,...codes].filter(Boolean))],details:{general,costs,prices},...(stock?{stockByWarehouse:stock}:{})}));
 }
 function sqlDashboardProducts(){return sqlDashboardData||[];}
-function sqlSalesAnalysis(port){sqlDashboardLoad().then(()=>port.postMessage({ok:true,data:{sales:[],products:sqlDashboardProducts(),purchases:[],suppliers:[]}}),e=>port.postMessage({ok:false,data:{error:e.message}}));}
+function sqlSalesAnalysis(port){Promise.all([sqlDashboardLoad(),sqlPosSalesLoad()]).then(([,sales])=>port.postMessage({ok:true,data:{sales,products:sqlDashboardProducts(),purchases:[],suppliers:[]}}),e=>port.postMessage({ok:false,data:{error:e.message}}));}
 function inventoryStock(product,warehouse=''){""")
 replace("function refreshOptions(){const products=allArticleRecords();","function refreshOptions(){const products=sqlDashboardProducts();")
 replace("const stocks=allArticleRecords().map(p=>inventoryStock(","const stocks=sqlDashboardProducts().map(p=>inventoryStock(")
