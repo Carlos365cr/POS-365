@@ -920,6 +920,10 @@ replace('<legend>Especificaciones</legend><div class="grid"><label>Volumen<input
 # Propiedad artículo keeps its button for the batch value.
 replace("for(const select of [...categoryLevels.map(l=>form.elements['categoria'+l]),root.querySelector('[data-prop-batch-value]')]){",
  "for(const select of [root.querySelector('[data-prop-batch-value]')]){")
+# Propiedad artículo: narrow frozen columns (Elegir 56 px, then Nombre right beside it; Nombre narrower on a phone),
+# so the rest of the table is visible on small screens.
+replace('#articulos-cedi .property-scroll th:first-child,#articulos-cedi .property-scroll td:first-child{position:sticky;left:0;z-index:3;background:var(--soft);min-width:130px}#articulos-cedi .property-scroll th:nth-child(3),#articulos-cedi .property-scroll td:nth-child(3){position:sticky;left:180px;z-index:3;background:var(--paper);min-width:240px}',
+ '#articulos-cedi .property-scroll th:first-child,#articulos-cedi .property-scroll td:first-child{position:sticky;left:0;z-index:3;background:var(--soft);width:56px;min-width:56px;max-width:56px;box-sizing:border-box;text-align:center}#articulos-cedi .property-scroll td:first-child input[type=checkbox]{width:20px;height:20px;min-height:0;margin:0}#articulos-cedi .property-scroll th:nth-child(3),#articulos-cedi .property-scroll td:nth-child(3){position:sticky;left:56px;z-index:3;background:var(--paper);min-width:240px;max-width:320px;box-shadow:1px 0 0 var(--line)}#articulos-cedi .property-scroll th:first-child,#articulos-cedi .property-scroll th:nth-child(3){z-index:4}@media(max-width:700px){#articulos-cedi .property-scroll th:nth-child(3),#articulos-cedi .property-scroll td:nth-child(3){min-width:140px;max-width:150px;white-space:normal}}')
 body_end=s.lower().rfind('</body>')
 if body_end<0: raise RuntimeError('No se encontro el cierre real del documento POS.')
 s=s[:body_end]+'''<script>

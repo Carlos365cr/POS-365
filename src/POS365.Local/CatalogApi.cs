@@ -210,8 +210,10 @@ public static class CatalogApi
             return Results.Ok(new {version=Convert.ToBase64String(nextVersion),prices=JsonSerializer.Deserialize<JsonElement>(newPrices),promotions=JsonSerializer.Deserialize<JsonElement>(promotions.ToJsonString())});
         })).RequireAuthorization(p=>p.RequireRole("Admin"));
 
-        app.MapGet("/api/catalog/properties", (int? page)=>Guard(async()=>{
+        app.MapGet("/api/catalog/properties", (int? page,int? size)=>Guard(async()=>{
             int n=page??1;if(n<1||n>100000)throw new ArgumentException("Página inválida.");
+            // Propiedad artículo asks for 1000 per page and shows the first page while the rest arrives.
+            int take=size??100;if(take<1||take>2000)throw new ArgumentException("Tamaño de página inválido.");
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
             await using var cmd=Cmd(db,null,"""
                 SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys,p.IncludesVAT,p.Version,
@@ -222,8 +224,8 @@ public static class CatalogApi
                 LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId
                 LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
                 LEFT JOIN dbo.POS365_ProductTax t ON t.ProductId=p.ProductId
-                ORDER BY p.Code,p.ProductId OFFSET @offset ROWS FETCH NEXT 101 ROWS ONLY
-                """,("@offset",(n-1)*100));
+                ORDER BY p.Code,p.ProductId OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
+                """,("@offset",(n-1)*take),("@take",take+1));
             await using var rd=await cmd.ExecuteReaderAsync();var items=new List<object>();
             while(await rd.ReadAsync()){
                 JsonElement Fields(int i)=>JsonSerializer.Deserialize<JsonElement>(rd.IsDBNull(i)?"[]":rd.GetString(i));
@@ -235,7 +237,7 @@ public static class CatalogApi
                     photoSuspended,hasPhoto,
                     price=rd.IsDBNull(11)?(decimal?)null:rd.GetDecimal(11),currency=rd.IsDBNull(12)?"":rd.GetString(12),tax=rd.IsDBNull(13)?(decimal?)null:rd.GetDecimal(13)});
             }
-            return Results.Ok(new {items=items.Take(100),hasMore=items.Count>100});
+            return Results.Ok(new {items=items.Take(take),hasMore=items.Count>take});
         })).RequireAuthorization(p=>p.RequireRole("Admin"));
         app.MapPost("/api/catalog/properties/batch",(PropertyBatch input)=>Guard(async()=>{
             if(input.Items is null || input.Items.Length is <1 or >5000 || input.Items.Select(x=>x.Id).Distinct().Count()!=input.Items.Length)

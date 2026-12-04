@@ -1,6 +1,6 @@
 
 const propStatus=main.querySelector('[data-prop-status]'),propCount=main.querySelector('[data-prop-count]');
-const propSelected=new Set();let propRows=[],propFiltered=[],propPage=0,propBusy=false;
+const propSelected=new Set();let propRows=[],propFiltered=[],propPage=0,propBusy=false,propLoading=false,propLoadSequence=0;
 const propField=(p,section,name)=>p[section]?.find(f=>f[0]===name)?.[1]??'';
 const propGeneral=(p,name)=>propField(p,'general',name);
 const propNormalize=s=>String(s??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
@@ -29,11 +29,11 @@ propPhotoBox.innerHTML='<button type="button" data-prop-images-delete>Eliminar i
 propQuery('.property-batch').after(propPhotoBox);
 const propPhotos=()=>propRows.filter(p=>propSelected.has(p.id)&&p.hasPhoto);
 function propControls(){
- const n=propSelected.size,b=propQuery('[data-prop-batch-process]');b.disabled=propBusy||!n;b.textContent='Procesar seleccionados ('+n+')';
+ const n=propSelected.size,b=propQuery('[data-prop-batch-process]');b.disabled=propBusy||propLoading||!n;b.textContent='Procesar seleccionados ('+n+')';
  const all=propQuery('[data-prop-select-filtered]'),matching=propFiltered.filter(p=>propSelected.has(p.id)).length;
- all.checked=!!propFiltered.length&&matching===propFiltered.length;all.indeterminate=matching>0&&matching<propFiltered.length;
+ all.checked=!!propFiltered.length&&matching===propFiltered.length;all.indeterminate=matching>0&&matching<propFiltered.length;all.disabled=propLoading;
  const photos=propPhotos(),suspend=propQuery('[data-prop-images-suspend]');
- propQuery('[data-prop-images-delete]').disabled=propBusy||!photos.length;suspend.disabled=propBusy||!photos.length;
+ propQuery('[data-prop-images-delete]').disabled=propBusy||propLoading||!photos.length;suspend.disabled=propBusy||propLoading||!photos.length;
  suspend.textContent=photos.length&&photos.every(p=>p.photoSuspended)?'Reactivar imágenes':'Suspender imágenes';
 }
 function propCost(p){
@@ -78,12 +78,12 @@ function propRender(){
   const inputs={};let driver='price',edited=false;
   for(const [label,read] of cols){const td=document.createElement('td'),value=read(p);
    if(['Código de barras','% Gan.','Precio 1','Costo sin IVA','Costo con IVA'].includes(label)){
-    const input=document.createElement('input');input.value=value==null?'':typeof value==='number'?value.toFixed(2):value;input.setAttribute('aria-label',label+' · '+p.name);input.readOnly=label.startsWith('Costo')||(label!=='Código de barras'&&expectedEnabled);inputs[label]=input;td.append(input);
+    const input=document.createElement('input');input.value=value==null?'':typeof value==='number'?value.toFixed(2):value;input.setAttribute('aria-label',label+' · '+p.name);input.readOnly=propLoading||label.startsWith('Costo')||(label!=='Código de barras'&&expectedEnabled);inputs[label]=input;td.append(input);
    }else td.textContent=value??'';row.append(td);
   }
   const price=inputs['Precio 1'],gain=inputs['% Gan.'],barcode=inputs['Código de barras'];
   for(const [el,d] of [[price,'price'],[gain,'gain']])el.oninput=()=>{driver=d;edited=true;try{const v=propPricing(p,d,el.value);if(d==='gain')price.value=v.price.toFixed(2);else gain.value=v.gain==null?'':v.gain.toFixed(2);propMessage('');}catch(e){propMessage(e.message);}};
-  const td=document.createElement('td'),save=document.createElement('button');save.type='button';save.textContent='Guardar';td.append(save);row.append(td);body.append(row);
+  const td=document.createElement('td'),save=document.createElement('button');save.type='button';save.textContent='Guardar';save.disabled=propLoading;if(propLoading)save.title='Espere a que termine la carga.';td.append(save);row.append(td);body.append(row);
   save.onclick=async()=>{
    if(propBusy)return;propBusy=true;main.inert=true;
    try{
@@ -105,13 +105,27 @@ function propRender(){
    }catch(e){propMessage('No se guardó: '+e.message);}finally{propBusy=false;main.inert=false;propControls();}
   };
  }
- propCount.textContent=propFiltered.length+' artículos SQL';propQuery('[data-prop-page]').textContent=pages?'Página '+(propPage+1)+' de '+pages:'';
+ propCount.textContent=propFiltered.length+' artículos SQL'+(propLoading?' (cargando el resto…)':'');propQuery('[data-prop-page]').textContent=pages?'Página '+(propPage+1)+' de '+pages:'';
  propQuery('[data-prop-prev]').disabled=propPage===0;propQuery('[data-prop-next]').disabled=propPage+1>=pages;propControls();
 }
+// Loads the catalog 1000 articles at a time: the first part is shown at once and the rest arrives behind
+// it. Until it finishes, filters cover the articles already loaded and saving or batch changes wait.
 async function propLoad(){
- const rows=[];for(let n=1;n<=500;n++){const result=await propApi('properties?page='+n);rows.push(...result.items);if(!result.hasMore)break;if(n===500)throw Error('Catálogo supera límite de consulta de 50.000 artículos.');}
- propRows=rows;for(const id of propSelected)if(!rows.some(p=>p.id===id))propSelected.delete(id);
- propOptions();propRender();
+ const sequence=++propLoadSequence,rows=[];propLoading=true;
+ try{
+  for(let n=1;;n++){
+   if(n>100)throw Error('Catálogo supera límite de consulta de 100.000 artículos.');
+   const result=await propApi('properties?page='+n+'&size=1000');
+   if(sequence!==propLoadSequence)return false;
+   rows.push(...result.items);
+   if(!result.hasMore)break;
+   if(n===1){propRows=rows.slice();propOptions();propRender();}
+   propMessage('Cargando artículos de SQL… '+rows.length.toLocaleString('es-CR')+' listos. Los filtros incluirán todos al terminar.');
+  }
+ }finally{if(sequence===propLoadSequence)propLoading=false;}
+ propRows=rows;const ids=new Set(rows.map(p=>p.id));for(const id of propSelected)if(!ids.has(id))propSelected.delete(id);
+ propOptions();propRender();propMessage('');
+ return true;
 }
 async function propBatch(field,value,rows){
  if(propBusy||!rows.length)return;if(rows.length>5000){propMessage('Seleccione máximo 5000 artículos por operación.');return;}
@@ -130,4 +144,4 @@ propQuery('[data-prop-xml]').disabled=true;propQuery('[data-prop-xml]').title='P
 propQuery('[data-prop-prev]').onclick=()=>{propPage--;propRender();};propQuery('[data-prop-next]').onclick=()=>{propPage++;propRender();};
 refreshArticleProperties=()=>{if(!main.hidden&&!propBusy)propLoad().catch(e=>propMessage(e.message));};
 for(const other of menu.querySelectorAll('.menu-item')){if(other===item)continue;const previous=other.onclick;other.onclick=function(...args){main.hidden=true;item.classList.remove('selected');return previous?.apply(this,args);};}
-item.onclick=()=>{showConfiguration(false);for(const view of Array.from(root.children).filter(v=>v.tagName==='MAIN'))view.hidden=view!==main;menu.querySelectorAll('.menu-item').forEach(b=>b.classList.remove('selected'));main.hidden=false;item.classList.add('selected');propMessage('Consultando SQL…');propLoad().then(()=>propMessage('')).catch(e=>propMessage(e.message));};
+item.onclick=()=>{showConfiguration(false);for(const view of Array.from(root.children).filter(v=>v.tagName==='MAIN'))view.hidden=view!==main;menu.querySelectorAll('.menu-item').forEach(b=>b.classList.remove('selected'));main.hidden=false;item.classList.add('selected');propMessage('Consultando SQL…');propLoad().catch(e=>propMessage(e.message));};
