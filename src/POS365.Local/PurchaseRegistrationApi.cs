@@ -3,7 +3,7 @@ using System.Data;
 
 internal static class PurchaseRegistrationApi
 {
-    internal sealed record Line(Guid ProductId, decimal Quantity, decimal UnitCost, decimal Discount, decimal Tax);
+    internal sealed record Line(Guid ProductId, decimal Quantity, decimal UnitCost, decimal Discount, decimal Tax, string? Lot = null);
     internal sealed record Request(string SupplierId, string SupplierName, string Reference, DateTimeOffset IssuedAt, string Currency, string PaymentType, string? DocumentKey, Line[] Lines, string Warehouse = "", int CreditDays = 0, decimal ExchangeRate = 1);
     internal static void Map(WebApplication app, string cs)
     {

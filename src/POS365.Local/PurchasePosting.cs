@@ -7,9 +7,11 @@ using System.Xml.Linq;
 
 internal static class PurchasePosting
 {
-    internal sealed record Match(int LineNumber, Guid ProductId, decimal ConversionFactor = 1);
+    internal sealed record Match(int LineNumber, Guid ProductId, decimal ConversionFactor = 1, string? Lot = null);
     internal sealed record XmlRequest(string Warehouse, Match[] Lines);
-    internal sealed record Item(int Number, Guid ProductId, decimal InvoiceQuantity, decimal Factor, decimal Quantity, decimal Gross, decimal Discount, decimal Net, decimal Tax, decimal Total);
+    internal sealed record Item(int Number, Guid ProductId, decimal InvoiceQuantity, decimal Factor, decimal Quantity, decimal Gross, decimal Discount, decimal Net, decimal Tax, decimal Total, string Lot = "");
+    // Optional lot of a purchase line (Lotes): up to 100 characters, empty when the line has none.
+    static string LotText(string? x) => (x?.Trim()??"") is var t && t.Length<=100 ? t : throw new ArgumentException("El lote debe tener como máximo 100 caracteres.");
     internal sealed record Header(string? Key, string SupplierId, string SupplierName, string Reference, DateTimeOffset Date, string Currency, decimal Rate, string Payment, int Days, string Warehouse, decimal Charges, decimal Total);
     static decimal R(decimal x) => Math.Round(x,5,MidpointRounding.AwayFromZero);
     static decimal Money(decimal x) => x>=0 && x<100000000000000m && R(x)==x ? x : throw new ArgumentException("Monto fuera de rango o con mas de cinco decimales.");
@@ -75,7 +77,7 @@ internal static class PurchasePosting
                 var net=Money(N(V(row,"SubTotal")));var lineTotal=Money(N(V(row,"MontoTotalLinea")));var tax=Money(lineTotal-net);
                 if(gross-discount!=net||Math.Abs(R(qty*N(V(row,"PrecioUnitario")))-gross)>0.00001m)throw new ArgumentException("Montos XML inconsistentes en linea "+num);
                 var t=V(row,"ImpuestoNeto");if(t.Length>0&&N(t)!=tax)throw new ArgumentException("Impuesto neto inconsistente en linea "+num);
-                items.Add(new(num,m.ProductId,qty,factor,units,gross,discount,net,tax,lineTotal));
+                items.Add(new(num,m.ProductId,qty,factor,units,gross,discount,net,tax,lineTotal,LotText(m.Lot)));
             }
             if(items.Count!=mappings.Count||items.Select(x=>x.Number).Distinct().Count()!=items.Count)throw new ArgumentException("La conciliacion no corresponde al XML.");
             var charges=Money(Optional(V(summary,"TotalOtrosCargos")));
@@ -92,9 +94,9 @@ internal static class PurchasePosting
         });
         group.MapGet("/history/{id:guid}",async(Guid id,CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-            await using var cmd=Cmd(db,null,"SELECT l.LineNumber,p.Code,p.Name,l.Quantity,l.UnitCost,l.Discount,l.Tax,l.Total FROM dbo.POS365_PurchaseLine l JOIN dbo.POS365_Product p ON p.ProductId=l.ProductId WHERE l.PurchaseId=@id ORDER BY l.LineNumber",("@id",id));
+            await using var cmd=Cmd(db,null,"SELECT l.LineNumber,p.Code,p.Name,l.Quantity,l.UnitCost,l.Discount,l.Tax,l.Total,l.Lot FROM dbo.POS365_PurchaseLine l JOIN dbo.POS365_Product p ON p.ProductId=l.ProductId WHERE l.PurchaseId=@id ORDER BY l.LineNumber",("@id",id));
             var rows=new List<object>();await using var rd=await cmd.ExecuteReaderAsync(ct);
-            while(await rd.ReadAsync(ct))rows.Add(new{number=rd.GetInt32(0),code=rd.GetString(1),name=rd.GetString(2),quantity=rd.GetDecimal(3),cost=rd.GetDecimal(4),discount=rd.GetDecimal(5),tax=rd.GetDecimal(6),total=rd.GetDecimal(7)});
+            while(await rd.ReadAsync(ct))rows.Add(new{number=rd.GetInt32(0),code=rd.GetString(1),name=rd.GetString(2),quantity=rd.GetDecimal(3),cost=rd.GetDecimal(4),discount=rd.GetDecimal(5),tax=rd.GetDecimal(6),total=rd.GetDecimal(7),lot=rd.GetString(8)});
             return Results.Ok(rows);
         });
         group.MapGet("/stock/{id:guid}",async(Guid id,CancellationToken ct)=>{
@@ -109,7 +111,7 @@ internal static class PurchasePosting
         if(!string.IsNullOrWhiteSpace(req.DocumentKey)||req.Lines is null||req.Lines.Length is <1 or >1000||req.Lines.Any(x=>x is null||x.ProductId==Guid.Empty)||req.PaymentType is not ("Cash" or "Credit")||req.Currency is not ("CRC" or "USD")||req.IssuedAt==default||req.CreditDays<0||req.CreditDays>3650||req.ExchangeRate<=0||req.ExchangeRate>1000000||Math.Round(req.ExchangeRate,6)!=req.ExchangeRate||(req.Currency=="CRC"&&req.ExchangeRate!=1))throw new ArgumentException("Datos de compra invalidos.");
         var items=req.Lines.Select((x,i)=>{
             var qty=Positive(x.Quantity);var gross=Money(R(qty*Money(x.UnitCost)));var discount=Money(x.Discount);var net=Money(gross-discount);var tax=Money(x.Tax);
-            return new Item(i+1,x.ProductId,qty,1,qty,gross,discount,net,tax,Money(net+tax));
+            return new Item(i+1,x.ProductId,qty,1,qty,gross,discount,net,tax,Money(net+tax),LotText(x.Lot));
         }).ToArray();
         var h=new Header(null,Text(req.SupplierId,50),Text(req.SupplierName,250),Text(req.Reference,100),req.IssuedAt,req.Currency,req.ExchangeRate,req.PaymentType,req.PaymentType=="Cash"?0:req.CreditDays,Text(req.Warehouse,100),0,Money(items.Sum(x=>x.Total)));
         await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
@@ -122,7 +124,7 @@ internal static class PurchasePosting
         await Run(db,tx,"UPDATE dbo.POS365_PurchaseSupplier SET SupplierName=@name WHERE SupplierId=@supplier; IF @@ROWCOUNT=0 INSERT dbo.POS365_PurchaseSupplier(SupplierId,SupplierName) VALUES(@supplier,@name);",ct,("@supplier",h.SupplierId),("@name",h.SupplierName));
         await Run(db,tx,"INSERT dbo.POS365_Purchase(PurchaseId,DocumentKey,SupplierId,SupplierName,Reference,IssuedAt,Currency,PaymentType,Total,CreatedBy,Warehouse,ExchangeRate,OtherCharges,CreditDays) VALUES(@id,@key,@supplier,@name,@reference,@date,@currency,@payment,@total,@user,@warehouse,@rate,@charges,@days)",ct,("@id",id),("@key",h.Key),("@supplier",h.SupplierId),("@name",h.SupplierName),("@reference",h.Reference),("@date",h.Date),("@currency",h.Currency),("@payment",h.Payment),("@total",h.Total),("@user",ctx.User.Identity?.Name??"Admin"),("@warehouse",h.Warehouse),("@rate",h.Rate),("@charges",h.Charges),("@days",h.Days));
         foreach(var item in items.OrderBy(x=>x.ProductId).ThenBy(x=>x.Number))
-            await Run(db,tx,"INSERT dbo.POS365_PurchaseLine(PurchaseId,LineNumber,ProductId,Quantity,UnitCost,Discount,Tax,Total,InvoiceQuantity,ConversionFactor,NetAmount,GrossAmount) VALUES(@id,@line,@product,@quantity,@cost,@discount,@tax,@total,@invoiceQty,@factor,@net,@gross)",ct,("@id",id),("@line",item.Number),("@product",item.ProductId),("@quantity",item.Quantity),("@cost",Money(R(item.Gross/item.Quantity))),("@discount",item.Discount),("@tax",item.Tax),("@total",item.Total),("@invoiceQty",item.InvoiceQuantity),("@factor",item.Factor),("@net",item.Net),("@gross",item.Gross));
+            await Run(db,tx,"INSERT dbo.POS365_PurchaseLine(PurchaseId,LineNumber,ProductId,Quantity,UnitCost,Discount,Tax,Total,InvoiceQuantity,ConversionFactor,NetAmount,GrossAmount,Lot) VALUES(@id,@line,@product,@quantity,@cost,@discount,@tax,@total,@invoiceQty,@factor,@net,@gross,@lot)",ct,("@lot",item.Lot),("@id",id),("@line",item.Number),("@product",item.ProductId),("@quantity",item.Quantity),("@cost",Money(R(item.Gross/item.Quantity))),("@discount",item.Discount),("@tax",item.Tax),("@total",item.Total),("@invoiceQty",item.InvoiceQuantity),("@factor",item.Factor),("@net",item.Net),("@gross",item.Gross));
         foreach(var g in items.GroupBy(x=>x.ProductId).OrderBy(x=>x.Key))
         {
             var qty=Positive(g.Sum(x=>x.Quantity));var net=Money(R(g.Sum(x=>x.Net)*h.Rate/qty));var taxed=Money(R(g.Sum(x=>x.Total)*h.Rate/qty));
