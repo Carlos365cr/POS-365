@@ -110,20 +110,84 @@ async function searchSqlArticle(){
   if(!query)throw Error('Escriba código o nombre para buscar en SQL.');
   const result=await sqlArticleRequest(sqlCatalogUrl+'products?'+new URLSearchParams({q:query,page:'1'}));
   if(!result.items.length){sqlArticleStatus('No hay coincidencias en POS365_DEV.',true);return;}
-  let item=result.items[0];
-  if(result.items.length>1){
-   const list=result.items.slice(0,15);
-   const selection=prompt('Artículos SQL:\n'+list.map((p,i)=>
-       (i+1)+'. '+p.code+' | '+p.name).join('\n')+
-       '\nSeleccione número (o refine la búsqueda):','1');
-   if(selection===null)return;
-   const n=Number(selection)-1;
-   if(!Number.isInteger(n)||n<0||n>=list.length)throw Error('Selección inválida.');
-   item=list[n];
-  }
-  await sqlArticleLoad(item.id);
+  // A code typed or scanned in full (internal, barcode, extra code or supplier reference) loads at
+  // once, even if other names also contain it; anything else opens the selection window.
+  const exact=result.items.filter(item=>item.exact);
+  const item=exact.length===1?exact[0]:result.items.length===1?result.items[0]:null;
+  if(item){await sqlArticleLoad(item.id);return;}
+  sqlArticleStatus('');
+  openSqlArticlePicker(query,result);
  }catch(error){sqlArticleStatus(error.message,true)}
  finally{sqlNativeBusy=false;}
+}
+// Medium window listing the articles whose name or code matches, to pick the one to load.
+const sqlArticlePicker=document.createElement('dialog');
+sqlArticlePicker.className='cabys-dialog';
+sqlArticlePicker.setAttribute('aria-labelledby','sql-article-pick-title');
+sqlArticlePicker.style.width='min(680px,92vw)';
+sqlArticlePicker.innerHTML='<header><h3 id="sql-article-pick-title">Seleccionar artículo</h3><button type="button" data-cancel>Cancelar</button></header>'+
+ '<label>Buscar por nombre o código<input type="search" data-pick-query placeholder="Nombre o código" autocomplete="off"></label>'+
+ '<small data-pick-count aria-live="polite"></small>'+
+ '<div data-pick-list role="listbox" aria-label="Artículos encontrados" style="max-height:min(380px,55vh);overflow:auto;border:1px solid var(--line,#d9dee3);border-radius:6px;margin-top:6px"></div>';
+root.append(sqlArticlePicker);
+let openSqlArticlePicker;
+{
+ const pickQuery=sqlArticlePicker.querySelector('[data-pick-query]');
+ const pickList=sqlArticlePicker.querySelector('[data-pick-list]');
+ const pickCount=sqlArticlePicker.querySelector('[data-pick-count]');
+ let pickTimer=null,pickGeneration=0;
+ const money=(amount,currency)=>amount==null?'Sin precio':
+   (/d[oó]lar|usd/i.test(currency||'')?'$':'₡')+Number(amount).toLocaleString('es-CR',{minimumFractionDigits:2,maximumFractionDigits:2});
+ function renderSqlArticlePicker(result){
+  pickList.replaceChildren();
+  pickCount.textContent=!result.items.length?'No hay artículos con ese nombre o código.':
+   result.items.length+(result.items.length===1?' artículo':' artículos')+
+   (result.hasMore?'; se muestran los primeros '+result.items.length+'. Escriba más para refinar.':'. Seleccione uno.');
+  for(const product of result.items){
+   const option=document.createElement('button');option.type='button';option.setAttribute('role','option');
+   option.style.cssText='display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;min-height:0;margin:0;padding:7px 10px;border:0;border-bottom:1px solid var(--line,#eef0f2);border-radius:0;background:none;color:inherit;text-align:left;font:inherit;cursor:pointer';
+   const label=document.createElement('span');
+   const name=document.createElement('strong');name.textContent=product.name;
+   const codes=document.createElement('small');codes.style.cssText='display:block;color:#55606b';
+   codes.textContent=[product.code,product.barcode&&product.barcode!==product.code?product.barcode:''].filter(Boolean).join(' · ');
+   label.append(name,codes);
+   const price=document.createElement('span');price.style.whiteSpace='nowrap';price.textContent=money(product.price,product.currency);
+   option.append(label,price);
+   option.onclick=async()=>{
+    sqlArticlePicker.close();
+    try{await sqlArticleLoad(product.id);}catch(error){sqlArticleStatus(error.message,true);}
+   };
+   pickList.append(option);
+  }
+ }
+ async function refreshSqlArticlePicker(){
+  const sequence=++pickGeneration;const q=pickQuery.value.trim();
+  if(!q){pickList.replaceChildren();pickCount.textContent='Escriba el nombre o parte del código.';return;}
+  pickCount.textContent='Buscando…';
+  try{
+   const result=await sqlArticleRequest(sqlCatalogUrl+'products?'+new URLSearchParams({q,page:'1'}));
+   if(sequence===pickGeneration)renderSqlArticlePicker(result);
+  }catch(error){if(sequence===pickGeneration)pickCount.textContent='Error SQL: '+error.message;}
+ }
+ openSqlArticlePicker=(query,result)=>{
+  pickQuery.value=query;renderSqlArticlePicker(result);
+  if(!sqlArticlePicker.open)sqlArticlePicker.showModal();
+  (pickList.querySelector('button')||pickQuery).focus();
+ };
+ pickQuery.addEventListener('input',()=>{clearTimeout(pickTimer);pickTimer=setTimeout(refreshSqlArticlePicker,200);});
+ pickQuery.addEventListener('keydown',event=>{
+  if(event.key==='Enter'&&!event.isComposing){
+   event.preventDefault();event.stopPropagation();
+   const options=pickList.querySelectorAll('button');
+   if(options.length===1)options[0].click();else options[0]?.focus();
+  }else if(event.key==='ArrowDown'){event.preventDefault();pickList.querySelector('button')?.focus();}
+ });
+ pickList.addEventListener('keydown',event=>{
+  const options=[...pickList.querySelectorAll('button')];const index=options.indexOf(document.activeElement);
+  if(event.key==='ArrowDown'){event.preventDefault();options[Math.min(index+1,options.length-1)]?.focus();}
+  else if(event.key==='ArrowUp'){event.preventDefault();(index<=0?pickQuery:options[index-1]).focus();}
+ });
+ sqlArticlePicker.querySelector('[data-cancel]').onclick=()=>sqlArticlePicker.close();
 }
 async function saveSqlArticle(event){
  event.preventDefault();
@@ -148,11 +212,21 @@ async function saveSqlArticle(event){
   });
   if(!result.extendedSaved)throw Error('El servidor no confirmó todos los campos.');
   sqlNativeCurrent={...payload,product:result.product};
+  document.dispatchEvent(new CustomEvent('pos365:product-changed',{detail:{id:result.product.id,source:'articulos'}}));
   sqlArticleStatus('Artículo '+result.product.code+' guardado correctamente en SQL Server. Puede buscarlo en facturación.');
  }catch(error){sqlArticleStatus('No se guardó: '+error.message,true);}
  finally{sqlNativeBusy=false;}
 }
 
+// A dynamic switched on/off or edited in Dinámicas changes this article's Precios tab and version:
+// re-read it if it is the one loaded here, so the switch shows the same state and Procesar
+// does not fail with an outdated version.
+document.addEventListener('pos365:product-changed',async event=>{
+ const {id,source}=event.detail||{};
+ if(source==='articulos'||!id||sqlNativeCurrent?.product?.id!==id)return;
+ try{await sqlArticleLoad(id);sqlArticleStatus('Artículo actualizado con el cambio hecho en Dinámicas.');}
+ catch(error){sqlArticleStatus('Vuelva a buscar el artículo: cambió en Dinámicas. '+error.message,true);}
+});
 
 /*
  * SQL catalog bridge for the original "Buscar artículo" dialog.

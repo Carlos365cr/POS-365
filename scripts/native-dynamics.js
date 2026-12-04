@@ -14,21 +14,74 @@ async function sqlModulesRead(){
   if(page===100000)throw Error('El catálogo excede el límite de consulta.');
  }
 }
-async function sqlDynamicSave(product){
+// A dynamic switched off (here or in Artículos › Precios) keeps its discount or combo and its dates.
+// This finds it whether it is on or off, so Dinámicas can list it as Desactivada and turn it back on.
+function storedPromotion(product){
+ const on=getSalePromotion(product);if(on)return {promotion:on,enabled:true};
+ for(const type of ['scanner','scale']){
+  const p=getSalePromotion({...product,details:{...product.details,promotions:{scannerEnabled:type==='scanner',scaleEnabled:type==='scale'}}});
+  if(p && (p.start || p.end))return {promotion:p,enabled:false};
+ }
+ return null;
+}
+// Tells the other screens (Artículos) that this product changed, so they re-read it from SQL.
+function announceProductChange(id){document.dispatchEvent(new CustomEvent('pos365:product-changed',{detail:{id,source:'dinamicas'}}));}
+async function sqlPromotionState(product,type,enabled){
+ const result=await sqlModulesRequest('/api/catalog/modules/'+encodeURIComponent(product.id)+'/promotion/state',{
+  method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:product.version,type,enabled})});
+ return {...product,version:result.version,details:{...product.details,prices:result.prices,promotions:result.promotions}};
+}
+// Saving turns the dynamic on (a new dynamic, or new dates). keepOff: a dynamic the user switched off
+// stays off when only its discount or combo changes; only the switch or new dates turn it back on.
+async function sqlDynamicSave(product,{keepOff=false}={}){
  if(sqlDynamicsSaving)throw Error('Hay una dinámica guardándose.');
- const p=getSalePromotion(product);if(!p)throw Error('Dinámica incompleta.');
+ const stored=storedPromotion(product);if(!stored)throw Error('Dinámica incompleta.');
+ const p=stored.promotion;
  sqlDynamicsSaving=true;
  try{
   const result=await sqlModulesRequest('/api/catalog/modules/'+encodeURIComponent(product.id)+'/promotion',{
    method:'PUT',headers:{'Content-Type':'application/json'},
    body:JSON.stringify({version:product.version,type:p.type,start:p.start,end:p.end,discount:p.discount??null,units:p.units??null,unitPrice:p.unitPrice??null})});
-  return {...product,version:result.version,details:{...product.details,prices:result.prices,promotions:result.promotions}};
+  let saved={...product,version:result.version,details:{...product.details,prices:result.prices,promotions:result.promotions}};
+  if(keepOff && !stored.enabled)saved=await sqlPromotionState(saved,p.type,false);
+  announceProductChange(saved.id);
+  return saved;
  }finally{sqlDynamicsSaving=false;}
+}
+async function sqlDynamicSwitch(product,type,enabled){
+ if(sqlDynamicsSaving)throw Error('Hay una dinámica guardándose.');
+ sqlDynamicsSaving=true;
+ try{const saved=await sqlPromotionState(product,type,enabled);announceProductChange(saved.id);return saved;}
+ finally{sqlDynamicsSaving=false;}
+}
+// Same filters as the original getDynamicsRows, plus the dynamics that are switched off.
+function sqlDynamicsRows(products,filters,today){
+ const rows=[];
+ const normalize=value=>String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('es').trim();
+ const names=normalize(filters.name).split(/\s+/).filter(Boolean);
+ const code=normalize(filters.code);
+ for(const product of products){
+  if(filters.category3 && normalize(getProductCategory3(product))!==normalize(filters.category3))continue;
+  if(names.length && !names.every(word=>normalize(product.name).includes(word)))continue;
+  if(code && ![product.code,product.barcode,...(product.codes || [])].some(value=>normalize(value).includes(code)))continue;
+  const stored=storedPromotion(product);if(!stored)continue;
+  const promotion=stored.promotion;
+  const dates=promotionState(true,promotion.start,promotion.end,today);
+  const state=stored.enabled?dates:'off';
+  if(filters.status && filters.status!=='all' && state!==filters.status)continue;
+  if((filters.from || filters.to) && (!promotion.start || !promotion.end || promotion.end<promotion.start))continue;
+  if(filters.from && promotion.end<filters.from)continue;
+  if(filters.to && promotion.start>filters.to)continue;
+  rows.push({product,promotion,state,dates,enabled:stored.enabled});
+ }
+ return rows.sort((a,b)=>(a.promotion.start || '').localeCompare(b.promotion.start || '') || String(a.product.code || a.product.barcode).localeCompare(String(b.product.code || b.product.barcode)));
 }
 async function sqlRefreshDynamics(){
  if(sqlDynamicsLoading)return;
  sqlDynamicsLoading=true;const add=dynamicsMain.querySelector('[data-dynamics-add]');if(add)add.disabled=true;
  dynamicsMain.querySelector('[data-dynamics-count]').textContent='Consultando catálogo SQL…';
+ // Clear the previous list so an old state (e.g. before a change in Artículos) is never shown as current.
+ dynamicsMain.querySelector('tbody').replaceChildren();
  try{
   const products=await sqlModulesRead();sqlDynamicsProducts.clear();
   for(const p of products)sqlDynamicsProducts.set(p.id,p);renderDynamics();
@@ -42,7 +95,7 @@ dynamicsMenu.textContent='Dinámicas';
 configurationMenu.before(dynamicsMenu);
 const dynamicsMain=document.createElement('main');
 dynamicsMain.hidden=true;
-dynamicsMain.innerHTML='<h2>Dinámicas</h2><form class="dynamics-filters"><label>Buscar por nombre<input type="search" name="nombre" placeholder="Nombre del producto"></label><label>Buscar por código<input type="search" name="codigo" placeholder="Interno, barras o adicional"></label><label>Desde<input type="date" name="desde"></label><label>Hasta<input type="date" name="hasta"></label><label>Estado<select name="estado"><option value="all">Todos</option><option value="active">Vigente</option><option value="expired">Finalizado</option></select></label><label>Categoría 3<select name="categoria3"><option value="">Todas</option></select></label><button type="submit">Buscar</button></form><small>Se muestran las promociones cuya vigencia coincide con el rango de fechas.</small><p data-dynamics-count aria-live="polite"></p><div class="dynamics-table-wrap"><table class="dynamics-table"><thead><tr><th scope="col">Código</th><th scope="col">Producto</th><th scope="col" data-tooltip="Precio 1 del artículo">Precio actual</th><th scope="col">Dinámica</th><th scope="col">Promoción</th><th scope="col">Inicio</th><th scope="col">Finalización</th><th scope="col">Estado</th><th scope="col">Fechas</th><th scope="col">Modificar dinámica</th></tr></thead><tbody></tbody></table></div><p data-dynamics-message aria-live="polite"></p>';
+dynamicsMain.innerHTML='<h2>Dinámicas</h2><form class="dynamics-filters"><label>Buscar por nombre<input type="search" name="nombre" placeholder="Nombre del producto"></label><label>Buscar por código<input type="search" name="codigo" placeholder="Interno, barras o adicional"></label><label>Desde<input type="date" name="desde"></label><label>Hasta<input type="date" name="hasta"></label><label>Estado<select name="estado"><option value="all">Todos</option><option value="active">Vigente</option><option value="expired">Finalizado</option><option value="scheduled">Programado</option><option value="off">Desactivado</option></select></label><label>Categoría 3<select name="categoria3"><option value="">Todas</option></select></label><button type="submit">Buscar</button></form><small>Se muestran las promociones cuya vigencia coincide con el rango de fechas.</small><p data-dynamics-count aria-live="polite"></p><div class="dynamics-table-wrap"><table class="dynamics-table"><thead><tr><th scope="col">Código</th><th scope="col">Producto</th><th scope="col" data-tooltip="Precio 1 del artículo">Precio actual</th><th scope="col">Dinámica</th><th scope="col">Promoción</th><th scope="col">Inicio</th><th scope="col">Finalización</th><th scope="col">Estado</th><th scope="col">Fechas</th><th scope="col">Modificar dinámica</th></tr></thead><tbody></tbody></table></div><p data-dynamics-message aria-live="polite"></p>';
 root.append(dynamicsMain);
 const dynamicsFilters=dynamicsMain.querySelector('form');
 const dynamicsDateDialog=document.createElement('dialog');
@@ -50,7 +103,7 @@ dynamicsDateDialog.className='cabys-dialog';
 dynamicsDateDialog.setAttribute('aria-labelledby','dynamics-date-title');
 dynamicsDateDialog.innerHTML='<header><h3 id="dynamics-date-title">Modificar fechas</h3><button type="button" data-cancel>Cancelar</button></header><p data-product></p><form><div class="grid"><label>Fecha de inicio<input type="date" name="inicio" required></label><label>Fecha de finalización<input type="date" name="fin" required></label></div><p role="alert" data-error></p><footer><button type="submit" class="primary">Guardar fechas</button></footer></form>';
 dynamicsMain.append(dynamicsDateDialog);
-const sqlDynamicNote=document.createElement('p');sqlDynamicNote.textContent='Las dinámicas se guardan en SQL. Aplicación automática en caja y avisos de vencimiento pendientes.';dynamicsMain.querySelector('h2').after(sqlDynamicNote);
+const sqlDynamicNote=document.createElement('p');sqlDynamicNote.textContent='Las dinámicas se guardan en SQL y se aplican en Facturación POS (Precio 1). Avisos de vencimiento pendientes.';dynamicsMain.querySelector('h2').after(sqlDynamicNote);
 let editingDynamic=null;
 function openDynamicsDates(item){
 editingDynamic={id:item.product.id,type:item.promotion.type};
@@ -72,7 +125,7 @@ if(!product){throw new Error('El artículo ya no existe.');}
 const updated=await sqlDynamicSave(withPromotionDates(product,editingDynamic.type,fields.inicio.value,fields.fin.value));
 sqlDynamicsProducts.set(updated.id,updated);renderDynamics();
 dynamicsDateDialog.close();
-dynamicsMain.querySelector('[data-dynamics-message]').textContent='Fechas actualizadas para '+updated.name+'.';
+dynamicsMain.querySelector('[data-dynamics-message]').textContent='Fechas actualizadas para '+updated.name+'. La dinámica quedó activada.';
 }catch(error){dynamicsDateDialog.querySelector('[data-error]').textContent=error.message;}
 };
 const dynamicsTermsDialog=document.createElement('dialog');
@@ -89,7 +142,7 @@ const fields=dynamicsTermsDialog.querySelector('form').elements;
 for(const name of ['final','combo','ahorro','totalPrueba']){fields[name].value='—';}
 try{
 const updated=withPromotionTerms(product,editingTerms.type,{units:fields.cantidad.value,unitPrice:fields.precio.value,discount:fields.descuento.value});
-const promotion=getSalePromotion(updated);
+const promotion=storedPromotion(updated).promotion;
 const hasPrice=typeof product.price==='number' && product.price>0;
 if(promotion.type==='scanner'){
 fields.final.value=hasPrice?formatPosProductMoney(Number((product.price*(1-promotion.discount/100)).toFixed(2)),product.currency):'Sin precio';
@@ -102,7 +155,7 @@ if(hasPrice && Number.isInteger(units) && units>0){fields.totalPrueba.value=form
 }catch(error){}
 }
 function openDynamicsTerms(item){
-editingTerms={id:item.product.id,type:item.promotion.type};
+editingTerms={id:item.product.id,type:item.promotion.type,enabled:item.enabled};
 dynamicsTermsDialog.querySelector('[data-product]').textContent=(item.product.code || item.product.barcode)+' · '+item.product.name;
 dynamicsTermsDialog.querySelector('[data-kind]').textContent=item.promotion.type==='scanner'?'Venta escáner':'Venta escala';
 dynamicsTermsDialog.querySelectorAll('[data-scanner]').forEach(node=>{node.hidden=item.promotion.type!=='scanner';});
@@ -127,7 +180,7 @@ const fields=dynamicsTermsDialog.querySelector('form').elements;
 try{
 const product=sqlDynamicsProducts.get(editingTerms.id);
 if(!product){throw new Error('El artículo ya no existe.');}
-const updated=await sqlDynamicSave(withPromotionTerms(product,editingTerms.type,{units:fields.cantidad.value,unitPrice:fields.precio.value,discount:fields.descuento.value}));
+const updated=await sqlDynamicSave(withPromotionTerms(product,editingTerms.type,{units:fields.cantidad.value,unitPrice:fields.precio.value,discount:fields.descuento.value}),{keepOff:editingTerms.enabled===false});
 sqlDynamicsProducts.set(updated.id,updated);renderDynamics();
 dynamicsTermsDialog.close();dynamicsMain.querySelector('[data-dynamics-message]').textContent='Dinámica actualizada para '+updated.name+'.';
 }catch(error){dynamicsTermsDialog.querySelector('[data-error]').textContent=error.message;}
@@ -220,7 +273,7 @@ const product=sqlDynamicsProducts.get(fields.producto.value);const scanner=field
 dialog.querySelectorAll('[data-scanner]').forEach(element=>{element.hidden=!scanner;});dialog.querySelectorAll('[data-scale]').forEach(element=>{element.hidden=scanner;});
 fields.actual.value=product && product.price!==null?formatPosProductMoney(product.price,product.currency):'Sin precio';
 fields.final.value='';fields.combo.value='';
-dialog.querySelector('[data-note]').textContent=product && getSalePromotion(product)?'Este artículo ya tiene una dinámica. Guardar reemplazará sus condiciones; solo una puede estar habilitada.':'';
+dialog.querySelector('[data-note]').textContent=product && storedPromotion(product)?'Este artículo ya tiene una dinámica. Guardar reemplazará sus condiciones; solo una puede estar habilitada.':'';
 if(product){
 const discount=Number(fields.descuento.value),units=Number(fields.unidades.value),price=Number(fields.precio.value);
 if(scanner && product.price!==null && fields.descuento.value!=='' && Number.isFinite(discount) && discount>=0 && discount<=100){fields.final.value=formatPosProductMoney(product.price*(1-discount/100),product.currency);}
@@ -263,7 +316,7 @@ updated=withPromotionTerms(updated,type,{discount:fields.descuento.value,units:f
 updated={...updated,details:{...updated.details,promotions:{scannerEnabled:type==='scanner',scaleEnabled:type==='scale'}}};
 updated=await sqlDynamicSave(updated);
 sqlDynamicsProducts.set(updated.id,updated);renderDynamics();dialog.close();
-dynamicsMain.querySelector('[data-dynamics-message]').textContent='Dinámica guardada para '+updated.name+'. Aplicación automática en caja y avisos de vencimiento pendientes.';
+dynamicsMain.querySelector('[data-dynamics-message]').textContent='Dinámica guardada y activada para '+updated.name+'. Se aplica en Facturación POS dentro de sus fechas.';
 }catch(error){dialog.querySelector('[data-error]').textContent=error.message;}
 };
 bindForm(target);
@@ -281,15 +334,33 @@ const from=dynamicsFilters.elements.desde.value;
 const to=dynamicsFilters.elements.hasta.value;
 const body=dynamicsMain.querySelector('tbody');body.replaceChildren();
 if(from && to && from>to){dynamicsMain.querySelector('[data-dynamics-count]').textContent='La fecha Hasta debe ser igual o posterior a Desde.';return;}
-const rows=getDynamicsRows(Array.from(sqlDynamicsProducts.values()),{from,to,status:dynamicsFilters.elements.estado.value,name:dynamicsFilters.elements.nombre.value,code:dynamicsFilters.elements.codigo.value,category3:dynamicsFilters.elements.categoria3.value},costaRicaDay());
+const rows=sqlDynamicsRows(Array.from(sqlDynamicsProducts.values()),{from,to,status:dynamicsFilters.elements.estado.value,name:dynamicsFilters.elements.nombre.value,code:dynamicsFilters.elements.codigo.value,category3:dynamicsFilters.elements.categoria3.value},costaRicaDay());
 const date=value=>value?value.split('-').reverse().join('/'):'—';
 const labels={active:'Vigente',expired:'Finalizado',scheduled:'Programado',incomplete:'Sin fechas',invalid:'Fechas inválidas'};
 for(const item of rows){
 const row=document.createElement('tr');
 const condition=item.promotion.type==='scanner'?item.promotion.discount.toLocaleString('es-CR',{maximumFractionDigits:2})+'% de descuento':item.promotion.units+' por '+formatPosProductMoney(item.promotion.units*item.promotion.unitPrice,item.product.currency);
 const currentPrice=typeof item.product.price==='number' && item.product.price>0?formatPosProductMoney(item.product.price,item.product.currency):'Sin precio';
-for(const value of [item.product.code || item.product.barcode,item.product.name,currentPrice,item.promotion.type==='scanner'?'Venta escáner':'Venta escala',condition,date(item.promotion.start),date(item.promotion.end),(labels[item.state] || item.state)+' · '+(item.state==='active'?'Activada':'Desactivada')]){const cell=document.createElement('td');cell.textContent=value;row.append(cell);}
+for(const value of [item.product.code || item.product.barcode,item.product.name,currentPrice,item.promotion.type==='scanner'?'Venta escáner':'Venta escala',condition,date(item.promotion.start),date(item.promotion.end),item.enabled?(labels[item.dates] || item.dates):'Desactivada'+(item.dates==='active'?' (vigente)':'')]){const cell=document.createElement('td');cell.textContent=value;row.append(cell);}
 row.lastElementChild.dataset.state=item.state;
+// Same Activada/Desactivada switch as Artículos › Precios. Switched off, the dynamic does not apply
+// even within its dates, until it is switched on again or its dates are changed.
+const toggle=document.createElement('button');toggle.type='button';toggle.className='status-switch cursor-interaction';toggle.setAttribute('role','switch');
+toggle.setAttribute('aria-checked',String(item.enabled));toggle.setAttribute('aria-label',(item.enabled?'Desactivar':'Activar')+' dinámica de '+item.product.name);
+toggle.style.cssText='display:flex;margin-top:4px';
+toggle.innerHTML='<span class="switch-track" aria-hidden="true"></span><span class="switch-label"></span>';toggle.querySelector('.switch-label').textContent=item.enabled?'Activada':'Desactivada';
+toggle.onclick=async()=>{
+ const message=dynamicsMain.querySelector('[data-dynamics-message]');toggle.disabled=true;
+ try{
+  const updated=await sqlDynamicSwitch(item.product,item.promotion.type,!item.enabled);
+  sqlDynamicsProducts.set(updated.id,updated);renderDynamics();
+  message.textContent='Dinámica '+(item.enabled?'desactivada':'activada')+' para '+updated.name+'.'+(item.enabled?' No se aplica en caja aunque esté vigente.':'');
+ }catch(error){
+  toggle.disabled=false;message.textContent=error.message;
+  if(/cambió/i.test(error.message))sqlRefreshDynamics();
+ }
+};
+row.lastElementChild.append(toggle);
 const actions=document.createElement('td');const edit=document.createElement('button');edit.type='button';edit.textContent='Modificar fechas';edit.onclick=()=>openDynamicsDates(item);actions.append(edit);row.append(actions);
 const terms=document.createElement('td');const modify=document.createElement('button');modify.type='button';modify.textContent='Modificar dinámica';modify.onclick=()=>openDynamicsTerms(item);terms.append(modify);row.append(terms);
 body.append(row);

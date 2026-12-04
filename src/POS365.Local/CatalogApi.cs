@@ -24,6 +24,7 @@ public static class CatalogApi
         catch(SqlException e) { return Results.Json(new {error="No se completo la operacion SQL. Verifique conexion y ejecute -Inicializar.",sqlError=e.Number},statusCode:503); }
     }
     public sealed record PromotionEdit(string Version,string Type,string Start,string End,decimal? Discount,int? Units,decimal? UnitPrice);
+    public sealed record PromotionSwitch(string Version,string Type,bool Enabled);
     public sealed record PropertyVersion(Guid Id,string Version);
     public sealed record PropertyBatch(string Field,string? Value,PropertyVersion[] Items);
     public sealed record NativeArticle(CatalogProduct Product, JsonElement General, JsonElement Costs,
@@ -140,6 +141,59 @@ public static class CatalogApi
                     """,("@id",id),("@index",f.Index),("@name",f.Name),("@value",f.Value),("@checked",f.Checked));
                 await field.ExecuteNonQueryAsync();
             }
+            byte[] nextVersion;
+            await using(var readVersion=Cmd(db,tx,"SELECT Version FROM dbo.POS365_Product WHERE ProductId=@id",("@id",id)))nextVersion=(byte[])(await readVersion.ExecuteScalarAsync())!;
+            await tx.CommitAsync();
+            return Results.Ok(new {version=Convert.ToBase64String(nextVersion),prices=JsonSerializer.Deserialize<JsonElement>(newPrices),promotions=JsonSerializer.Deserialize<JsonElement>(promotions.ToJsonString())});
+        })).RequireAuthorization(p=>p.RequireRole("Admin"));
+
+        // The Activada/Desactivada switch of Dinámicas: the same flags the Precios tab writes
+        // (promotions.scannerEnabled/scaleEnabled and the descScanner check), keeping the
+        // discount, combo and dates so the dynamic can be turned back on as it was.
+        app.MapPut("/api/catalog/modules/{id:guid}/promotion/state",(Guid id,PromotionSwitch input)=>Guard(async()=>{
+            if(input.Type is not ("scanner" or "scale"))throw new ArgumentException("Tipo de dinámica inválido.");
+            bool scanner=input.Type=="scanner";
+            byte[] version;
+            try{version=Convert.FromBase64String(input.Version??"");}catch(FormatException){throw new ArgumentException("Versión de artículo inválida.");}
+            if(version.Length!=8)throw new ArgumentException("Versión de artículo inválida.");
+            await using var db=new SqlConnection(connectionString);await db.OpenAsync();
+            await using var tx=(SqlTransaction)await db.BeginTransactionAsync();
+            await using(var touch=Cmd(db,tx,"UPDATE dbo.POS365_Product SET UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id AND Version=@v",("@id",id),("@v",version)))
+                if(await touch.ExecuteNonQueryAsync()!=1)throw new CatalogConflict("El artículo cambió en otra pantalla. Dinámicas se recargó; repita el cambio.");
+            string pricesRaw,otherRaw;
+            await using(var read=Cmd(db,tx,"SELECT PricesJson,OtherJson FROM dbo.POS365_ProductExtended WHERE ProductId=@id",("@id",id)))
+            await using(var rd=await read.ExecuteReaderAsync()){
+                if(!await rd.ReadAsync())throw new ArgumentException("El artículo no tiene dinámica guardada.");
+                pricesRaw=rd.GetString(0);otherRaw=rd.GetString(1);
+            }
+            var prices=System.Text.Json.Nodes.JsonNode.Parse(pricesRaw)!.AsArray();
+            var other=System.Text.Json.Nodes.JsonNode.Parse(otherRaw)!.AsObject();
+            string Value(string name){
+                foreach(var item in prices)
+                    if(item is System.Text.Json.Nodes.JsonArray row && row.Count>=2 && row[0]?.GetValue<string>()==name)
+                        return row[1]?.GetValue<string>()??"";
+                return "";
+            }
+            var prefix=scanner?"scanner":"escala";
+            if(input.Enabled && (Value(prefix+"Inicio")=="" || Value(prefix+"Fin")=="" || (scanner?Value("scannerDescuento")=="":Value("escalaPrecio")=="")))
+                throw new ArgumentException("La dinámica está incompleta: use Modificar dinámica para completarla.");
+            var promotions=other["promotions"] as System.Text.Json.Nodes.JsonObject;
+            if(promotions is null){promotions=new System.Text.Json.Nodes.JsonObject();other["promotions"]=promotions;}
+            promotions["scannerEnabled"]=input.Enabled && scanner;
+            promotions["scaleEnabled"]=input.Enabled && !scanner;
+            int checkIndex=-1;
+            for(int i=0;i<prices.Count;i++)
+                if(prices[i] is System.Text.Json.Nodes.JsonArray row && row.Count>=3 && row[0]?.GetValue<string>()=="descScanner"){checkIndex=i;break;}
+            bool scannerChecked=input.Enabled && scanner;
+            if(checkIndex<0){checkIndex=prices.Count;prices.Add(new System.Text.Json.Nodes.JsonArray(System.Text.Json.Nodes.JsonValue.Create("descScanner"),System.Text.Json.Nodes.JsonValue.Create("on"),System.Text.Json.Nodes.JsonValue.Create(scannerChecked)));}
+            else prices[checkIndex]!.AsArray()[2]=System.Text.Json.Nodes.JsonValue.Create(scannerChecked);
+            var newPrices=prices.ToJsonString();var newOther=other.ToJsonString();
+            await using(var update=Cmd(db,tx,"""
+                UPDATE dbo.POS365_ProductExtended SET PricesJson=@prices,OtherJson=@other,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;
+                UPDATE dbo.POS365_ProductField SET FieldName=N'descScanner',FieldValue=N'on',IsChecked=@checked WHERE ProductId=@id AND Section=N'Precios' AND FieldIndex=@index;
+                IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES(@id,N'Precios',@index,N'descScanner',N'on',@checked);
+                """,("@id",id),("@prices",newPrices),("@other",newOther),("@index",checkIndex),("@checked",scannerChecked)))
+                await update.ExecuteNonQueryAsync();
             byte[] nextVersion;
             await using(var readVersion=Cmd(db,tx,"SELECT Version FROM dbo.POS365_Product WHERE ProductId=@id",("@id",id)))nextVersion=(byte[])(await readVersion.ExecuteScalarAsync())!;
             await tx.CommitAsync();
@@ -332,14 +386,20 @@ public static class CatalogApi
             var query=(q??"").Trim(); if(query.Length>100) throw new ArgumentException("Busqueda demasiado larga.");
             int p=page??1; if(p<1||p>100000) throw new ArgumentException("Pagina invalida.");
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
+            // Exact = the text is one of the product's codes (internal, barcode, extra identifier or the
+            // supplier reference); those rows come first so a typed or scanned code loads directly.
             await using var cmd=Cmd(db,null,"""
-                SELECT p.ProductId,p.Code,p.Barcode,p.Name,r.Amount,r.Currency,p.Version
+                SELECT p.ProductId,p.Code,p.Barcode,p.Name,r.Amount,r.Currency,p.Version,x.Exact
                 FROM dbo.POS365_Product p LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
-                WHERE @q=N'' OR CHARINDEX(@q,p.Name)>0 OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier=@q)
-                ORDER BY p.Code OFFSET @offset ROWS FETCH NEXT 51 ROWS ONLY
+                CROSS APPLY (SELECT CASE WHEN @q<>N'' AND (p.Code=@q OR p.Barcode=@q
+                    OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier=@q)
+                    OR EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'referencia' AND f.FieldValue=@q))
+                    THEN 1 ELSE 0 END AS Exact) x
+                WHERE @q=N'' OR CHARINDEX(@q,p.Name)>0 OR x.Exact=1
+                ORDER BY x.Exact DESC,p.Code OFFSET @offset ROWS FETCH NEXT 51 ROWS ONLY
                 """,("@q",query),("@offset",(p-1)*50));
             var rows=new List<object>();await using var reader=await cmd.ExecuteReaderAsync();
-            while(await reader.ReadAsync()) rows.Add(new {id=reader.GetGuid(0),code=reader.GetString(1),barcode=reader.GetString(2),name=reader.GetString(3),price=reader.IsDBNull(4)?(decimal?)null:reader.GetDecimal(4),currency=reader.IsDBNull(5)?"":reader.GetString(5),version=Convert.ToBase64String((byte[])reader[6])});
+            while(await reader.ReadAsync()) rows.Add(new {id=reader.GetGuid(0),code=reader.GetString(1),barcode=reader.GetString(2),name=reader.GetString(3),price=reader.IsDBNull(4)?(decimal?)null:reader.GetDecimal(4),currency=reader.IsDBNull(5)?"":reader.GetString(5),version=Convert.ToBase64String((byte[])reader[6]),exact=reader.GetInt32(7)==1});
             return Results.Ok(new {items=rows.Take(50),page=p,hasMore=rows.Count>50});
         }));
         app.MapGet("/api/catalog/products/{id:guid}",(Guid id)=>Guard(async()=>

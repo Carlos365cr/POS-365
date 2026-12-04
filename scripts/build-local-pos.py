@@ -52,7 +52,9 @@ let sqlBusy=false, sqlSearchSequence=0;
 async function sqlProduct(code){
  const response=await fetch('/api/pos/product?'+new URLSearchParams({code,list:0}),{cache:'no-store'});
  const p=await response.json();if(!response.ok)throw Error(p.error||'No se pudo consultar SQL.');
- return {...p,codes:[p.code,p.barcode].filter(Boolean),details:{general:[],costs:[],prices:[],promotions:{scannerEnabled:false,scaleEnabled:false}}};
+ // Precio 1 fields and switches from SQL, so Venta escáner / Venta escala apply at the till exactly as
+ // configured in Artículos › Precios or Dinámicas (getSalePromotion reads them).
+ return {...p,codes:[p.code,p.barcode].filter(Boolean),details:{general:[],costs:[],prices:p.prices||[],promotions:p.promotions||{scannerEnabled:false,scaleEnabled:false}}};
 }
 ''')
 replace('entry.onsubmit=event=>{\nevent.preventDefault();', '''entry.onsubmit=async event=>{
@@ -89,7 +91,7 @@ if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot'
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');return;\n")
 replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
-replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Costos y promociones aún no migrados.';posMain.prepend(sqlNotice);
+replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
 # Disable clear while a lookup is in flight, so delayed responses cannot refill a cleared cart.
