@@ -110,7 +110,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cerrar sesión','Usuarios y permisos'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Sin guardar ventas, pagos ni inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -751,14 +751,28 @@ async function sqlAppStateLoad(){
 async function restoreTrialState(){sqlAppStateLoad();return;
 """)
 # CXC in SQL Server (schema 20): receipts, balances and open invoices come from /api/cxc-receipts
-# with the same rules as the original server. The commercial ledger shows the receipts from SQL
-# (Notas comerciales are not migrated). Services still served by the cloud (mail, notes) answer at
-# once instead of waiting 45–70 seconds for a parent window that does not exist here.
+# with the same rules as the original server. The commercial ledger shows the receipts and the
+# Notas Comercial Internos from SQL. Services still served by the cloud (mail) answer at once
+# instead of waiting 45–70 seconds for a parent window that does not exist here.
 replace("const api=(body,query)=>documentServiceRequest('pos365-cxc-receipts',body,query);","const api=(body,query)=>sqlCxcRequest(body,query);")
 replace("async function refreshCommercialLedger(){const result=await commercialRequest({ledger:'1'});",
  "async function refreshCommercialLedger(){const result=await fetch('/api/cxc-receipts/ledger',{cache:'no-store'}).then(r=>r.json()).catch(e=>({error:'No se pudieron consultar los movimientos CXC: '+e.message}));")
+# Notas Comercial Internos from SQL Server (schema 26): the catalog, notes, history, print designs and
+# every save go to /api/commercial-notes; the server answers {error} like the original bridge did. The
+# note movements are added to the CXC/CXP ledger above, and exported files download in the browser.
 replace("function commercialRequest(query={},body){return new Promise(",
- "function commercialRequest(query={},body){if(window.parent===window)return Promise.resolve({error:'Notas comerciales pendientes de migración a SQL Server.'});return new Promise(")
+ r"""async function sqlCommercialRequest(query={},body){
+ try{
+  const params=new URLSearchParams(Object.entries(query).filter(([,v])=>v!==undefined&&v!==null&&v!=='')).toString();
+  const r=await fetch('/api/commercial-notes'+(params?'?'+params:''),body===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+  const data=await r.json().catch(()=>({}));
+  if(!r.ok&&!data.error)data.error='Notas comerciales no respondió (HTTP '+r.status+').';
+  return data;
+ }catch(e){return {error:'No se recibió confirmación de SQL Server. Reintente con los mismos datos. '+e.message};}
+}
+function commercialRequest(query={},body){if(window.parent===window)return sqlCommercialRequest(query,body);return new Promise(""")
+replace("noteRoot.commercialExport=(filename,mime,content)=>window.parent.postMessage({type:'cedi-cash-export',filename,mime,content},'*');",
+ "noteRoot.commercialExport=(filename,mime,content)=>{if(window.parent!==window){window.parent.postMessage({type:'cedi-cash-export',filename,mime,content},'*');return;}const bytes=Uint8Array.from(atob(content),c=>c.charCodeAt(0)),url=URL.createObjectURL(new Blob([bytes],{type:mime})),a=document.createElement('a');a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);};")
 replace("function documentServiceRequest(service,body,query={}){\n",r"""async function sqlCxcRequest(body,query={}){
  const params=new URLSearchParams(query).toString();
  const r=await fetch('/api/cxc-receipts'+(params?'?'+params:''),body===undefined?{cache:'no-store'}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -916,7 +930,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Cerrar sesión','Usuarios y permisos']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cerrar sesión','Usuarios y permisos']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}

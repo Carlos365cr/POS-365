@@ -9,8 +9,8 @@ using Microsoft.Data.SqlClient;
 // GET returns clients (Contactos marked as client), their open invoices, balances, receipts and the
 // next number; ?exclude= leaves a receipt out of the invoice balances (modifying it), ?history= lists
 // its versions. POST includes, modifies or annuls a receipt. Invoices come from the balances recorded
-// in Contactos (pendingInvoices); Facturación interna and Notas comerciales are not migrated yet, so
-// they add nothing. Every write runs under one lock, so two receipts cannot pay the same balance twice.
+// in Contactos (pendingInvoices); Facturación interna is not migrated yet, so it adds nothing. Notas
+// Comercial Internos (schema 26) adjust the balances and appear in the ledger. Every write runs under one lock, so two receipts cannot pay the same balance twice.
 internal static partial class CxcApi
 {
     static readonly string[] Methods=["Efectivo","Cheque","Depósito","Transferencia","SINPE","Tarjeta"];
@@ -21,25 +21,25 @@ internal static partial class CxcApi
     sealed record Context(List<JsonObject> Clients,List<JsonObject> Invoices,List<JsonObject> Receipts,List<JsonObject> Balances);
 
     // JavaScript-like reading of the stored records.
-    static bool Truthy(JsonNode? n)=>n is not null&&n.GetValueKind() switch{
+    internal static bool Truthy(JsonNode? n)=>n is not null&&n.GetValueKind() switch{
         JsonValueKind.True=>true,JsonValueKind.False or JsonValueKind.Null or JsonValueKind.Undefined=>false,
         JsonValueKind.String=>n.GetValue<string>().Length>0,JsonValueKind.Number=>n.GetValue<double>()!=0,_=>true};
-    static string Str(JsonNode? n)=>n is null?"":n.GetValueKind() switch{
+    internal static string Str(JsonNode? n)=>n is null?"":n.GetValueKind() switch{
         JsonValueKind.String=>n.GetValue<string>(),JsonValueKind.Number=>n.ToJsonString(),JsonValueKind.True=>"true",JsonValueKind.False=>"false",_=>""};
-    static string Or(JsonNode? a,JsonNode? b)=>Truthy(a)?Str(a):Str(b);
-    static long? SafeInt(JsonNode? n)
+    internal static string Or(JsonNode? a,JsonNode? b)=>Truthy(a)?Str(a):Str(b);
+    internal static long? SafeInt(JsonNode? n)
     {
         if(n is null||n.GetValueKind()!=JsonValueKind.Number)return null;
         var d=n.GetValue<double>();
         return Math.Floor(d)==d&&Math.Abs(d)<=9007199254740991d?(long)d:null;
     }
-    static bool IsStr(JsonNode? n,int max,out string value)
+    internal static bool IsStr(JsonNode? n,int max,out string value)
     {
         value="";
         if(n is null||n.GetValueKind()!=JsonValueKind.String)return false;
         value=n.GetValue<string>();return value.Length<=max;
     }
-    static JsonNode? FieldNode(JsonObject c,string name,int index)
+    internal static JsonNode? FieldNode(JsonObject c,string name,int index)
     {
         if(c["fields"] is not JsonArray fields)return null;
         foreach(var f in fields)
@@ -47,22 +47,22 @@ internal static partial class CxcApi
         return null;
     }
     static string Field(JsonObject c,string name)=>Truthy(FieldNode(c,name,1))?Str(FieldNode(c,name,1)):"";
-    static bool IsClient(JsonObject c)
+    internal static bool IsClient(JsonObject c)
     {
         if(c["active"] is JsonNode a&&a.GetValueKind()==JsonValueKind.False)return false;
         if(Truthy(c["deleted"]))return false;
         bool Flag(string name){var node=FieldNode(c,name,2);return Truthy(node is null||node.GetValueKind()==JsonValueKind.Null?FieldNode(c,name,1):node);}
         return Truthy(c["customer"])||Truthy(c["client"])||Flag("esCliente")||Flag("esClienteInterno");
     }
-    static string Currency(JsonNode? n)=>Str(n) is "USD" or "Dólar"?"USD":"CRC";
-    static bool ValidDate(string v)=>DatePattern().IsMatch(v)&&DateTime.TryParseExact(v,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.None,out _);
+    internal static string Currency(JsonNode? n)=>Str(n) is "USD" or "Dólar"?"USD":"CRC";
+    internal static bool ValidDate(string v)=>DatePattern().IsMatch(v)&&DateTime.TryParseExact(v,"yyyy-MM-dd",CultureInfo.InvariantCulture,DateTimeStyles.None,out _);
     static long Cents(string raw)
     {
         if(raw.Trim().Length==0)return 0;
         return (long)Math.Floor(double.Parse(raw,NumberStyles.Float,CultureInfo.InvariantCulture)*100+0.5);
     }
     static bool Numeric(string raw)=>raw.Trim().Length==0||double.TryParse(raw,NumberStyles.Float,CultureInfo.InvariantCulture,out var d)&&double.IsFinite(d);
-    static JsonObject Row(string id,int version,string payload)
+    internal static JsonObject Row(string id,int version,string payload)
     {
         var o=JsonNode.Parse(payload)!.AsObject();o["id"]=id;o["number"]=id;o["version"]=version;return o;
     }
@@ -106,6 +106,11 @@ internal static partial class CxcApi
                     foreach(var a in list.OfType<JsonObject>())if(Str(a["invoice"])==id)paid+=SafeInt(a["amount"])??0;
             bill["paid"]=paid;bill["balance"]=SafeInt(bill["opening"])!.Value-paid;
         }
+        // Notas Comercial Internos (schema 26) adjust the client balance: credits lower it, debits raise it.
+        var notes=new Dictionary<(string,string),long>();
+        await using(var cmd=new SqlCommand("SELECT Party,Currency,SUM(Amount) FROM dbo.POS365_CommercialNoteLedger WHERE Account='CXC' GROUP BY Party,Currency",db,tx))
+        await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            while(await rd.ReadAsync(ct))notes[(rd.GetString(0),rd.GetString(1))]=rd.GetInt64(2);
         var balances=new List<JsonObject>();
         foreach(var contact in contacts)
         foreach(var currency in new[]{"CRC","USD"})
@@ -117,7 +122,7 @@ internal static partial class CxcApi
             var opening=explicitOpening??legacy.Sum(i=>SafeInt(i["opening"])??0);
             var paid=active.Where(r=>Str(r["clientId"])==cid&&Str(r["currency"])==currency).Sum(r=>SafeInt(r["amount"])??0);
             balances.Add(new JsonObject{["clientId"]=cid,["currency"]=currency,["openingKnown"]=explicitOpening is not null||legacy.Count>0,
-                ["opening"]=opening,["documents"]=0,["notes"]=0,["paid"]=paid,["balance"]=opening-paid});
+                ["opening"]=opening,["documents"]=0,["notes"]=notes.GetValueOrDefault((cid,currency)),["paid"]=paid,["balance"]=opening+notes.GetValueOrDefault((cid,currency))-paid});
         }
         return new Context(clients,invoices,receipts,balances);
     }
@@ -164,13 +169,13 @@ internal static partial class CxcApi
                 var last=c.Receipts.Select(r=>int.TryParse(Str(r["id"]).AsSpan(2),out var n)?n:0).DefaultIfEmpty(0).Max();
                 return Results.Ok(new {clients=c.Clients,invoices=c.Invoices,balances=c.Balances,records=c.Receipts,
                     user=context.User.Identity?.Name??"",nextNumber="R-"+(last+1).ToString("D7")});
-            }catch(SqlException ex){app.Logger.LogWarning("CXC GET SQL {Number}",ex.Number);return Results.Json(new {error="No se pudieron consultar los saldos CXC. Inicialice el esquema 20."},statusCode:503);}
+            }catch(SqlException ex){app.Logger.LogWarning("CXC GET SQL {Number}",ex.Number);return Results.Json(new {error="No se pudieron consultar los saldos CXC. Inicialice el esquema 26."},statusCode:503);}
         });
         // Receipt entries for the commercial ledger (the original adds them to the notes ledger).
         group.MapGet("/ledger",async Task<IResult> (CancellationToken ct)=>{
             try{
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-                var entries=new List<object>();
+                var entries=await CommercialNotesApi.LedgerEntries(db,ct);
                 await using var cmd=new SqlCommand("SELECT Id,Version,Payload FROM dbo.POS365_CxcReceipt ORDER BY Seq DESC",db);
                 await using var rd=await cmd.ExecuteReaderAsync(ct);
                 while(await rd.ReadAsync(ct))
@@ -181,7 +186,7 @@ internal static partial class CxcApi
                         source="Recibo CXC",date=Str(r["date"]),user=Str(r["user"])});
                 }
                 return Results.Ok(new {entries});
-            }catch(SqlException ex){app.Logger.LogWarning("CXC ledger SQL {Number}",ex.Number);return Results.Json(new {error="No se pudieron consultar los movimientos CXC. Inicialice el esquema 20."},statusCode:503);}
+            }catch(SqlException ex){app.Logger.LogWarning("CXC ledger SQL {Number}",ex.Number);return Results.Json(new {error="No se pudieron consultar los movimientos CXC y CXP. Inicialice el esquema 26."},statusCode:503);}
         });
         group.MapPost("",async Task<IResult> (JsonElement raw,HttpContext context,CancellationToken ct)=>{
             if(raw.ValueKind!=JsonValueKind.Object||raw.GetRawText().Length>1000000)return Results.BadRequest(new {error="Operación de recibo inválida."});
