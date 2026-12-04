@@ -7,7 +7,8 @@ let sqlTwinRows=[],sqlTwinLoading=false;
 async function refreshTwin(){
  if(sqlTwinLoading)return;sqlTwinLoading=true;main.querySelector('[data-twin-count]').textContent='Consultando SQL…';
  try{
-  const products=await sqlModulesRead();
+  // Only the products with a Código proveedor come from SQL, not the whole catalog.
+  const products=await sqlModulesRead('&scope=providerCodes');
   const contacts=products.filter(p=>p.supplierId&&p.supplierName).map(p=>({id:p.supplierId,code:p.supplierId,name:p.supplierName,supplier:true}));
   sqlTwinRows=getTwinCodeRows(products,contacts);
   const byCode=new Map(products.map(p=>[p.code,p]));

@@ -38,9 +38,13 @@ public static class CatalogApi
             // Loading 18k products 100 at a time took ~77 s; the screens ask for 2000 per page (~5 s total).
             int s=size??100;if(s<1||s>2000)throw new ArgumentException("Tamaño de página inválido.");
             // scope=dynamics: only the products that have a dynamic (switched on, or off but with its dates in
-            // Precios), so Dinámicas does not download the whole catalog; id: one product (Agregar producto).
-            if(scope is not (null or "" or "dynamics"))throw new ArgumentException("Consulta inválida.");
-            var where=id is not null?"WHERE p.ProductId=@id":scope=="dynamics"?"""
+            // Precios), so Dinámicas does not download the whole catalog; id: one product (Agregar producto);
+            // scope=providerCodes: only the products with a Código proveedor (the Código proveedor screen).
+            if(scope is not (null or "" or "dynamics" or "providerCodes"))throw new ArgumentException("Consulta inválida.");
+            var where=id is not null?"WHERE p.ProductId=@id":scope=="providerCodes"?"""
+                WHERE EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General'
+                   AND f.FieldName=N'referencia' AND LTRIM(RTRIM(f.FieldValue))<>N'')
+                """:scope=="dynamics"?"""
                 WHERE CHARINDEX(N'"scannerEnabled":true',e.OtherJson)>0 OR CHARINDEX(N'"scaleEnabled":true',e.OtherJson)>0
                    OR EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'Precios'
                       AND f.FieldName IN(N'scannerInicio',N'scannerFin',N'escalaInicio',N'escalaFin') AND LTRIM(RTRIM(f.FieldValue))<>N'')
