@@ -26,7 +26,12 @@ $xml = @'
 <configuration>
   <location path="." inheritInChildApplications="false">
     <system.webServer>
+      <!-- IIS WebDAV answers PUT and DELETE with 405 before they reach POS365 (e.g. saving a dynamic). -->
+      <modules>
+        <remove name="WebDAVModule" />
+      </modules>
       <handlers>
+        <remove name="WebDAV" />
         <add name="aspNetCore" path="*" verb="*" modules="AspNetCoreModuleV2" resourceType="Unspecified" />
       </handlers>
       <aspNetCore processPath="dotnet" arguments=".\POS365.Local.dll" stdoutLogEnabled="false" hostingModel="inprocess">
