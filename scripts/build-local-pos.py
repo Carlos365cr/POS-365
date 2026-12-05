@@ -1237,10 +1237,9 @@ sqlCategoryLoad();""")
 # rename or switch waits for the server before it is shown.
 replace("warehouseView.append(warehouseStyle,warehouseScroll);","""warehouseView.append(warehouseStyle,warehouseScroll);
 const sqlWarehouseStatus=document.createElement('p');sqlWarehouseStatus.setAttribute('role','status');warehouseView.append(sqlWarehouseStatus);
-// Inactive warehouses stay out of sight here too; this check shows them so they can be switched on again.
-let sqlShowInactiveWarehouses=false;
-const sqlInactiveToggle=document.createElement('label');sqlInactiveToggle.className='check';sqlInactiveToggle.style.cssText='display:flex;gap:6px;align-items:center;margin:8px 0';
-sqlInactiveToggle.innerHTML='<input type="checkbox" data-show-inactive-warehouses>Mostrar bodegas inactivas';
+// Bodegas is the one place that lists inactive warehouses (marked Inactiva) so they can be switched on again;
+// every other screen shows only the active ones. Removed warehouses never show.
+const sqlShowInactiveWarehouses=true;
 // Agregar bodega: the new one takes the next consecutive ID (the server assigns it) and joins every list.
 const sqlWarehouseBar=document.createElement('div');sqlWarehouseBar.style.cssText='display:flex;gap:8px 20px;align-items:center;flex-wrap:wrap;margin:8px 0';
 const sqlAddWarehouse=document.createElement('button');sqlAddWarehouse.type='button';sqlAddWarehouse.textContent='Agregar bodega';sqlAddWarehouse.dataset.addWarehouse='';
@@ -1262,8 +1261,7 @@ sqlAddForm.onsubmit=async e=>{
  }catch(err){input.setCustomValidity(err.message);input.reportValidity();sqlWarehouseStatus.textContent=err.message;}
  finally{save.disabled=false;}
 };
-sqlWarehouseBar.append(sqlAddWarehouse,sqlInactiveToggle,sqlAddForm);sqlInactiveToggle.style.margin='0';warehouseScroll.before(sqlWarehouseBar);
-sqlInactiveToggle.querySelector('input').onchange=e=>{sqlShowInactiveWarehouses=e.target.checked;renderWarehouseDirectory();};
+sqlWarehouseBar.append(sqlAddWarehouse,sqlAddForm);warehouseScroll.before(sqlWarehouseBar);
 function sqlWarehouseApply(items){
  for(const item of items||[]){let w=warehouseDirectory.find(w=>w.id===item.id);if(!w){w={id:item.id,key:item.key,defaultName:item.defaultName||item.name};warehouseDirectory.push(w);}if(w){w.name=item.name;w.deleted=!!item.deleted;w.active=item.active&&!item.deleted;w.revision=item.revision;w.code=item.code||'';}}
  refreshWarehouseLabels();renderWarehouseDirectory();sqlPosWarehouseShow();
@@ -1281,7 +1279,7 @@ async function sqlWarehouseSave(w,change){
 replace("w.name=value;refreshWarehouseLabels();persistTrialSnapshot();renderWarehouseDirectory();",
  "save.disabled=true;sqlWarehouseSave(w,{name:value,active:w.active}).catch(e=>{save.disabled=false;input.setCustomValidity(e.message);input.reportValidity();sqlWarehouseStatus.textContent=e.message;});")
 replace("toggle.onclick=()=>{w.active=!w.active;refreshWarehouseLabels();persistTrialSnapshot();renderWarehouseDirectory();};",
- "toggle.onclick=()=>{toggle.disabled=true;const on=!w.active;sqlWarehouseSave(w,{name:w.name,active:on}).then(()=>{if(!on&&!sqlShowInactiveWarehouses)sqlWarehouseStatus.textContent='Bodega '+w.name+' desactivada y oculta. Marque «Mostrar bodegas inactivas» para verla.';}).catch(e=>{toggle.disabled=false;sqlWarehouseStatus.textContent=e.message;});};")
+ "toggle.onclick=()=>{toggle.disabled=true;const on=!w.active;sqlWarehouseSave(w,{name:w.name,active:on}).then(()=>{sqlWarehouseStatus.textContent='Bodega '+w.name+(on?' activada: ya aparece en todo el sistema.':' desactivada: solo se ve aquí, en Bodegas.');}).catch(e=>{toggle.disabled=false;sqlWarehouseStatus.textContent=e.message;});};")
 replace("""warehouseMenu.addEventListener('click',renderWarehouseDirectory);
 refreshWarehouseLabels();renderWarehouseDirectory();""","""warehouseMenu.addEventListener('click',()=>{sqlWarehouseStatus.textContent='';renderWarehouseDirectory();});
 refreshWarehouseLabels();renderWarehouseDirectory();sqlWarehouseLoad();""")
