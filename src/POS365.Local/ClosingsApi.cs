@@ -132,7 +132,7 @@ internal static partial class ClosingsApi
                         history.Add(new JsonObject{["id"]=rd.GetString(0).ToLowerInvariant(),["day"]=rd.GetString(1),["user_key"]=rd.GetString(2),["warehouse"]=rd.GetString(3),
                             ["box"]=rd.GetString(4),["author"]=rd.GetString(5),["created_at"]=Ms(rd.GetDateTime(6))});
                 var warehouses=new JsonArray();
-                await using(var cmd=new SqlCommand("SELECT Name FROM dbo.POS365_Warehouse ORDER BY SortOrder",db))
+                await using(var cmd=new SqlCommand("SELECT Name FROM dbo.POS365_Warehouse WHERE IsActive=1 ORDER BY SortOrder",db))
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))
                     while(await rd.ReadAsync(ct))warehouses.Add(new JsonObject{["name"]=rd.GetString(0)});
                 var result=new JsonObject{["documents"]=new JsonArray(docs.Select(d=>(JsonNode)d).ToArray()),["history"]=history,["company"]=await Company(db,null,ct),["warehouses"]=warehouses};

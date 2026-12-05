@@ -927,11 +927,45 @@ replace("if(w){box.nextSibling.textContent=w.name;box.disabled=!w.active;}","if(
 replace("root.querySelectorAll('select[name=compraBodega],select[name=bodega],select[data-warehouse]')","root.querySelectorAll(sqlWarehouseSelects)")
 replace("if(select.selectedOptions[0]?.disabled){select.selectedIndex=[...select.options].findIndex(o=>!o.disabled);",
  "if(select.selectedOptions[0]?.disabled){const opts=[...select.options];let at=opts.findIndex(o=>!o.disabled&&o.value===sqlPrincipalWarehouseKey());if(at<0)at=opts.findIndex(o=>!o.disabled);select.selectedIndex=at;")
+replace("select.dispatchEvent(new Event('change',{bubbles:true}));}\n }\n}\nfunction renderWarehouseDirectory(){","select.dispatchEvent(new Event('change',{bubbles:true}));}\n }\n sqlWarehouseSyncAll();\n}\nfunction renderWarehouseDirectory(){")
+# Artículos → Bodegas y ubicación: the search box and its reset never bring back an inactive warehouse.
+replace("root.querySelectorAll('#art-bodegas label').forEach(label=>{label.hidden=!label.textContent.toLocaleLowerCase('es').includes(query)});","root.querySelectorAll('#art-bodegas label').forEach(label=>{label.hidden=!label.textContent.toLocaleLowerCase('es').includes(query)||!!label.querySelector('input')?.disabled});")
+replace("root.querySelectorAll('#art-bodegas label').forEach(label=>{label.hidden=false});","root.querySelectorAll('#art-bodegas label').forEach(label=>{label.hidden=!!label.querySelector('input')?.disabled});")
 replace("const warehouseDirectory=[","""const sqlWarehouseSelects='select[name=compraBodega],select[name=bodega],select[data-warehouse],select[data-inv-filter=warehouse],select[data-sp-warehouse]';
 function sqlPosWarehouseKey(){const w=warehouseDirectory.find(w=>w.active&&w.key===posBillingWarehouse);return w?w.key:sqlPrincipalWarehouseKey();}
 function sqlPosWarehouseShow(){const key=sqlPosWarehouseKey();for(const s of document.querySelectorAll('select[data-pos-warehouse],select[data-billing-warehouse]'))s.value=key;}
 function sqlPrincipalWarehouseKey(){const p=warehouseDirectory.find(w=>w.id==='ID-BODEGA-002');return p?.active?p.key:(warehouseDirectory.find(w=>w.active)?.key||'');}
-for(const type of ['focusin','mousedown'])document.addEventListener(type,e=>{const select=e.target instanceof HTMLSelectElement?e.target:null;if(!select?.matches(sqlWarehouseSelects))return;for(const o of select.options){const w=warehouseDirectory.find(w=>w.key===o.value);if(w){o.disabled=!w.active;o.hidden=!w.active;}}},true);
+// Inactive or removed warehouses are taken out of every list (an iPhone still shows hidden options, greyed), a
+// list on one of them moves to the Bodega principal, and warehouses added in Bodegas join every list.
+function sqlWarehouseSyncSelect(select){
+ const opts=[...select.options],known=opts.filter(o=>warehouseDirectory.some(w=>w.key===o.value));
+ if(!known.length)return;
+ const isOff=o=>{const w=warehouseDirectory.find(w=>w.key===o.value);return w&&!w.active;};
+ let moved=false;
+ if(select.selectedOptions[0]&&isOff(select.selectedOptions[0])){const main=sqlPrincipalWarehouseKey();const to=opts.find(o=>o.value===main&&!isOff(o))||opts.find(o=>!isOff(o));if(to){select.value=to.value;moved=true;}}
+ for(const o of known){const w=warehouseDirectory.find(w=>w.key===o.value);if(!w.active)o.remove();else{if(o.textContent!==w.name)o.textContent=w.name;o.disabled=false;o.hidden=false;}}
+ for(const w of warehouseDirectory)if(w.active&&![...select.options].some(o=>o.value===w.key))select.append(new Option(w.name,w.key));
+ if(moved)select.dispatchEvent(new Event('change',{bubbles:true}));
+}
+function sqlWarehouseSyncBoxes(){
+ const list=document.querySelector('#art-bodegas');if(!list)return;
+ for(const w of warehouseDirectory){
+  let box=[...list.querySelectorAll('input[name=bodega]')].find(b=>b.value===w.key);
+  if(!box&&w.active){const sample=list.querySelector('label');if(!sample)continue;const label=sample.cloneNode(true);box=label.querySelector('input');box.value=w.key;box.checked=box.defaultChecked=false;label.lastChild.textContent=w.name;list.append(label);}
+  if(box){box.disabled=!w.active;box.closest('label')?.toggleAttribute('hidden',!w.active);}
+ }
+}
+function sqlWarehouseSyncAll(){for(const s of document.querySelectorAll(sqlWarehouseSelects))sqlWarehouseSyncSelect(s);sqlWarehouseSyncBoxes();}
+for(const type of ['focusin','mousedown','touchstart'])document.addEventListener(type,e=>{const select=e.target instanceof HTMLSelectElement?e.target:null;if(select?.matches(sqlWarehouseSelects))sqlWarehouseSyncSelect(select);},{capture:true,passive:true});
+{let queued=new Set();new MutationObserver(records=>{
+  for(const r of records)for(const n of r.addedNodes){
+   if(n.nodeType!==1)continue;
+   if(n.tagName==='OPTION'){const s=n.parentElement?.closest?.('select');if(s?.matches(sqlWarehouseSelects))queued.add(s);continue;}
+   if(n.tagName==='SELECT'){if(n.matches(sqlWarehouseSelects))queued.add(n);continue;}
+   if(n.getElementsByTagName('select').length)for(const s of n.querySelectorAll(sqlWarehouseSelects))queued.add(s);
+  }
+  if(queued.size){const list=[...queued];queued=new Set();for(const s of list)if(s.isConnected)sqlWarehouseSyncSelect(s);}
+ }).observe(document.documentElement,{childList:true,subtree:true});}
 const warehouseDirectory=[""")
 # Configuración → Facturación: Bodega de facturación POS (only active warehouses; Bodega principal when none
 # is chosen or the chosen one is switched off). The POS shows it and the server takes it from this setting.
@@ -948,8 +982,20 @@ replace("""function renderWarehouseDirectory(){
  for(const w of warehouseDirectory){
   const row=body.insertRow();row.insertCell().textContent=w.id;""","""function renderWarehouseDirectory(){
  const body=warehouseTable.tBodies[0];body.replaceChildren();
- for(const w of [...warehouseDirectory].sort((a,b)=>(a.code||'~').localeCompare(b.code||'~')).filter(w=>w.active||sqlShowInactiveWarehouses)){
+ for(const w of [...warehouseDirectory].sort((a,b)=>(a.code||'~').localeCompare(b.code||'~')).filter(w=>!w.deleted&&(w.active||sqlShowInactiveWarehouses))){
   const row=body.insertRow();row.insertCell().textContent=w.code||'';""")
+replace("const actions=row.insertCell(),edit=document.createElement('button');edit.type='button';edit.textContent='Cambiar nombre';actions.append(edit);",
+ r"""const actions=row.insertCell(),edit=document.createElement('button');edit.type='button';edit.textContent='Cambiar nombre';actions.append(edit);
+  if(w.id!=='ID-BODEGA-002'){const del=document.createElement('button');del.type='button';del.textContent='Eliminar';del.dataset.deleteWarehouse=w.id;del.style.marginLeft='6px';actions.append(del);
+   del.onclick=async()=>{
+    if(!await window.pos365Confirm('¿Eliminar la bodega '+(w.code?w.code+' · ':'')+w.name+'?\n\nSolo se puede si todos los artículos tienen existencia 0 en ella. Queda guardada en SQL para el historial, pero ya no aparecerá en el sistema y su ID no se vuelve a usar.',{title:'Eliminar bodega',ok:'Eliminar'}))return;
+    del.disabled=true;
+    try{
+     const r=await fetch('/api/warehouses/'+encodeURIComponent(w.id)+'/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:w.revision||0})});
+     const data=await r.json().catch(()=>({}));if(!r.ok)throw Error(data.error||'No se eliminó la bodega (HTTP '+r.status+').');
+     sqlWarehouseApply(data.items);sqlWarehouseStatus.textContent='Bodega '+w.name+' eliminada. Queda guardada en SQL para el historial.';
+    }catch(e){del.disabled=false;sqlWarehouseStatus.textContent=e.message;}
+   };}""")
 # Notas Comercial Internos and CXC list only the active warehouses.
 replace("Array.from(document.querySelectorAll('[name=bodega] option, [name=compraBodega] option'),o=>o.value).filter(Boolean))];if(!warehouses.length)warehouses.push('Belén');",
  "Array.from(document.querySelectorAll('[name=bodega] option, [name=compraBodega] option'),o=>o.disabled?'':o.value).filter(Boolean))];if(!warehouses.length)warehouses.push(sqlPrincipalWarehouseKey()||'Desamparados');")
@@ -1194,10 +1240,32 @@ const sqlWarehouseStatus=document.createElement('p');sqlWarehouseStatus.setAttri
 // Inactive warehouses stay out of sight here too; this check shows them so they can be switched on again.
 let sqlShowInactiveWarehouses=false;
 const sqlInactiveToggle=document.createElement('label');sqlInactiveToggle.className='check';sqlInactiveToggle.style.cssText='display:flex;gap:6px;align-items:center;margin:8px 0';
-sqlInactiveToggle.innerHTML='<input type="checkbox" data-show-inactive-warehouses>Mostrar bodegas inactivas';warehouseScroll.before(sqlInactiveToggle);
+sqlInactiveToggle.innerHTML='<input type="checkbox" data-show-inactive-warehouses>Mostrar bodegas inactivas';
+// Agregar bodega: the new one takes the next consecutive ID (the server assigns it) and joins every list.
+const sqlWarehouseBar=document.createElement('div');sqlWarehouseBar.style.cssText='display:flex;gap:8px 20px;align-items:center;flex-wrap:wrap;margin:8px 0';
+const sqlAddWarehouse=document.createElement('button');sqlAddWarehouse.type='button';sqlAddWarehouse.textContent='Agregar bodega';sqlAddWarehouse.dataset.addWarehouse='';
+const sqlAddForm=document.createElement('form');sqlAddForm.style.cssText='display:none;gap:8px;align-items:center;flex-wrap:wrap;width:100%';sqlAddForm.dataset.addWarehouseForm='';
+sqlAddForm.innerHTML='<strong data-next-code></strong><input name="nombre" maxlength="60" required placeholder="Nombre de la bodega" aria-label="Nombre de la nueva bodega"><button type="submit">Guardar</button><button type="button" data-cancel>Cancelar</button>';
+const sqlNextWarehouseCode=()=>'BOG'+String(Math.max(0,...warehouseDirectory.map(w=>Number(String(w.code||'').slice(3))||0))+1).padStart(2,'0');
+sqlAddWarehouse.onclick=()=>{sqlAddForm.querySelector('[data-next-code]').textContent='ID '+sqlNextWarehouseCode();sqlAddForm.reset();sqlAddForm.style.display='flex';sqlAddWarehouse.hidden=true;sqlAddForm.elements.nombre.focus();};
+sqlAddForm.querySelector('[data-cancel]').onclick=()=>{sqlAddForm.style.display='none';sqlAddWarehouse.hidden=false;};
+sqlAddForm.elements.nombre.oninput=e=>e.target.setCustomValidity('');
+sqlAddForm.onsubmit=async e=>{
+ e.preventDefault();const input=sqlAddForm.elements.nombre,name=input.value.trim(),save=sqlAddForm.querySelector('[type=submit]');
+ if(!name||warehouseDirectory.some(w=>!w.deleted&&w.name.localeCompare(name,'es',{sensitivity:'base'})===0)){input.setCustomValidity('Ingrese un nombre único para la bodega.');input.reportValidity();return;}
+ save.disabled=true;
+ try{
+  const r=await fetch('/api/warehouses',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
+  const data=await r.json().catch(()=>({}));if(!r.ok)throw Error(data.error||'No se agregó la bodega (HTTP '+r.status+').');
+  sqlWarehouseApply(data.items);sqlAddForm.style.display='none';sqlAddWarehouse.hidden=false;
+  sqlWarehouseStatus.textContent='Bodega '+name+' agregada con el ID '+(data.code||'')+'. Ya aparece en todo el sistema.';
+ }catch(err){input.setCustomValidity(err.message);input.reportValidity();sqlWarehouseStatus.textContent=err.message;}
+ finally{save.disabled=false;}
+};
+sqlWarehouseBar.append(sqlAddWarehouse,sqlInactiveToggle,sqlAddForm);sqlInactiveToggle.style.margin='0';warehouseScroll.before(sqlWarehouseBar);
 sqlInactiveToggle.querySelector('input').onchange=e=>{sqlShowInactiveWarehouses=e.target.checked;renderWarehouseDirectory();};
 function sqlWarehouseApply(items){
- for(const item of items||[]){const w=warehouseDirectory.find(w=>w.id===item.id);if(w){w.name=item.name;w.active=item.active;w.revision=item.revision;w.code=item.code||'';}}
+ for(const item of items||[]){let w=warehouseDirectory.find(w=>w.id===item.id);if(!w){w={id:item.id,key:item.key,defaultName:item.defaultName||item.name};warehouseDirectory.push(w);}if(w){w.name=item.name;w.deleted=!!item.deleted;w.active=item.active&&!item.deleted;w.revision=item.revision;w.code=item.code||'';}}
  refreshWarehouseLabels();renderWarehouseDirectory();sqlPosWarehouseShow();
 }
 async function sqlWarehouseLoad(){
