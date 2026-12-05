@@ -1241,6 +1241,10 @@ replace('<legend>Especificaciones</legend><div class="grid"><label>Volumen<input
 # Propiedad artículo keeps its button for the batch value.
 replace("for(const select of [...categoryLevels.map(l=>form.elements['categoria'+l]),root.querySelector('[data-prop-batch-value]')]){",
  "for(const select of [root.querySelector('[data-prop-batch-value]')]){")
+# Propiedad artículo: one search box (codes, name or supplier) instead of Código interno, Nombre, Código proveedor and
+# Código de barras; the dropdown filters stay as they are. It takes the whole first row of the filters.
+replace('<label>Código interno<input data-prop-filter="code" type="search"></label><label>Nombre<input data-prop-filter="name" type="search"></label><label>Código proveedor<input data-prop-filter="providerCode" type="search"></label><label>Código de barras<input data-prop-filter="barcode" type="search"></label>',
+ '<label style="grid-column:1/-1">Buscar artículo<input data-prop-filter="q" type="search" placeholder="Código interno, código de barras, código proveedor, nombre o proveedor"></label>')
 # Propiedad artículo: narrow frozen columns (Elegir 56 px, then Nombre right beside it; Nombre narrower on a phone),
 # so the rest of the table is visible on small screens.
 replace('#articulos-cedi .property-scroll th:first-child,#articulos-cedi .property-scroll td:first-child{position:sticky;left:0;z-index:3;background:var(--soft);min-width:130px}#articulos-cedi .property-scroll th:nth-child(3),#articulos-cedi .property-scroll td:nth-child(3){position:sticky;left:180px;z-index:3;background:var(--paper);min-width:240px}',

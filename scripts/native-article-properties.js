@@ -67,9 +67,22 @@ function propExtra(){
  }
  return out;
 }
+// Buscar artículo: every typed word must appear in the codes, the name or the supplier (accents and case ignored).
+let propSupplierNames=new Map(),propSearchCache=new WeakMap();
+propApi('suppliers').then(d=>{propSupplierNames=new Map((d.items||[]).map(s=>[s.id,s.name||'']));propSearchCache=new WeakMap();if(propQuery('[data-prop-filter=q]').value.trim())propRender();}).catch(()=>{});
+function propSearchText(p){
+ let text=propSearchCache.get(p);
+ if(text===undefined){
+  const supplier=propGeneral(p,'proveedor');
+  text=propNormalize([p.code,p.barcode,...(Array.isArray(p.codes)?p.codes:[]),propGeneral(p,'sku'),propGeneral(p,'referencia'),p.name,propGeneral(p,'nombre2'),supplier,propSupplierNames.get(supplier)||''].join(' '));
+  propSearchCache.set(p,text);
+ }
+ return text;
+}
 function propRender(){
  const filters=Object.fromEntries([...main.querySelectorAll('[data-prop-filter]')].map(i=>[i.dataset.propFilter,i.value]));
- propFiltered=propRows.filter(p=>(!propQuery('[data-prop-missing]').checked||!p.barcode)&&(!filters.name||propNormalize(p.name).includes(propNormalize(filters.name)))&&(!filters.providerCode||propNormalize(propGeneral(p,'referencia')).includes(propNormalize(filters.providerCode)))&&(!filters.barcode||propNormalize(p.barcode+' '+p.code+' '+propGeneral(p,'sku')).includes(propNormalize(filters.barcode)))&&(!filters.supplier||propGeneral(p,'proveedor')===filters.supplier)&&[1,2,3,4].every(i=>!filters['categoria'+i]||propGeneral(p,'categoria'+i)===filters['categoria'+i]));
+ const words=propNormalize(filters.q).split(/\s+/).filter(Boolean);
+ propFiltered=propRows.filter(p=>(!propQuery('[data-prop-missing]').checked||!p.barcode)&&(!words.length||(text=>words.every(word=>text.includes(word)))(propSearchText(p)))&&(!filters.supplier||propGeneral(p,'proveedor')===filters.supplier)&&[1,2,3,4].every(i=>!filters['categoria'+i]||propGeneral(p,'categoria'+i)===filters['categoria'+i]));
  const cols=[...propCore,...propExtra()],head=propQuery('thead'),body=propQuery('tbody');head.replaceChildren();body.replaceChildren();
  const hr=document.createElement('tr');for(const label of ['Elegir',...cols.map(c=>c[0]),'Acción']){const th=document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
  const pages=Math.ceil(propFiltered.length/50);propPage=Math.max(0,Math.min(propPage,pages-1));
