@@ -11,8 +11,9 @@ using static CxcApi;
 // discounts, rounding, payment) and kept it in its trial snapshot; here it is posted to the server, which checks
 // that the amounts add up, links every line to a SQL product, gives the next internal invoice number of the box
 // under a lock and stores it. GET returns every sale so the screen keeps numbering, reports and returns lookup
-// as before. Repeating a save with the same receipt id returns the sale already stored. A sale does not move
-// stock, as in the original.
+// as before. Repeating a save with the same receipt id returns the sale already stored. Each sale takes its units
+// out of the active warehouse chosen on the screen in the same transaction (stock may go below zero); the
+// payload keeps stockPosted so its returns know to put them back.
 internal static partial class PosSalesApi
 {
     [GeneratedRegex("^(0[1-9]|[1-9][0-9])$")] private static partial Regex BoxPattern();
@@ -96,6 +97,9 @@ internal static partial class PosSalesApi
                         await tx.CommitAsync(ct);
                         return Results.Ok(new {sale=JsonNode.Parse(stored),alreadySaved=true});
                     }
+                var warehouse=Str(receipt["warehouse"]);
+                await using(var wh=Cmd(db,tx,"SELECT IsActive FROM dbo.POS365_Warehouse WHERE [Key]=@w",("@w",SqlDbType.NVarChar,60,warehouse)))
+                    if(await wh.ExecuteScalarAsync(ct) is not true)return Results.BadRequest(new {error="Elija una bodega activa para la venta."});
                 // Every line must be a SQL product: by its id (what the screen sends) or else by barcode or code.
                 var lines=(JsonArray)receipt["lines"]!;var products=new List<(Guid Id,string Code)>();
                 foreach(var l in lines.Cast<JsonObject>())
@@ -124,6 +128,7 @@ internal static partial class PosSalesApi
                 receipt["invoiceNumber"]=number;receipt["sequence"]=number[2..];receipt["box"]=box;
                 if(!Truthy(receipt["user"]))receipt["user"]=user;
                 if(!Truthy(receipt["userName"]))receipt["userName"]=display;
+                receipt["stockPosted"]=true;
                 if(cashierBox is not null)receipt["cashier"]=new JsonObject{["id"]=context.User.FindFirstValue(ClaimTypes.NameIdentifier),["name"]=display,["box"]=cashierBox};
                 var payload=receipt.ToJsonString();
                 await using(var ins=Cmd(db,tx,"""
@@ -143,6 +148,11 @@ internal static partial class PosSalesApi
                     line.Parameters["@qty"].Precision=19;line.Parameters["@qty"].Scale=6;
                     await line.ExecuteNonQueryAsync(ct);
                 }
+                // Existencia: the units leave the sale's warehouse; a negative result is kept as it is.
+                var deltas=new Dictionary<Guid,decimal>();
+                for(var i=0;i<lines.Count;i++)deltas[products[i].Id]=deltas.GetValueOrDefault(products[i].Id)-Math.Round((decimal)lines[i]!["quantity"]!.GetValue<double>(),6);
+                try{foreach(var (product,delta) in deltas)await PurchasePosting.UpdateStock(db,tx,product,warehouse,delta,new(false,null,null),ct);}
+                catch(ArgumentException ex){return Results.Conflict(new {error=ex.Message});}
                 var voucherCents=SafeInt(receipt["voucherCents"])!.Value;
                 if(voucherCents>0)
                 {

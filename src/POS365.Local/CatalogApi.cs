@@ -135,8 +135,24 @@ public static class CatalogApi
         return done;
     }
 
+    // Existencia of every article that has moved stock, by warehouse key (POS365_ProductStock).
+    internal static async Task<Dictionary<Guid,Dictionary<string,decimal>>> StockByProduct(SqlConnection db,Guid? product)
+    {
+        var map=new Dictionary<Guid,Dictionary<string,decimal>>();
+        await using var cmd=Cmd(db,null,"SELECT ProductId,Warehouse,Quantity FROM dbo.POS365_ProductStock"+(product is null?"":" WHERE ProductId=@id"),("@id",(object?)product??DBNull.Value));
+        await using var rd=await cmd.ExecuteReaderAsync();
+        while(await rd.ReadAsync()){var id=rd.GetGuid(0);if(!map.TryGetValue(id,out var s))map[id]=s=new Dictionary<string,decimal>(StringComparer.OrdinalIgnoreCase);s[rd.GetString(1)]=rd.GetDecimal(2);}
+        return map;
+    }
+
     public static void Map(WebApplication app,string connectionString)
     {
+        // Existencia of one article by warehouse for any signed-in screen (Handheld, consulta de precio, POS).
+        app.MapGet("/api/catalog/stock/{id:guid}",(Guid id)=>Guard(async()=>{
+            await using var db=new SqlConnection(connectionString);await db.OpenAsync();
+            var map=await StockByProduct(db,id);
+            return Results.Ok(new {stock=map.TryGetValue(id,out var s)?s:new Dictionary<string,decimal>()});
+        })).RequireAuthorization();
         app.Lifetime.ApplicationStarted.Register(()=>_=Task.Run(async()=>{
             var stop=app.Lifetime.ApplicationStopping;
             using var timer=new PeriodicTimer(TimeSpan.FromMinutes(15));
@@ -330,6 +346,8 @@ public static class CatalogApi
             // Propiedad artículo asks for 1000 per page and shows the first page while the rest arrives.
             int take=size??100;if(take<1||take>2000)throw new ArgumentException("Tamaño de página inválido.");
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
+            // Existencia por bodega: an article with no row has 0 everywhere.
+            var stocks=await StockByProduct(db,null);
             await using var cmd=Cmd(db,null,"""
                 SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys,p.IncludesVAT,p.Version,
                     e.GeneralJson,e.CostsJson,e.PricesJson,
@@ -350,7 +368,8 @@ public static class CatalogApi
                 items.Add(new {id=rd.GetGuid(0),code=rd.GetString(1),barcode=rd.GetString(2),name=rd.GetString(3),cabys=rd.GetString(4),includesVAT=rd.GetBoolean(5),
                     version=Convert.ToBase64String((byte[])rd[6]),general=WithWeight(rd.IsDBNull(7)?"[]":rd.GetString(7),NullableDecimal(rd,14),NullableString(rd,15)),costs=Fields(8),prices=Fields(9),
                     photoSuspended,hasPhoto,
-                    price=rd.IsDBNull(11)?(decimal?)null:rd.GetDecimal(11),currency=rd.IsDBNull(12)?"":rd.GetString(12),tax=rd.IsDBNull(13)?(decimal?)null:rd.GetDecimal(13)});
+                    price=rd.IsDBNull(11)?(decimal?)null:rd.GetDecimal(11),currency=rd.IsDBNull(12)?"":rd.GetString(12),tax=rd.IsDBNull(13)?(decimal?)null:rd.GetDecimal(13),
+                    stock=stocks.TryGetValue(rd.GetGuid(0),out var stock)?stock:new Dictionary<string,decimal>()});
             }
             return Results.Ok(new {items=items.Take(take),hasMore=items.Count>take});
         })).RequireAuthorization(p=>p.RequireRole("Admin"));

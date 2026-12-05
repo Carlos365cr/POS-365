@@ -11,7 +11,8 @@ using static CxcApi;
 // (the sale total, rounding included, is spread over its lines; every return takes its proportional part and
 // cannot exceed what is left to return), so the screen's amounts must match. A refund by credit note issues a
 // single-use voucher valid for 12 hours; GET /api/pos/vouchers?code= checks one before a sale uses it. Repeating
-// the same return id returns the return already stored. Returns do not move stock, as in the original.
+// the same return id returns the return already stored. A return puts its units back in the sale's warehouse when
+// that sale took them out (stockPosted); sales saved before that never moved stock, so their returns do not either.
 internal static partial class PosReturnsApi
 {
     [GeneratedRegex("^NC[0-9A-F]{24}$")] private static partial Regex VoucherPattern();
@@ -163,6 +164,8 @@ internal static partial class PosReturnsApi
                 record["lines"]=lines;record["totalCents"]=total;record["refundCents"]=-total;
                 record["originalInvoiceNumber"]=Str(sale["invoiceNumber"]);record["originalDate"]=sale["date"]?.DeepClone();
                 record["originalBox"]=Truthy(sale["box"])?Str(sale["box"]):"01";record["warehouse"]=Str(sale["warehouse"]);record["customer"]=sale["customer"]?.DeepClone();
+                var stockPosted=sale["stockPosted"]?.GetValueKind()==JsonValueKind.True;
+                record["stockPosted"]=stockPosted;
                 record["kind"]="pos-return";record["status"]="recorded";record["fiscalStatus"]="not-issued";
                 if(!Truthy(record["user"]))record["user"]=user;
                 if(method!=VoucherMethod)record.Remove("voucherCode");
@@ -184,6 +187,13 @@ internal static partial class PosReturnsApi
                         ("@total",SqlDbType.BigInt,0,SafeInt(l["totalCents"])!.Value));
                     line.Parameters["@qty"].Precision=19;line.Parameters["@qty"].Scale=6;
                     await line.ExecuteNonQueryAsync(ct);
+                }
+                if(stockPosted)
+                {
+                    var deltas=new Dictionary<Guid,decimal>();
+                    for(var n=0;n<lines.Count;n++)deltas[productIds[n]]=deltas.GetValueOrDefault(productIds[n])+Math.Round((decimal)-lines[n]!["quantity"]!.GetValue<double>(),6);
+                    try{foreach(var (product,delta) in deltas)await PurchasePosting.UpdateStock(db,tx,product,Str(sale["warehouse"]),delta,new(false,null,null),ct);}
+                    catch(ArgumentException ex){return Results.Conflict(new {error=ex.Message});}
                 }
                 object? voucher=null;
                 if(method==VoucherMethod)

@@ -382,7 +382,7 @@ lookup_span('function showProduct(selected){','function renderMatches(){',r'''as
  async function showProduct(selected){
   const seq=++lookupSequence;
   try{
-   const product=await sqlPrintProduct(selected.id),p=product,tax={rate:product.sqlTaxRate};
+   const [product,stockData]=await Promise.all([sqlPrintProduct(selected.id),handheldApi('/api/catalog/stock/'+encodeURIComponent(selected.id)).catch(()=>null)]),p=product,tax={rate:product.sqlTaxRate};
    if(seq!==lookupSequence||!dialog.open)return;
    sqlPrintProducts.set(articleRecordKey(product),product);printList.add(articleRecordKey(product));renderPrintList();
    resultPanel.classList.remove('awaiting-product');matchesPanel.hidden=true;resultPanel.hidden=false;status.textContent='';
@@ -399,8 +399,14 @@ lookup_span('function showProduct(selected){','function renderMatches(){',r'''as
     if(dialog.classList.contains('handheld-lookup')&&label==='Cantidad por paquete')continue;
     const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value||'Sin registro';facts.append(dt,dd);
    }
-   dialog.querySelector('[data-price-stock]').replaceChildren();
-   dialog.querySelector('[data-price-total-stock]').textContent='Existencias pendientes de migración.';
+   const stockBody=dialog.querySelector('[data-price-stock]');stockBody.replaceChildren();
+   const stockText=n=>Number(n).toLocaleString('es-CR',{maximumFractionDigits:3});
+   if(!stockData){const row=stockBody.insertRow(),cell=row.insertCell();cell.colSpan=2;cell.textContent='No se pudo consultar la existencia.';dialog.querySelector('[data-price-total-stock]').textContent='';}
+   else{
+    const stock=stockData.stock||{};
+    for(const w of warehouseDirectory.filter(w=>w.active)){const row=stockBody.insertRow();row.insertCell().textContent=w.name;row.insertCell().textContent=stockText(stock[w.key]??0);}
+    dialog.querySelector('[data-price-total-stock]').textContent='Existencia total (todas las bodegas): '+stockText(Object.values(stock).reduce((a,b)=>a+Number(b),0));
+   }
    dialog.querySelector('[data-price-promotion]').textContent='Impresión disponible con diseños SQL. Consulte las condiciones de promoción en Dinámicas.';
    focusPriceQuery();
   }catch(e){if(seq===lookupSequence)status.textContent=e.message;}
@@ -909,6 +915,38 @@ for prefix,flag,status in (('scanner','scannerCheckbox.checked','scannerStatus')
     replace("if("+flag+" && ['expired','scheduled','invalid'].includes(state)){\n"+status+".textContent=promotionMessages[state]+' Modificá las fechas para establecer una vigencia actual.';\npriceForm.elements[state==='expired'?'"+prefix+"Fin':'"+prefix+"Inicio'].focus();return;\n}\n","")
     replace("priceForm.elements."+prefix+"Inicio.onchange=()=>{\npriceForm.elements."+prefix+"Fin.min=priceForm.elements."+prefix+"Inicio.value;\n};",
      "priceForm.elements."+prefix+"Inicio.onchange=priceForm.elements."+prefix+"Fin.onchange=()=>{\nconst start=priceForm.elements."+prefix+"Inicio,end=priceForm.elements."+prefix+"Fin;\nend.min=start.value;\nif(start.value&&end.value&&end.value<start.value){end.value=start.value;end.dispatchEvent(new Event('input',{bubbles:true}));}\n};")
+# Existencia y bodegas: only active warehouses are offered (inactive ones are hidden, not only greyed), a
+# selector whose warehouse is switched off moves to the Bodega principal (ID-BODEGA-002), and the same applies
+# to warehouse lists filled later (Dashboard POS) the moment they are opened.
+replace("if(w){option.value=w.key;option.textContent=w.name;option.disabled=!w.active;}","if(w){option.value=w.key;option.textContent=w.name;option.disabled=!w.active;option.hidden=!w.active;}")
+replace("if(w){box.nextSibling.textContent=w.name;box.disabled=!w.active;}","if(w){box.nextSibling.textContent=w.name;box.disabled=!w.active;box.closest('label')?.toggleAttribute('hidden',!w.active);}")
+replace("root.querySelectorAll('select[name=compraBodega],select[name=bodega],select[data-warehouse]')","root.querySelectorAll(sqlWarehouseSelects)")
+replace("if(select.selectedOptions[0]?.disabled){select.selectedIndex=[...select.options].findIndex(o=>!o.disabled);",
+ "if(select.selectedOptions[0]?.disabled){const opts=[...select.options];let at=opts.findIndex(o=>!o.disabled&&o.value===sqlPrincipalWarehouseKey());if(at<0)at=opts.findIndex(o=>!o.disabled);select.selectedIndex=at;")
+replace("const warehouseDirectory=[","""const sqlWarehouseSelects='select[name=compraBodega],select[name=bodega],select[data-warehouse],select[data-inv-filter=warehouse],select[data-sp-warehouse]';
+function sqlPrincipalWarehouseKey(){const p=warehouseDirectory.find(w=>w.id==='ID-BODEGA-002');return p?.active?p.key:(warehouseDirectory.find(w=>w.active)?.key||'');}
+for(const type of ['focusin','mousedown'])document.addEventListener(type,e=>{const select=e.target instanceof HTMLSelectElement?e.target:null;if(!select?.matches(sqlWarehouseSelects))return;for(const o of select.options){const w=warehouseDirectory.find(w=>w.key===o.value);if(w){o.disabled=!w.active;o.hidden=!w.active;}}},true);
+const warehouseDirectory=[""")
+# Notas Comercial Internos and CXC list only the active warehouses.
+replace("Array.from(document.querySelectorAll('[name=bodega] option, [name=compraBodega] option'),o=>o.value).filter(Boolean))];if(!warehouses.length)warehouses.push('Belén');",
+ "Array.from(document.querySelectorAll('[name=bodega] option, [name=compraBodega] option'),o=>o.disabled?'':o.value).filter(Boolean))];if(!warehouses.length)warehouses.push(sqlPrincipalWarehouseKey()||'Desamparados');")
+replace("root.querySelectorAll('[data-ii-form] [name=bodega] option,[name=compraBodega] option,#art-bodegas input[name=bodega]'),o=>o.value).filter(Boolean))];",
+ "root.querySelectorAll('[data-ii-form] [name=bodega] option,[name=compraBodega] option,#art-bodegas input[name=bodega]'),o=>o.disabled?'':o.value).filter(Boolean))];")
+# Facturación POS: its Bodega selector starts on the Bodega principal; each sale takes its units out of it.
+replace("posWarehouseLabel.append(posWarehouseSelect);compactHeader.append(posWarehouseLabel);","{const main=sqlPrincipalWarehouseKey();for(const o of posWarehouseSelect.options)o.defaultSelected=o.value===main;if(main)posWarehouseSelect.value=main;}posWarehouseSelect.setAttribute('aria-label','Bodega de la venta');posWarehouseLabel.append(posWarehouseSelect);compactHeader.append(posWarehouseLabel);")
+# Dashboard POS: an article with no stock row has 0, in every warehouse and in total.
+replace("""function inventoryStock(product,warehouse=''){
+ const byWarehouse=product.stockByWarehouse;
+ if(warehouse){const value=byWarehouse?.[warehouse];return typeof value==='number'&&Number.isFinite(value)?value:null;}""","""function inventoryStock(product,warehouse=''){
+ const byWarehouse=product.stockByWarehouse;
+ if(warehouse){const value=Number(byWarehouse?.[warehouse]??0);return Number.isFinite(value)?value:0;}""")
+replace("""if(values.length&&values.every(value=>typeof value==='number'&&Number.isFinite(value)))return values.reduce((sum,value)=>sum+value,0);}
+ return null;
+}""","""if(values.length&&values.every(value=>typeof value==='number'&&Number.isFinite(value)))return values.reduce((sum,value)=>sum+value,0);}
+ return 0;
+}""")
+replace("controls.warehouse.value?'. Se muestran existencias de la bodega elegida solo cuando existe ese desglose.'","controls.warehouse.value?'. Existencia de la bodega elegida.'")
+replace("'. Existencia agregada registrada; compras y ventas de prueba aún no modifican inventario.'","'. Existencia total de todas las bodegas; sin movimientos es 0.'")
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
 # Every cell of the table that cannot be edited gets a very soft green; editable ones stay plain (style added with the first row).
