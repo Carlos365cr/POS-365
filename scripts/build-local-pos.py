@@ -759,13 +759,17 @@ replace("record.sqlNewArticles=xmlPendingArticles.filter(p=>sqlNewIds.has(p.id))
 # Compras: the F8 "Cantidad por caja" window on Cant. x CJ is removed (no longer used); F5 keeps working.
 replace("""row.querySelector('[aria-label="Cant. x CJ"]').setAttribute('aria-keyshortcuts','F8');\nrow.querySelector('[aria-label="Cant. x CJ"]').title='Seleccione esta celda y presione F8 para modificar cantidad por caja';\n""","")
 replace("""document.addEventListener('keydown',event=>{\nif(!['F5','F8'].includes(event.key)||purchasesMain.hidden""","""document.addEventListener('keydown',event=>{\nif(event.key!=='F5'||purchasesMain.hidden""")
+replace("function addPurchaseRow(){"+chr(10)+"const row=document.createElement('tr');","function addPurchaseRow(){"+chr(10)+"sqlEnsureItemStyle();const row=document.createElement('tr');")
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
-# Nombre, Existencia, Cant. x CJ and Código de barras get a very soft green when they cannot be edited; editable ones stay plain.
+# Every cell of the table that cannot be edited gets a very soft green; editable ones stay plain (style added with the first row).
 replace("function showPurchaseCurrentGain(row,product){\n",
  """let sqlItemStyle=null;
+function sqlEnsureItemStyle(){
+ if(!sqlItemStyle){sqlItemStyle=document.createElement('style');sqlItemStyle.textContent='#articulos-cedi .purchase-table td input:not([type=checkbox]):is([readonly],:disabled){background:light-dark(#eef7f1,#1f2d24)!important}#articulos-cedi .purchase-table tr[data-article-state=new] input[aria-label="Ítem"]{background:light-dark(#ffedd5,#5a3412)!important;color:light-dark(#9a3412,#fed7aa)!important;border-color:light-dark(#fdba74,#9a3412)!important;font-weight:700}';purchasesMain.append(sqlItemStyle);}
+}
 function sqlMarkPurchaseItem(row,product){
- if(!sqlItemStyle){sqlItemStyle=document.createElement('style');sqlItemStyle.textContent='.purchase-table tr[data-article-state=new] input[aria-label="Ítem"]{background:light-dark(#ffedd5,#5a3412)!important;color:light-dark(#9a3412,#fed7aa)!important;border-color:light-dark(#fdba74,#9a3412)!important;font-weight:700}#articulos-cedi .purchase-table input[readonly]:is([aria-label="Nombre"],[aria-label="Existencia"],[aria-label="Cant. x CJ"],[aria-label="Código de barras"]){background:light-dark(#eef7f1,#1f2d24)!important}';purchasesMain.append(sqlItemStyle);}
+ sqlEnsureItemStyle();
  const state=product?(product.sqlId||!String(product.id||'').startsWith('xml-')?'existing':'new'):(row.dataset.xmlIndex!==undefined&&currentPurchaseXml?'new':'');
  const item=row.querySelector('[aria-label="Ítem"]');
  if(state){row.dataset.articleState=state;if(item){if(state==='new')item.title='Artículo nuevo';else item.removeAttribute('title');}}
