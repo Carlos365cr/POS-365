@@ -119,9 +119,10 @@ function sqlFillSuppliers(){
  const select=form.elements.proveedor;if(!select)return;
  const current=select.value;
  for(const s of sqlSuppliers){
-  const text=s.id+' · '+s.name;
+  // Only the supplier's name is shown; its internal key stays as the option value.
+  const text=s.name||s.id;
   const existing=Array.from(select.options).find(o=>o.value===s.id);
-  if(existing){if(existing.textContent===s.id)existing.textContent=text;continue;}
+  if(existing){existing.textContent=text;continue;}
   select.add(new Option(text,s.id));
  }
  if(current)select.value=current;
@@ -343,6 +344,7 @@ document.addEventListener('pos365:product-changed',async event=>{
   return rate===null?null:cost*(1+rate);
  }
  function f2SupplierLabel(item){
+  if(item.supplierName)return item.supplierName;
   try{return purchaseSupplierLabel({details:{general:[['proveedor',item.supplier||'',null]]}});}catch{return item.supplier||'Sin asignar';}
  }
  function f2Render(){

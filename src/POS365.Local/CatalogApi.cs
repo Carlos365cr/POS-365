@@ -404,13 +404,14 @@ public static class CatalogApi
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
             await using var cmd=Cmd(db,null,$"""
                 SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys,r.Amount,r.Currency,
-                    ISNULL(ref.FieldValue,N''),rep.FieldValue,pro.FieldValue,x.Exact,COUNT(*) OVER(),ISNULL(sup.FieldValue,N''),ISNULL(fab.FieldValue,N'')
+                    ISNULL(ref.FieldValue,N''),rep.FieldValue,pro.FieldValue,x.Exact,COUNT(*) OVER(),ISNULL(sup.FieldValue,N''),ISNULL(fab.FieldValue,N''),ISNULL(ps.SupplierName,N'')
                 FROM dbo.POS365_Product p
                 LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'referencia' ORDER BY f.FieldIndex) ref
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'Costos' AND f.FieldName=N'crc_reposicion' ORDER BY f.FieldIndex) rep
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'Costos' AND f.FieldName=N'crc_promedio' ORDER BY f.FieldIndex) pro
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'proveedor' ORDER BY f.FieldIndex) sup
+                LEFT JOIN dbo.POS365_PurchaseSupplier ps ON ps.SupplierId=sup.FieldValue
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'fabricante' ORDER BY f.FieldIndex) fab
                 CROSS APPLY (SELECT CASE WHEN @q<>N'' AND (p.Code=@q OR p.Barcode=@q OR ref.FieldValue=@q
                     OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier=@q)) THEN 1 ELSE 0 END AS Exact) x
@@ -424,7 +425,7 @@ public static class CatalogApi
                 total=reader.GetInt32(11);
                 rows.Add(new {id=reader.GetGuid(0),code=reader.GetString(1),barcode=reader.GetString(2),name=reader.GetString(3),cabys=reader.GetString(4),
                     price=reader.IsDBNull(5)?(decimal?)null:reader.GetDecimal(5),currency=Text(6)??"",supplierCode=reader.GetString(7),
-                    costs=new {reposicion=Text(8),promedio=Text(9)},supplier=reader.GetString(12),manufacturer=reader.GetString(13),exact=reader.GetInt32(10)==1});
+                    costs=new {reposicion=Text(8),promedio=Text(9)},supplier=reader.GetString(12),supplierName=reader.GetString(14),manufacturer=reader.GetString(13),exact=reader.GetInt32(10)==1});
             }
             return Results.Ok(new {items=rows,page=p,pageSize=20,total});
         }));
