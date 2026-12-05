@@ -323,6 +323,45 @@ document.addEventListener('pos365:product-changed',async event=>{
  catch(error){sqlArticleStatus('Vuelva a buscar el artículo: cambió en Dinámicas. '+error.message,true);}
 });
 
+// Venta escáner / Venta escala switch of an article loaded from SQL: like the switch of Dinámicas, it is saved at
+// once (vigente or not), so both screens always show the same. A dynamic that was never saved (no discount or combo
+// and dates in SQL yet) is only switched on here, and Procesar saves it with its data.
+function sqlStoredPromotionReady(type){
+ const fields=sqlNativeCurrent?.prices||[];const value=name=>String(fields.find(f=>f[0]===name)?.[1]??'').trim();
+ const prefix=type==='scanner'?'scanner':'escala';const start=value(prefix+'Inicio'),end=value(prefix+'Fin');
+ return Boolean(start&&end&&end>=start&&(type==='scanner'?value('scannerDescuento'):value('escalaPrecio')));
+}
+let sqlSwitchBefore=null,sqlSwitchBusy=false;
+for(const [button,type] of [[scannerSwitch,'scanner'],[scaleSwitch,'scale']]){
+ // Before the switch's own click handler: remember both switches, to put them back if SQL refuses.
+ button.addEventListener('click',()=>{sqlSwitchBefore={scanner:scannerCheckbox.checked,scale:scaleEnabled};},true);
+ button.addEventListener('click',async()=>{
+  const before=sqlSwitchBefore;sqlSwitchBefore=null;
+  const enabled=type==='scanner'?scannerCheckbox.checked:scaleEnabled;
+  const label=type==='scanner'?'Venta escáner':'Venta escala';
+  if(!before||(type==='scanner'?before.scanner:before.scale)===enabled)return;
+  if(!sqlNativeCurrent||getArticleOperation()!=='modificacion')return;
+  const stored=sqlNativeCurrent.other?.promotions||{};
+  const storedOn=type==='scanner'?stored.scannerEnabled===true:stored.scaleEnabled===true;
+  if(enabled&&!sqlStoredPromotionReady(type)){sqlArticleStatus(label+' activada. Complete '+(type==='scanner'?'el descuento':'el combo')+' y las fechas y presione Procesar para guardarla.');return;}
+  if(!enabled&&!storedOn)return;
+  if(sqlSwitchBusy||sqlNativeBusy){restore();sqlArticleStatus('Espere: se está guardando otro cambio.',true);return;}
+  function restore(){scannerCheckbox.checked=before.scanner;scaleEnabled=before.scale;updateScanner();updateScale();}
+  sqlSwitchBusy=true;button.disabled=true;
+  try{
+   const id=sqlNativeCurrent.product.id;
+   const result=await sqlArticleRequest(sqlCatalogUrl+'modules/'+encodeURIComponent(id)+'/promotion/state',{
+     method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:sqlNativeCurrent.product.version,type,enabled})});
+   // Same article, new version: Procesar keeps working with the rest of the edits.
+   sqlNativeCurrent.product.version=result.version;sqlNativeCurrent.prices=result.prices;
+   sqlNativeCurrent.other={...(sqlNativeCurrent.other||{}),promotions:result.promotions};
+   document.dispatchEvent(new CustomEvent('pos365:product-changed',{detail:{id,source:'articulos'}}));
+   sqlArticleStatus(label+(enabled?' activada':' desactivada')+' y guardada. Dinámicas muestra lo mismo.');
+  }catch(error){restore();sqlArticleStatus('No se cambió '+label+': '+error.message,true);}
+  finally{sqlSwitchBusy=false;button.disabled=false;}
+ });
+}
+
 // The original Buscar artículo window (Consulta) reads SQL directly: see build-local-pos.py.
 
 // Mantenimiento de artículos -> F2 in Buscar artículo (Consulta, Modificación or Exclusión): a medium
