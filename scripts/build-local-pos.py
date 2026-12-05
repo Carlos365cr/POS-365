@@ -678,6 +678,53 @@ mail.onclick=async()=>{if(busy||!picker.value)return;const chosen=picker.value==
  if(failed.length<chosen.length)lastManualTo=[to.value,cashOutToday()].sort()[0];
  }catch(e){status.textContent=e.message;}finally{await refreshSql();busy=false;picker.disabled=false;mail.disabled=!picker.value;}};
 refreshXmlInbox=()=>{if(!main.hidden)refreshSql();};
+// Productos de los XML · Reporte por línea (as in 1.97, under the table): the lines of every XML issued in the range,
+// read from SQL (/api/purchases/inbox/products). Code and product name filter the lines here; Excel and PDF use the
+// same builders as 1.97.
+next.parentElement.insertAdjacentHTML('afterend','<fieldset style="margin-top:14px"><legend>Productos de los XML · Reporte por línea</legend><div class="xml-inbox-range"><label>Fecha emisión XML · Desde<input type="date" data-products-from></label><label>Fecha emisión XML · Hasta<input type="date" data-products-to></label><button type="button" data-products-consult>Consultar</button><button type="button" data-products-export="xlsx">Descargar Excel</button><button type="button" data-products-export="pdf">Descargar PDF</button></div><div class="xml-inbox-range"><label>Proveedor / emisor<input data-product-provider placeholder="Buscar proveedor"></label><label>Cédula jurídica<input data-product-id placeholder="Buscar cédula"></label><label>Código producto<input data-product-code placeholder="Buscar código"></label><label>Nombre producto<input data-product-name placeholder="Buscar producto"></label></div><div class="xi-note" data-products-count aria-live="polite">Elija las fechas y pulse Consultar.</div><div class="xml-inbox-table" tabindex="0" role="region" aria-label="Productos de los XML"><table><thead><tr><th>Consecutivo</th><th>Emisor / proveedor</th><th>Cédula emisor</th><th>Emisión</th><th>Tipo</th><th>Línea</th><th>Código</th><th>Producto</th><th>Cantidad</th><th>Costo</th><th>Descuento</th><th>Impuestos</th><th>Total línea</th><th>Moneda</th></tr></thead><tbody data-product-rows></tbody></table></div><div class="actions"><button type="button" data-products-prev disabled>Anterior</button><span data-products-page aria-live="polite"></span><button type="button" data-products-next disabled>Siguiente</button></div><p class="xi-note" data-products-status role="status"></p></fieldset>');
+{
+ const pq=s=>main.querySelector(s),panel=pq('[data-products-consult]').closest('fieldset'),pstatus=pq('[data-products-status]');
+ let docs=[],applied=null,ppage=0;
+ const norm=v=>normalizeCabysText(String(v||''));
+ const groups=()=>applied?docs.map(d=>({...d,rows:d.rows.filter(r=>norm(r.name).includes(norm(applied.name))&&(!applied.code||r.codes.some(c=>norm(c.code).includes(norm(applied.code)))))})).filter(d=>d.rows.length):[];
+ const values=(d,r)=>[d.invoice,d.issuer.name,d.issuer.identification,d.date.slice(0,10),inboxXmlTypeCode(d.type),r.number,r.codes.map(c=>c.type+': '+c.code).join(', '),r.name,Number(r.quantity),Number(r.cost),Number(r.discount),Number(r.netTax),Number(r.total),d.currency];
+ function paintProducts(){
+  const rows=groups().flatMap(d=>d.rows.map(r=>values(d,r)));
+  const pages=Math.max(1,Math.ceil(rows.length/15));ppage=Math.max(0,Math.min(ppage,pages-1));
+  const body=pq('[data-product-rows]');body.replaceChildren();
+  for(const v of rows.slice(ppage*15,ppage*15+15)){const tr=body.insertRow();for(const x of v)tr.insertCell().textContent=x;}
+  pq('[data-products-count]').textContent=rows.length+' líneas de producto';
+  pq('[data-products-page]').textContent='Página '+(ppage+1)+' de '+pages;
+  pq('[data-products-prev]').disabled=ppage===0;pq('[data-products-next]').disabled=ppage+1>=pages;
+ }
+ pq('[data-products-prev]').onclick=()=>{ppage--;paintProducts();};pq('[data-products-next]').onclick=()=>{ppage++;paintProducts();};
+ const consult=pq('[data-products-consult]');
+ consult.onclick=async()=>{
+  const [from,to,provider,id,code,name]=['products-from','products-to','product-provider','product-id','product-code','product-name'].map(f=>pq('[data-'+f+']').value.trim());
+  if(from&&to&&from>to){pstatus.textContent='La fecha inicial no puede ser posterior a la final.';return;}
+  consult.disabled=true;pstatus.textContent='Consultando XML en SQL Server…';
+  try{
+   const params=new URLSearchParams({provider,id});if(from)params.set('from',from);if(to)params.set('to',to);
+   docs=await api('/api/purchases/inbox/products?'+params);applied={from,to,code,name};ppage=0;paintProducts();
+   pstatus.textContent='Consulta aplicada: '+docs.length+' comprobantes.';
+  }catch(e){pstatus.textContent=e.message;}finally{consult.disabled=false;}
+ };
+ for(const button of panel.querySelectorAll('[data-products-export]')){
+  button.onclick=async()=>{
+   button.disabled=true;
+   try{
+    const selected=groups();if(!selected.length)throw Error('No hay productos en la consulta. Pulse Consultar primero.');
+    const dates=selected.map(d=>d.date.slice(0,10)).sort(),from=applied.from||dates[0],to=applied.to||dates.at(-1),kind=button.dataset.productsExport;
+    const header=Array.from(panel.querySelectorAll('thead th'),c=>c.textContent);
+    const bytes=kind==='pdf'?Uint8Array.from(buildInboxXmlPdf(selected,from,to,true),ch=>ch.charCodeAt(0)):await buildCediWorkbook([{name:'Productos',data:[header,...selected.flatMap(d=>d.rows.map(r=>values(d,r)))],money:-1,widths:[27,38,20,16,12,10,42,55,15,18,18,18,18,12]}]);
+    if(bytes.byteLength>12000000)throw Error('Divida la consulta para reducir el tamaño del reporte.');
+    const filename='POS365-productos-XML-'+from+'-a-'+to+'.'+kind,url=URL.createObjectURL(new Blob([bytes],{type:kind==='pdf'?'application/pdf':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
+    const a=window.document.createElement('a');a.href=url;a.download=filename;window.document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),30000);
+    pstatus.textContent='Descarga solicitada: '+filename+' ('+selected.length+' comprobantes y '+selected.reduce((n,d)=>n+d.rows.length,0)+' líneas). Búsquela en Descargas.';
+   }catch(e){pstatus.textContent=e.message;}finally{button.disabled=false;}
+  };
+ }
+}
 '''+(root/'scripts/native-purchases.js').read_text(encoding='utf-8')+r'''
 
 for(const other of menu.querySelectorAll('.menu-item')){if(other===item)continue;const previous=other.onclick;other.onclick=function(...args){main.hidden=true;item.classList.remove('selected');item.removeAttribute('aria-current');return previous?.apply(this,args);};}

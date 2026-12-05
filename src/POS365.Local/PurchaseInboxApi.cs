@@ -338,6 +338,62 @@ public static class PurchaseInboxApi
                 net=Value(l,"SubTotal"),netTax=Value(l,"ImpuestoNeto"),total=Value(l,"MontoTotalLinea")
             }).ToArray());
         });
+        // Productos de los XML · Reporte por línea (as in 1.97): the documents issued in the range (Costa Rica date of
+        // FechaEmision) with every line and the header the Excel and PDF print. Supplier name (accents ignored) and
+        // cédula are filtered here; the product code and name are filtered on the page.
+        group.MapGet("/products",async(DateOnly? from,DateOnly? to,string? provider,string? id,CancellationToken ct)=>{
+            if(from>to)return Results.BadRequest(new{error="La fecha inicial no puede ser posterior a la final."});
+            static string Like(string? s)=>"%"+(s??"").Trim().Replace("[","[[]").Replace("%","[%]").Replace("_","[_]")+"%";
+            var cr=TimeSpan.FromHours(-6);
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            await using var cmd=new SqlCommand("""
+                SELECT TOP(2001) i.DocumentKey,i.DocumentType,i.SupplierId,i.SupplierName,i.ReceiverId,ISNULL(i.ReceiverName,N''),i.Currency,i.Total,i.XmlContent,r.Status,r.Detail
+                FROM dbo.POS365_PurchaseInbox i LEFT JOIN dbo.POS365_PurchaseInboxResponse r ON r.DocumentKey=i.DocumentKey
+                WHERE (@from IS NULL OR i.IssuedAt>=@from) AND (@to IS NULL OR i.IssuedAt<@to)
+                  AND i.SupplierName COLLATE Latin1_General_CI_AI LIKE @provider COLLATE Latin1_General_CI_AI AND i.SupplierId LIKE @id
+                ORDER BY i.IssuedAt DESC,i.DocumentKey DESC
+                """,db);
+            cmd.Parameters.Add("@from",SqlDbType.DateTimeOffset).Value=from is {} f?new DateTimeOffset(f.ToDateTime(TimeOnly.MinValue),cr):DBNull.Value;
+            cmd.Parameters.Add("@to",SqlDbType.DateTimeOffset).Value=to is {} t?new DateTimeOffset(t.AddDays(1).ToDateTime(TimeOnly.MinValue),cr):DBNull.Value;
+            cmd.Parameters.Add("@provider",SqlDbType.NVarChar,260).Value=Like(provider);
+            cmd.Parameters.Add("@id",SqlDbType.NVarChar,60).Value=Like(id);
+            var docs=new List<object>();
+            await using var rd=await cmd.ExecuteReaderAsync(ct);
+            while(await rd.ReadAsync(ct))
+            {
+                if(docs.Count==2000)return Results.BadRequest(new{error="Hay más de 2000 comprobantes en la consulta. Reduzca el rango de fechas o filtre por proveedor."});
+                XElement? root;
+                try
+                {
+                    using var sr=new StringReader(rd.GetString(8));
+                    using var reader=XmlReader.Create(sr,new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=5_000_000});
+                    root=XDocument.Load(reader).Root;
+                }
+                catch(XmlException){continue;}
+                static decimal Dec(string s)=>decimal.TryParse(s,NumberStyles.AllowDecimalPoint|NumberStyles.AllowLeadingSign,CultureInfo.InvariantCulture,out var v)?v:0;
+                var rows=(Child(root,"DetalleServicio")?.Elements().Where(e=>e.Name.LocalName=="LineaDetalle")??[]).Select(l=>{
+                    var discounts=l.Elements().Where(e=>e.Name.LocalName=="Descuento").Select(e=>new{code=Value(e,"CodigoDescuento"),detail=Value(e,"NaturalezaDescuento"),amount=Value(e,"MontoDescuento")}).ToArray();
+                    var taxes=l.Elements().Where(e=>e.Name.LocalName=="Impuesto").ToArray();
+                    var gross=Dec(Value(l,"MontoTotal"));var discount=discounts.Sum(x=>Dec(x.amount));
+                    var netTax=Value(l,"ImpuestoNeto");
+                    return new{
+                        number=Value(l,"NumeroLinea"),name=Value(l,"Detalle"),
+                        codes=l.Elements().Where(e=>e.Name.LocalName=="CodigoComercial").Select(e=>new{type=Value(e,"Tipo"),code=Value(e,"Codigo")}).ToArray(),
+                        cabys=Value(l,"CodigoCABYS") is {Length:>0} cabys?cabys:Value(l,"Codigo"),
+                        quantity=Value(l,"Cantidad"),unit=Value(l,"UnidadMedida"),cost=Value(l,"PrecioUnitario"),
+                        taxes=taxes.Select(e=>{var exo=Child(e,"Exoneracion");var rate=Value(exo,"TarifaExonerada") is {Length:>0} r?r:Value(exo,"PorcentajeExoneracion");
+                            return new{code=Value(e,"Codigo"),rate=Value(e,"Tarifa"),exoneration=exo is null?null:new{rate}};}).ToArray(),
+                        gross,discount,discountRate=gross>0?Math.Round(discount/gross*100,2):0,net=Value(l,"SubTotal"),
+                        netTax=netTax.Length>0?Dec(netTax):taxes.Sum(e=>Dec(Value(e,"Monto"))),total=Value(l,"MontoTotalLinea"),discounts};
+                }).ToArray();
+                var total=rd.GetDecimal(7);var a=Amounts(rd.GetString(8),total);
+                var hacienda=rd.IsDBNull(9)?null:new{message=rd.GetString(9) switch{"ACEPTADA"=>"1","ACEPTADA PARCIALMENTE"=>"2","RECHAZADA"=>"3",_=>""},description=rd.IsDBNull(10)?"":rd.GetString(10)};
+                docs.Add(new{key=rd.GetString(0),type=rd.GetString(1),invoice=Value(root,"NumeroConsecutivo"),date=Value(root,"FechaEmision"),filename=rd.GetString(0)+".xml",currency=rd.GetString(6),
+                    issuer=new{identification=rd.GetString(2),name=rd.GetString(3)},receiver=new{identification=rd.GetString(4),name=rd.GetString(5)},haciendaResponse=hacienda,
+                    totals=new{gross=a?.Gross??0,discount=a?.Discount??0,net=a?.Net??total,tax=a?.Vat??0,other=a?.Other??0,total},rows});
+            }
+            return Results.Ok(docs);
+        });
         group.MapPost("/search",async(SearchInput input,CancellationToken ct)=>{
             if(input.From>input.To || input.To.DayNumber-input.From.DayNumber>31 || input.Offset<0 || input.To==DateOnly.MaxValue)
                 return Results.BadRequest(new {error="Rango maximo de 32 dias y offset no negativo."});
