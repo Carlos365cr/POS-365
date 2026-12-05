@@ -600,7 +600,7 @@ from.value=cashOutToday().slice(0,8)+'01';to.value=cashOutToday();
 let rows=[],page=0,busy=false;mail.disabled=true;
 const head=main.querySelector('.xml-inbox-table thead'),body=main.querySelector('.xml-inbox-table tbody');
 const prev=main.querySelector('[data-inbox-prev]'),next=main.querySelector('[data-inbox-next]');
-const hr=window.document.createElement('tr');for(const label of ['Detalle','Estado SQL','Estado Hacienda','Tipo','Emisión','Cédula emisor','Emisor','Receptor','Clave electrónica','Moneda','Total']){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
+const hr=window.document.createElement('tr');for(const label of ['Detalle','Estado SQL','Estado Hacienda','Tipo','Emisión','Cédula emisor','Emisor','Receptor','Clave electrónica','Moneda','Subtotal bruto','Descuento','Subtotal neto','IVA','Otros cargos','Total']){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
 async function showSqlLines(d){
  const lines=await api('/api/purchases/inbox/'+encodeURIComponent(d.key)+'/lines');
  // The SQL screen replaced the original module, which built this window; build it here the first time.
@@ -651,7 +651,12 @@ function renderSql(){
  };td.append(purchase);tr.append(td);
  // Schema 46: answer of Hacienda (its detail on hover) and the receiver with name and cédula.
  const receptor=(d.receiverName||'Sin nombre')+' · '+(d.receiverId||'sin cédula');
- for(const v of [d.status,d.hacienda||'Pendiente',d.type,d.date,d.supplierId,d.supplier,receptor,d.key,d.currency,d.total]){const cell=window.document.createElement('td');cell.textContent=v??'';if(v===d.hacienda&&d.haciendaDetail)cell.title=d.haciendaDetail;tr.append(cell);}body.append(tr);
+ // Short words for the state and the type; the amounts come from the XML (Subtotal neto is the total without IVA).
+ const state={Pending:'Pendiente',Registered:'Ingresado'}[d.status]||d.status;
+ const kind={FacturaElectronica:'FE',NotaCreditoElectronica:'NC',NotaDebitoElectronica:'ND',TiqueteElectronico:'TE'}[d.type]||'Otros';
+ const money=v=>v==null?'—':Number(v).toFixed(2);
+ const cells=[[state],[d.hacienda||'Pendiente',d.haciendaDetail],[kind,d.type],[d.date],[d.supplierId],[d.supplier],[receptor],[d.key],[d.currency],[money(d.gross)],[money(d.discount)],[money(d.net)],[money(d.vat)],[money(d.other)],[d.total]];
+ for(const [v,hint] of cells){const cell=window.document.createElement('td');cell.textContent=v??'';if(hint)cell.title=hint;tr.append(cell);}body.append(tr);
  }
  main.querySelector('[data-inbox-summary]').textContent=rows.length+' comprobantes SQL (máximo 500)';
  main.querySelector('[data-inbox-page]').textContent=(page+1)+' / '+Math.max(1,Math.ceil(rows.length/15));prev.disabled=page===0;next.disabled=(page+1)*15>=rows.length;

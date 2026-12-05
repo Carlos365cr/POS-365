@@ -20,6 +20,35 @@ public static class PurchaseInboxApi
     static XElement? Child(XElement? node,string name) =>
         node?.Elements().FirstOrDefault(e=>e.Name.LocalName==name);
     static string Value(XElement? node,string name) => Child(node,name)?.Value.Trim() ?? "";
+    // Cargas XML list amounts. IVA is the taxes with code 01 or 07 (less exoneration). Otros cargos is
+    // everything else between the net sale and the document total (selective and other taxes, OtrosCargos), so
+    // Subtotal neto (total without IVA) = Subtotal bruto - Descuento + Otros cargos, and Total = Subtotal neto + IVA.
+    internal sealed record InboxAmounts(decimal Gross,decimal Discount,decimal Net,decimal Vat,decimal Other);
+    static InboxAmounts? Amounts(string xml,decimal total)
+    {
+        try
+        {
+            using var sr=new StringReader(xml);
+            using var reader=XmlReader.Create(sr,new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=5_000_000});
+            var root=XDocument.Load(reader).Root;
+            static decimal Num(string s)=>s.Length==0?0:decimal.Parse(s,NumberStyles.AllowDecimalPoint|NumberStyles.AllowLeadingSign,CultureInfo.InvariantCulture);
+            var summary=Child(root,"ResumenFactura");
+            var gross=Num(Value(summary,"TotalVenta"));var discount=Num(Value(summary,"TotalDescuentos"));
+            // 4.4 lists each tax in TotalDesgloseImpuesto, already without the tax the issuer assumes (a line's
+            // ImpuestoAsumidoEmisorFabrica); 4.3 has no breakdown, so its lines are added.
+            var breakdown=summary?.Elements().Where(e=>e.Name.LocalName=="TotalDesgloseImpuesto").ToArray()??[];
+            decimal vat=0;
+            if(breakdown.Length>0)
+                vat=breakdown.Where(e=>Value(e,"Codigo") is "01" or "07").Sum(e=>Num(Value(e,"TotalMontoImpuesto")));
+            else
+                foreach(var line in Child(root,"DetalleServicio")?.Elements().Where(e=>e.Name.LocalName=="LineaDetalle")??[])
+                    foreach(var tax in line.Elements().Where(e=>e.Name.LocalName=="Impuesto"&&Value(e,"Codigo") is "01" or "07"))
+                        vat+=Num(Value(tax,"Monto"))-Num(Value(Child(tax,"Exoneracion"),"MontoExoneracion"));
+            var net=total-vat;
+            return new(gross,discount,net,vat,net-(gross-discount));
+        }
+        catch(Exception e) when(e is XmlException or FormatException or OverflowException){return null;}
+    }
     static string Required(string s,int max) =>
         s.Length>0 && s.Length<=max ? s : throw new FormatException("Campo XML requerido o demasiado largo.");
     internal static async Task<string> Store(string cs,byte[] bytes,string receiver,CancellationToken ct)
@@ -269,13 +298,17 @@ public static class PurchaseInboxApi
         group.MapGet("/",async(CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
             await using var cmd=new SqlCommand("""
-                SELECT TOP(500) i.DocumentKey,i.DocumentType,i.SupplierId,i.SupplierName,i.IssuedAt,i.Currency,i.Total,i.Status,i.ReceiverId,ISNULL(i.ReceiverName,N''),r.Status,r.Detail
+                SELECT TOP(500) i.DocumentKey,i.DocumentType,i.SupplierId,i.SupplierName,i.IssuedAt,i.Currency,i.Total,i.Status,i.ReceiverId,ISNULL(i.ReceiverName,N''),r.Status,r.Detail,i.XmlContent
                 FROM dbo.POS365_PurchaseInbox i LEFT JOIN dbo.POS365_PurchaseInboxResponse r ON r.DocumentKey=i.DocumentKey
                 ORDER BY i.ReceivedAt DESC
                 """,db);
             await using var rd=await cmd.ExecuteReaderAsync(ct);var rows=new List<object>();
-            while(await rd.ReadAsync(ct)) rows.Add(new {key=rd.GetString(0),type=rd.GetString(1),supplierId=rd.GetString(2),supplier=rd.GetString(3),date=rd.GetDateTimeOffset(4),currency=rd.GetString(5),total=rd.GetDecimal(6),status=rd.GetString(7),
-                receiverId=rd.GetString(8),receiverName=rd.GetString(9),hacienda=rd.IsDBNull(10)?"Pendiente":rd.GetString(10),haciendaDetail=rd.IsDBNull(11)?"":rd.GetString(11)});
+            while(await rd.ReadAsync(ct)){
+                var a=Amounts(rd.GetString(12),rd.GetDecimal(6));
+                rows.Add(new {key=rd.GetString(0),type=rd.GetString(1),supplierId=rd.GetString(2),supplier=rd.GetString(3),date=rd.GetDateTimeOffset(4),currency=rd.GetString(5),total=rd.GetDecimal(6),status=rd.GetString(7),
+                receiverId=rd.GetString(8),receiverName=rd.GetString(9),hacienda=rd.IsDBNull(10)?"Pendiente":rd.GetString(10),haciendaDetail=rd.IsDBNull(11)?"":rd.GetString(11),
+                gross=a?.Gross,discount=a?.Discount,net=a?.Net,vat=a?.Vat,other=a?.Other});
+            }
             return Results.Ok(rows);
         });
         group.MapGet("/{key}/xml",async(string key,CancellationToken ct)=>{
