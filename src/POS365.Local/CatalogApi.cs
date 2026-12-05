@@ -392,27 +392,30 @@ public static class CatalogApi
         }));
         // Mantenimiento de artículos -> F2: 20 articles per page whose name has every typed word or
         // whose code (internal, barcode, supplier code or extra identifier) contains the text.
-        app.MapGet("/api/catalog/products/lookup",(string? q,int? page)=>Guard(async()=>
+        app.MapGet("/api/catalog/products/lookup",(string? q,int? page,string? maker)=>Guard(async()=>
         {
             var query=(q??"").Trim(); if(query.Length>100) throw new ArgumentException("Busqueda demasiado larga.");
             int p=page??1; if(p<1||p>100000) throw new ArgumentException("Pagina invalida.");
             var words=query.Split(' ',StringSplitOptions.RemoveEmptyEntries|StringSplitOptions.TrimEntries).Take(8).ToArray();
-            var values=new List<(string,object?)>{("@q",query),("@offset",(p-1)*20)};
+            var manufacturer=(maker??"").Trim(); if(manufacturer.Length>200) throw new ArgumentException("Fabricante invalido.");
+            var values=new List<(string,object?)>{("@q",query),("@offset",(p-1)*20),("@maker",manufacturer)};
             var name=new StringBuilder("1=1");
             for(int i=0;i<words.Length;i++){name.Append($" AND CHARINDEX(@w{i},p.Name)>0");values.Add(($"@w{i}",words[i]));}
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
             await using var cmd=Cmd(db,null,$"""
                 SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys,r.Amount,r.Currency,
-                    ISNULL(ref.FieldValue,N''),rep.FieldValue,pro.FieldValue,x.Exact,COUNT(*) OVER()
+                    ISNULL(ref.FieldValue,N''),rep.FieldValue,pro.FieldValue,x.Exact,COUNT(*) OVER(),ISNULL(sup.FieldValue,N''),ISNULL(fab.FieldValue,N'')
                 FROM dbo.POS365_Product p
                 LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'referencia' ORDER BY f.FieldIndex) ref
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'Costos' AND f.FieldName=N'crc_reposicion' ORDER BY f.FieldIndex) rep
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'Costos' AND f.FieldName=N'crc_promedio' ORDER BY f.FieldIndex) pro
+                OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'proveedor' ORDER BY f.FieldIndex) sup
+                OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'fabricante' ORDER BY f.FieldIndex) fab
                 CROSS APPLY (SELECT CASE WHEN @q<>N'' AND (p.Code=@q OR p.Barcode=@q OR ref.FieldValue=@q
                     OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier=@q)) THEN 1 ELSE 0 END AS Exact) x
-                WHERE @q=N'' OR ({name}) OR CHARINDEX(@q,p.Code)>0 OR CHARINDEX(@q,p.Barcode)>0 OR CHARINDEX(@q,ref.FieldValue)>0
-                    OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND CHARINDEX(@q,i.Identifier)>0)
+                WHERE (@maker=N'' OR (@maker=N'__none__' AND ISNULL(fab.FieldValue,N'')=N'') OR fab.FieldValue=@maker) AND (@q=N'' OR ({name}) OR CHARINDEX(@q,p.Code)>0 OR CHARINDEX(@q,p.Barcode)>0 OR CHARINDEX(@q,ref.FieldValue)>0
+                    OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND CHARINDEX(@q,i.Identifier)>0))
                 ORDER BY x.Exact DESC,p.Name,p.Code OFFSET @offset ROWS FETCH NEXT 20 ROWS ONLY
                 """,values.ToArray());
             var rows=new List<object>();int total=0;await using var reader=await cmd.ExecuteReaderAsync();
@@ -421,7 +424,7 @@ public static class CatalogApi
                 total=reader.GetInt32(11);
                 rows.Add(new {id=reader.GetGuid(0),code=reader.GetString(1),barcode=reader.GetString(2),name=reader.GetString(3),cabys=reader.GetString(4),
                     price=reader.IsDBNull(5)?(decimal?)null:reader.GetDecimal(5),currency=Text(6)??"",supplierCode=reader.GetString(7),
-                    costs=new {reposicion=Text(8),promedio=Text(9)},exact=reader.GetInt32(10)==1});
+                    costs=new {reposicion=Text(8),promedio=Text(9)},supplier=reader.GetString(12),manufacturer=reader.GetString(13),exact=reader.GetInt32(10)==1});
             }
             return Results.Ok(new {items=rows,page=p,pageSize=20,total});
         }));

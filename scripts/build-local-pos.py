@@ -208,6 +208,65 @@ replace("async function showMovements(){\n try{await refreshInternalMovementReco
 replace(" const product=historyProduct(),body=movements.querySelector('tbody');"," const product=sqlMovementProduct(historyProduct()),body=movements.querySelector('tbody');")
 replace("Array.from(root.querySelectorAll('dialog[open]')).some(d=>d!==trialSearchDialog&&d!==purchaseProductDialog)",
  "Array.from(root.querySelectorAll('dialog[open]')).some(d=>d!==trialSearchDialog&&d!==purchaseProductDialog&&d!==window.sqlArticleF2Dialog)")
+# Consulta -> Buscar artículo (the 1.97 window) searches SQL (/api/catalog/products/lookup): its 8 columns as in
+# 1.97, 20 articles per page with Anterior/Siguiente, the Fabricante filter, a click marks the line (for F6) and
+# Seleccionar loads it from SQL keeping the operation.
+replace("function chooseTrialSearchProduct(product){if(!product||!trialSearchDialog.open){return;}if(getArticleOperation()==='inclusion'){setArticleOperation('modificacion');}loadTrialProduct(product);trialSearchDialog.close();}",
+ "function chooseTrialSearchProduct(product){if(!product||!trialSearchDialog.open){return;}const mode=getArticleOperation();trialSearchDialog.close();window.sqlArticleLoadKeepingMode?.(product,mode);}")
+trial_start=s.index('function renderTrialSearch(){')
+trial_end=s.index("trialSearchDialog.querySelector('input').oninput=searchTrialProducts;",trial_start)
+s=s[:trial_start]+r"""let sqlTrialTotal=0,sqlTrialPage=1,sqlTrialSeq=0,sqlTrialTimer=null,sqlTrialLoading=false;
+function sqlTrialProduct(item){return {id:item.id,code:item.code,barcode:item.barcode,name:item.name,cabys:item.cabys,price:item.price,currency:item.currency,details:{general:[['referencia',item.supplierCode||'',null],['proveedor',item.supplier||'',null],['fabricante',item.manufacturer||'',null]]}};}
+function renderTrialSearch(){
+const body=trialSearchDialog.querySelector('tbody');
+body.replaceChildren();
+const pages=Math.max(1,Math.ceil(sqlTrialTotal/20));
+trialSearchMatches.forEach((product,index)=>{
+const row=document.createElement('tr');row.dataset.selected=String(index===trialSearchIndex);row.className='cursor-interaction';row.tabIndex=-1;
+row.onclick=()=>{trialSearchIndex=index;renderTrialSearch();};
+row.ondblclick=()=>{trialSearchIndex=index;chooseTrialSearchProduct(product);};
+const providerCode=String(product.details.general.find(field=>field[0]==='referencia')?.[1]||'');
+for(const value of [providerCode,purchaseSupplierLabel(product),articleManufacturerLabel(product),product.code,product.barcode,product.name,product.price==null||product.price===0?'Sin precio':Number(product.price).toFixed(2)]){
+const cell=document.createElement('td');cell.textContent=value;row.append(cell);
+}
+const action=document.createElement('td'),select=document.createElement('button');
+select.type='button';select.textContent='Seleccionar';select.setAttribute('aria-label','Seleccionar '+product.name);
+select.onclick=event=>{event.stopPropagation();trialSearchIndex=index;chooseTrialSearchProduct(product);};
+action.append(select);row.append(action);body.append(row);
+});
+if(!trialSearchMatches.length){const cell=body.insertRow().insertCell();cell.colSpan=8;cell.textContent=sqlTrialLoading?'Buscando…':'No hay artículos con ese nombre o código.';}
+trialSearchDialog.querySelector('[data-count]').textContent=sqlTrialLoading?'Consultando artículos en SQL Server…':sqlTrialTotal+' artículos encontrados.';
+trialSearchDialog.querySelector('[data-page]').textContent=sqlTrialTotal?'Página '+sqlTrialPage+' de '+pages:'';
+trialSearchDialog.querySelector('[data-prev]').disabled=sqlTrialLoading||sqlTrialPage<=1;
+trialSearchDialog.querySelector('[data-next]').disabled=sqlTrialLoading||sqlTrialPage>=pages;
+body.querySelector('tr[data-selected="true"]')?.scrollIntoView({block:'nearest'});
+}
+async function sqlTrialSearch(page){
+const sequence=++sqlTrialSeq;sqlTrialLoading=true;trialSearchMatches=[];trialSearchIndex=0;renderTrialSearch();
+let failure=null;
+try{
+ const r=await fetch('/api/catalog/products/lookup?'+new URLSearchParams({q:trialSearchDialog.querySelector('input').value.trim(),page:String(page),maker:manufacturerSearch.value}),{cache:'no-store'});
+ const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'HTTP '+r.status);
+ if(sequence!==sqlTrialSeq)return;
+ trialSearchMatches=(d.items||[]).map(sqlTrialProduct);sqlTrialTotal=d.total||0;sqlTrialPage=page;trialSearchIndex=0;
+}catch(error){if(sequence!==sqlTrialSeq)return;trialSearchMatches=[];sqlTrialTotal=0;failure=error;}
+sqlTrialLoading=false;renderTrialSearch();
+if(failure)trialSearchDialog.querySelector('[data-count]').textContent='Error SQL: '+failure.message;
+}
+function searchTrialProducts(){clearTimeout(sqlTrialTimer);sqlTrialTimer=setTimeout(()=>sqlTrialSearch(1),200);}
+function openTrialSearch(){
+const manufacturerFilter=manufacturerSearch.value;manufacturerSearch.replaceChildren(new Option('Todos los fabricantes',''),new Option('Sin asignar','__none__'));for(const c of captureContactsState()?.records||[])if(c.manufacturer)manufacturerSearch.add(new Option(c.code+' · '+c.name,c.id));manufacturerSearch.value=[...manufacturerSearch.options].some(o=>o.value===manufacturerFilter)?manufacturerFilter:'';
+trialSearchDialog.querySelector('input').value=root.querySelector('#art-buscar').value;
+if(!trialSearchDialog.open){trialSearchDialog.showModal();}
+trialSearchDialog.querySelector('input').focus();
+clearTimeout(sqlTrialTimer);sqlTrialSearch(1);
+}
+"""+s[trial_end:]
+replace("trialSearchPage=Math.floor(trialSearchIndex/6);renderTrialSearch();return;}","renderTrialSearch();return;}")
+replace("trialSearchDialog.querySelector('[data-prev]').onclick=()=>{if(trialSearchPage>0){trialSearchPage--;trialSearchIndex=trialSearchPage*6;renderTrialSearch();}};",
+ "trialSearchDialog.querySelector('[data-prev]').onclick=()=>{if(!sqlTrialLoading&&sqlTrialPage>1)sqlTrialSearch(sqlTrialPage-1);};")
+replace("trialSearchDialog.querySelector('[data-next]').onclick=()=>{\nif((trialSearchPage+1)*6<trialSearchMatches.length){trialSearchPage++;trialSearchIndex=trialSearchPage*6;renderTrialSearch();}\n};",
+ "trialSearchDialog.querySelector('[data-next]').onclick=()=>{if(!sqlTrialLoading&&sqlTrialPage<Math.ceil(sqlTrialTotal/20))sqlTrialSearch(sqlTrialPage+1);};")
 
 
 # Original print designer: isolated SQL persistence, never the blocked trial snapshot.
