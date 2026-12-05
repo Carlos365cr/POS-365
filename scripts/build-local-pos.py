@@ -776,6 +776,14 @@ replace('<label data-xml-billing>El proveedor factura por <select','<label data-
 # XML de compra: only the IVA (01/07) needs a Tarifa. Other taxes on the line, such as the selective consumption tax
 # (02) of Dos Pinos, may come with only their Monto; they used to stop the whole XML with "Importe XML inválido".
 replace("for(const tax of taxDetails){xmlFixed(tax.amount);xmlFixed(tax.rate);}","for(const tax of taxDetails){xmlFixed(tax.amount);if(tax.rate)xmlFixed(tax.rate);}")
+# XML de compra: a tax on the line that is not IVA (01/07/08) and that the issuer does not assume (the selective
+# consumption tax 02, for example) goes to the line's Otros C. instead of Monto IVA, so it is part of the cost without
+# IVA too. The line total does not change; the server applies the same rule.
+replace("documentCharges=xmlScaledText(xmlFixed(documentCharges)-allocated);}",
+ "documentCharges=xmlScaledText(xmlFixed(documentCharges)-allocated);}"
+ "for(const line of rows){const isIva=t=>['01','07','08'].includes(t.code),others=line.taxDetails.filter(t=>!isIva(t));if(!others.length||others.length===line.taxDetails.length)continue;"
+ "const moved=xmlSum(others.map(t=>t.amount))-xmlFixed(line.assumedTax||'0');if(moved<=0n)continue;"
+ "line.movedOC=xmlScaledText(moved);line.tax=xmlScaledText(xmlFixed(line.tax)-moved);line.originalOC=xmlScaledText(xmlFixed(line.originalOC||'0')+moved);}")
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
 # Every cell of the table that cannot be edited gets a very soft green; editable ones stay plain (style added with the first row).

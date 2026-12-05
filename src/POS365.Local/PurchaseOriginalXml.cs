@@ -13,7 +13,9 @@ using Microsoft.Data.SqlClient;
 // electronic key cannot be entered twice.
 internal static partial class PurchaseOriginalApi
 {
-    sealed record XmlRow(decimal Qty,decimal Cost,decimal Gross,decimal Discount,decimal Net,decimal TaxBase,decimal Rate,int Taxes,decimal Tax,decimal Total,decimal Oc);
+    // Moved: taxes of the line that are not IVA and that the issuer does not assume (selective consumption tax 02, for
+    // example). They are part of Oc and not of Tax; Total is still the XML line total.
+    sealed record XmlRow(decimal Qty,decimal Cost,decimal Gross,decimal Discount,decimal Net,decimal TaxBase,decimal Rate,int Taxes,decimal Tax,decimal Total,decimal Oc,decimal Moved=0);
     static XElement? XChild(XElement? x,string name)=>x?.Elements().FirstOrDefault(e=>e.Name.LocalName==name);
     static IEnumerable<XElement> XAll(XElement? x,string name)=>x?.Elements().Where(e=>e.Name.LocalName==name)??[];
     static string XText(XElement? x,string name)=>XChild(x,name)?.Value.Trim()??"";
@@ -140,9 +142,13 @@ internal static partial class PurchaseOriginalApi
             var taxText=XText(line,"ImpuestoNeto");
             var tax=taxText.Length>0?XNum(taxText,what):taxes.Sum(t=>XNum(XText(t,"Monto"),what));
             var oc=dosPinos?XOpt(XText(line,"ImpuestoAsumidoEmisorFabrica"),what):0;assumed+=oc;
+            // Same rule as the screen: a tax that is not IVA and is not assumed by the issuer goes to Otros C.
+            var others=taxes.Where(t=>XText(t,"Codigo") is not ("01" or "07" or "08")).ToList();var moved=0m;
+            if(others.Count>0&&others.Count<taxes.Count)
+                moved=Math.Max(0m,others.Sum(t=>XNum(XText(t,"Monto"),what))-XOpt(XText(line,"ImpuestoAsumidoEmisorFabrica"),what));
             rows.Add(new(XNum(XText(line,"Cantidad"),what),XNum(XText(line,"PrecioUnitario"),what),XNum(XText(line,"MontoTotal"),what),
                 XAll(line,"Descuento").Sum(d=>XNum(XText(d,"MontoDescuento"),what)),XNum(XText(line,"SubTotal"),what),XOpt(XText(line,"BaseImponible"),what),
-                XNum(rate,what),taxes.Count,tax,XNum(XText(line,"MontoTotalLinea"),what),oc));
+                XNum(rate,what),taxes.Count,tax-moved,XNum(XText(line,"MontoTotalLinea"),what),oc+moved,moved));
         }
         if(rows.Count is 0 or >1000)throw new ArgumentException("El XML no tiene líneas o supera 1000 líneas.");
         var charges=XAll(root,"OtrosCargos").Sum(c=>XNum(XText(c,"MontoCargo"),"otros cargos"));
@@ -179,7 +185,7 @@ internal static partial class PurchaseOriginalApi
             static bool Same(double a,double b)=>Math.Abs(a-b)<=1e-9*Math.Max(1,Math.Abs(b));
             var unchanged=Same(qty.Value,(double)src.Qty*factorValue)&&Same(cost.Value,(double)src.Cost/factorValue)&&Same(d1,srcPct)&&d2==0&&lineOc==src.Oc;
             decimal gross,discount,net,tax,total,oc;
-            if(unchanged){gross=src.Gross;discount=src.Discount;net=src.Net;tax=src.Tax;oc=src.Oc;total=src.Total+src.Oc;}
+            if(unchanged){gross=src.Gross;discount=src.Discount;net=src.Net;tax=src.Tax;oc=src.Oc;total=src.Total+src.Oc-src.Moved;}
             else
             {
                 if(src.Taxes>1)throw new ArgumentException("Línea "+n+": conservá la cantidad, costo, descuentos y OC originales del XML con varios impuestos.");
