@@ -849,12 +849,18 @@ function sqlEditNewArticle(input,label){
   if(!value){apply();return;}
   // An article already in SQL with this code: the barcode is not taken and the Aviso offers to open that article.
   input.readOnly=true;
-  fetch('/api/purchases/original/products?code='+encodeURIComponent(value),{cache:'no-store'}).then(r=>r.ok?r.json():Promise.reject(Error('HTTP '+r.status))).then(data=>{
+  // The barcode is only taken after the check: when it cannot be done (session closed, server down) the cell goes back.
+  fetch('/api/purchases/original/products?code='+encodeURIComponent(value),{cache:'no-store'}).then(r=>r.ok?r.json():Promise.reject(Object.assign(Error('HTTP '+r.status),{status:r.status}))).then(data=>{
    const found=(data.items||[]).find(p=>[p.code,p.barcode,...(Array.isArray(p.codes)?p.codes:[])].some(c=>String(c||'').trim()===value));
    if(!found){apply();return;}
    input.value=product.barcode||'';
    sqlBarcodeTakenNotice(input,value,found);
-  }).catch(error=>{apply();if(status)status.textContent='No se pudo revisar el código de barras ('+error.message+'). Se revisará al Procesar.';})
+  }).catch(error=>{
+   input.value=product.barcode||'';
+   const text=error.status===401||error.status===403?'Su sesión se cerró, por eso no se pudo revisar el código de barras '+value+'. Entre de nuevo al sistema y vuelva a cargar el XML.':'No se pudo revisar el código de barras '+value+' ('+error.message+'). Intente de nuevo.';
+   if(status)status.textContent=text;
+   alert(text);
+  })
   .finally(()=>{input.readOnly=false;});
   return;
  }
