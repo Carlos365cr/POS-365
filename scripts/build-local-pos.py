@@ -180,6 +180,34 @@ s=s[:original_search_start]+'''function searchArticleForOperation(){
  return searchSqlArticle();
 }
 '''+s[original_search_end:]
+# F6 · Historial de movimientos keeps the 1.97 rule (movementRows) but reads the article's purchases, purchase
+# returns, POS sales and POS returns from SQL (/api/catalog/products/{id}/movements) instead of the trial
+# arrays. It also works for the article found with F2 and for the article loaded from SQL.
+replace("function movementRows(product){\n const result=[];\n for(const [type,records] of [['Compra',trialPurchases],['Venta',trialCompletedSales],['Devolución',trialPosReturns]]){",
+r"""let sqlMovementSource={purchases:[],sales:[],returns:[],general:null,id:null};
+async function sqlLoadMovementSource(product){
+ sqlMovementSource={purchases:[],sales:[],returns:[],general:null,id:null};
+ const id=product?String(articleRecordKey(product)):'';
+ if(!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id))return;
+ const r=await fetch('/api/catalog/products/'+id+'/movements',{cache:'no-store'});const d=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(d.error||'No se pudo consultar el historial de movimientos en SQL.');
+ sqlMovementSource={purchases:d.purchases||[],sales:d.sales||[],returns:d.returns||[],general:Array.isArray(d.general)?d.general:null,id};
+}
+function sqlMovementProduct(product){
+ if(!product||sqlMovementSource.id!==String(articleRecordKey(product))||product.details?.general||!sqlMovementSource.general)return product;
+ return {...product,details:{...product.details,general:sqlMovementSource.general}};
+}
+function movementRows(product){
+ const result=[];
+ for(const [type,records] of [['Compra',sqlMovementSource.purchases],['Venta',sqlMovementSource.sales],['Devolución',sqlMovementSource.returns]]){""")
+replace("function historyProduct(){\n if(trialSearchDialog.open)","function historyProduct(){\n if(window.sqlArticleF2Dialog?.open){return window.sqlArticleF2Product?.();}\n if(trialSearchDialog.open)")
+replace("if(!articleMain.hidden && getArticleOperation()!=='inclusion'){return savedTrialProducts.get(selectedTrialBarcode);}",
+ "if(!articleMain.hidden && getArticleOperation()!=='inclusion'){return savedTrialProducts.get(selectedTrialBarcode)||window.sqlArticleLoadedProduct?.();}")
+replace("async function showMovements(){\n try{await refreshInternalMovementRecords();}",
+ "window.sqlShowMovements=()=>showMovements();\nasync function showMovements(){\n try{await refreshInternalMovementRecords();await sqlLoadMovementSource(historyProduct());}")
+replace(" const product=historyProduct(),body=movements.querySelector('tbody');"," const product=sqlMovementProduct(historyProduct()),body=movements.querySelector('tbody');")
+replace("Array.from(root.querySelectorAll('dialog[open]')).some(d=>d!==trialSearchDialog&&d!==purchaseProductDialog)",
+ "Array.from(root.querySelectorAll('dialog[open]')).some(d=>d!==trialSearchDialog&&d!==purchaseProductDialog&&d!==window.sqlArticleF2Dialog)")
 
 
 # Original print designer: isolated SQL persistence, never the blocked trial snapshot.

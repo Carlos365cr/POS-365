@@ -30,6 +30,45 @@ public static class CatalogApi
     public sealed record NativeArticle(CatalogProduct Product, JsonElement General, JsonElement Costs,
         JsonElement Prices, JsonElement Other, decimal? TaxRate);
 
+    internal static async Task<object> Movements(SqlConnection db,SqlTransaction? tx,Guid id,CancellationToken ct)
+    {
+        async Task<List<(Guid Id,string? Payload)>> Read(string sql)
+        {
+            var rows=new List<(Guid,string?)>();
+            await using var cmd=Cmd(db,tx,sql,("@id",id));
+            await using var rd=await cmd.ExecuteReaderAsync(ct);
+            while(await rd.ReadAsync(ct))rows.Add((rd.GetGuid(0),rd.IsDBNull(1)?null:rd.GetString(1)));
+            return rows;
+        }
+        static System.Text.Json.Nodes.JsonNode? Parse(string? payload)=>payload is null?null:System.Text.Json.Nodes.JsonNode.Parse(payload);
+        var purchases=new List<System.Text.Json.Nodes.JsonNode>();
+        foreach(var (purchaseId,payload) in await Read("""
+            SELECT p.PurchaseId,r.Payload FROM dbo.POS365_Purchase p LEFT JOIN dbo.POS365_PurchaseRecord r ON r.PurchaseId=p.PurchaseId
+            WHERE EXISTS(SELECT 1 FROM dbo.POS365_PurchaseLine l WHERE l.PurchaseId=p.PurchaseId AND l.ProductId=@id)
+            UNION ALL
+            SELECT x.ReturnId,x.Payload FROM dbo.POS365_PurchaseReturn x
+            WHERE EXISTS(SELECT 1 FROM dbo.POS365_PurchaseReturnStock s WHERE s.ReturnId=x.ReturnId AND s.ProductId=@id)
+            """))
+        {
+            var record=Parse(payload)??(tx is null?await PurchaseOriginalApi.Built(db,purchaseId,ct):null);
+            if(record is not null)purchases.Add(record);
+        }
+        var sales=(await Read("""
+            SELECT s.SaleId,s.Payload FROM dbo.POS365_PosSale s
+            WHERE EXISTS(SELECT 1 FROM dbo.POS365_PosSaleLine l WHERE l.SaleId=s.SaleId AND l.ProductId=@id)
+            ORDER BY s.CreatedAt
+            """)).Select(r=>Parse(r.Payload)).Where(r=>r is not null).ToList();
+        var returns=(await Read("""
+            SELECT x.ReturnId,x.Payload FROM dbo.POS365_PosReturn x
+            WHERE EXISTS(SELECT 1 FROM dbo.POS365_PosReturnLine l WHERE l.ReturnId=x.ReturnId AND l.ProductId=@id)
+            ORDER BY x.CreatedAt
+            """)).Select(r=>Parse(r.Payload)).Where(r=>r is not null).ToList();
+        System.Text.Json.Nodes.JsonNode? general=null;
+        await using(var cmd=Cmd(db,tx,"SELECT GeneralJson FROM dbo.POS365_ProductExtended WHERE ProductId=@id",("@id",id)))
+            if(await cmd.ExecuteScalarAsync(ct) is string json)general=Parse(json);
+        return new {purchases,sales,returns,general};
+    }
+
     public static void Map(WebApplication app,string connectionString)
     {
         // Shared read model for the original provider-code and dynamics screens.
@@ -385,6 +424,13 @@ public static class CatalogApi
                     costs=new {reposicion=Text(8),promedio=Text(9)},exact=reader.GetInt32(10)==1});
             }
             return Results.Ok(new {items=rows,page=p,pageSize=20,total});
+        }));
+        // F6 · Historial de movimientos: the saved records (in their 1.97 form) that carry this article, so the
+        // screen applies the 1.97 rule to SQL data. Facturación interna comes from /api/internal-documents.
+        app.MapGet("/api/catalog/products/{id:guid}/movements",(Guid id,CancellationToken ct)=>Guard(async()=>
+        {
+            await using var db=new SqlConnection(connectionString);await db.OpenAsync(ct);
+            return Results.Ok(await Movements(db,null,id,ct));
         }));
         app.MapGet("/api/catalog/products/{id:guid}",(Guid id)=>Guard(async()=>
         {

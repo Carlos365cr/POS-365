@@ -74,7 +74,7 @@ internal static partial class PurchaseOriginalApi
     }
 
     // A purchase entered by Cargas XML -> Ingresar compras, in the shape of a 1.97 document.
-    static async Task<JsonObject?> Built(SqlConnection db,Guid id,CancellationToken ct)
+    internal static async Task<JsonObject?> Built(SqlConnection db,Guid id,CancellationToken ct)
     {
         var (d,_,_,_)=await WhatsappApi.PurchaseDocument(db,null,id,ct);
         if(d is null)return null;
