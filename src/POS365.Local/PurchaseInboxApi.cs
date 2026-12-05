@@ -320,9 +320,10 @@ public static class PurchaseInboxApi
                 if(box is null)return Results.NotFound(new{error="Cuenta no encontrada."});
                 await using var rcmd=new SqlCommand("SELECT ReceiverId FROM dbo.POS365_MailAccount WHERE AccountId=@id",accountDb);
                 rcmd.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=accountId;
-                host="account";user=box.Email;secret="account";receiver=(string?)await rcmd.ExecuteScalarAsync(ct);
+                // A saved account may have no receiver ID: that means "bring every XML", as the account form says.
+                host="account";user=box.Email;secret="account";receiver=(string?)await rcmd.ExecuteScalarAsync(ct)??"";
             }
-            if(new[]{host,user,secret,receiver}.Any(string.IsNullOrWhiteSpace))
+            if(new[]{host,user,secret}.Any(string.IsNullOrWhiteSpace)||(box is null&&string.IsNullOrWhiteSpace(receiver)))
                 return Results.BadRequest(new {error="Configure PurchaseMail en el archivo privado del servidor."});
             if(!await Gate.WaitAsync(0,ct)) return Results.Conflict(new {error="Ya hay una consulta en proceso."});
             try

@@ -603,8 +603,13 @@ const prev=main.querySelector('[data-inbox-prev]'),next=main.querySelector('[dat
 const hr=window.document.createElement('tr');for(const label of ['Detalle','Estado SQL','Estado Hacienda','Tipo','Emisión','Cédula emisor','Emisor','Receptor','Clave electrónica','Moneda','Total']){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
 async function showSqlLines(d){
  const lines=await api('/api/purchases/inbox/'+encodeURIComponent(d.key)+'/lines');
- const dialog=main.querySelector('dialog:has([data-inbox-document])');
- if(!dialog)throw Error('No se encontró el diálogo original de artículos.');
+ // The SQL screen replaced the original module, which built this window; build it here the first time.
+ let dialog=main.querySelector('dialog:has([data-inbox-document])');
+ if(!dialog){
+  dialog=window.document.createElement('dialog');dialog.className='cabys-dialog xml-inbox-detail';dialog.setAttribute('aria-labelledby','xml-inbox-detail-title');
+  dialog.innerHTML='<header><h3 id="xml-inbox-detail-title">Artículos del XML</h3><button type="button" data-inbox-close>Regresar</button></header><p data-inbox-document></p><details data-inbox-response hidden><summary>Ver respuesta de Hacienda</summary><p></p></details><p>Valores originales del XML. La firma, el esquema y la aceptación de Hacienda no se han verificado.</p><div class="xml-inbox-table" tabindex="0" role="region" aria-label="Artículos del XML"><table><thead></thead><tbody></tbody></table></div>';
+  main.append(dialog);const shown=dialog;dialog.querySelector('[data-inbox-close]').onclick=()=>shown.close();
+ }
  dialog.querySelector('[data-inbox-document]').textContent=d.supplier+' · '+d.key+' · '+d.currency;
  const response=dialog.querySelector('[data-inbox-response]');if(response)response.hidden=true;
  const head=dialog.querySelector('thead'),body=dialog.querySelector('tbody');head.replaceChildren();body.replaceChildren();
