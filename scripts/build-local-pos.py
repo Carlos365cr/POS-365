@@ -744,6 +744,32 @@ function sqlMarkPurchaseItem(row,product){
  const item=row.querySelector('[aria-label="Ítem"]');
  if(state){row.dataset.articleState=state;if(item){if(state==='new')item.title='Artículo nuevo';else item.removeAttribute('title');}}
  else{delete row.dataset.articleState;if(item)item.removeAttribute('title');}
+ // Only a new article (created from this XML) lets Nombre and Cant. x CJ be changed before it is saved.
+ const editable=state==='new'&&Boolean(product)&&String(product.id||'').startsWith('xml-');
+ for(const label of ['Nombre','Cant. x CJ']){
+  const input=row.querySelector('[aria-label="'+label+'"]');if(!input)continue;
+  input.readOnly=!editable;
+  if(editable&&!input.dataset.sqlNewEdit){input.dataset.sqlNewEdit='1';input.addEventListener('change',()=>sqlEditNewArticle(input,label));}
+ }
+}
+// A change goes to the new article (name or units per box) and to every line of the XML that uses it.
+function sqlEditNewArticle(input,label){
+ const row=input.closest('tr'),key=row?.dataset.xmlProductId||'',product=key?pendingProduct(key):null;
+ if(input.readOnly||!product||!String(product.id||'').startsWith('xml-'))return;
+ const general=product.details.general,set=(name,value)=>{const field=general.find(f=>f[0]===name);if(field)field[1]=value;else general.push([name,value,null]);};
+ const rows=[...purchasesMain.querySelectorAll('.purchase-table tbody tr')].filter(r=>r.dataset.xmlProductId===key);
+ const status=purchasesMain.querySelector('[data-purchase-status]');
+ if(label==='Nombre'){
+  const name=input.value.replace(/\\s+/g,' ').trim().slice(0,250);
+  if(!name){input.value=product.name;if(status)status.textContent='El artículo nuevo necesita un nombre.';return;}
+  product.name=name;set('nombre',name);
+  for(const r of rows)r.querySelector('[aria-label="Nombre"]').value=name;
+ }else{
+  const units=Number(String(input.value).replace(',','.'));
+  if(!Number.isSafeInteger(units)||units<1||units>100000){formatPurchaseNumber(input,getProductUnitsPerBox(product));if(status)status.textContent='Cant. x CJ debe ser un número entero de 1 o más.';return;}
+  set('caja',String(units));
+  for(const r of rows){formatPurchaseNumber(r.querySelector('[aria-label="Cant. x CJ"]'),units);applyXmlPurchasePresentation(r);}
+ }
 }
 function showPurchaseCurrentGain(row,product){
 sqlMarkPurchaseItem(row,product);

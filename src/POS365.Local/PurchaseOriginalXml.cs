@@ -34,6 +34,15 @@ internal static partial class PurchaseOriginalApi
     }
     // The articles the screen offered to create for XML lines without one ("¿Desea crear este producto nuevo?"),
     // saved in SQL as the Artículos screen does, with the next numeric code, this supplier and its supplier code.
+    // Supplier name without accents, punctuation or S.A./S.R.L./Ltda. (the same rule as the Compras screen).
+    static string NameKey(string value)
+    {
+        var plain=new string(value.Normalize(System.Text.NormalizationForm.FormD).Where(ch=>CharUnicodeInfo.GetUnicodeCategory(ch)!=UnicodeCategory.NonSpacingMark).ToArray());
+        var t=" "+Regex.Replace(plain.ToLowerInvariant(),"[^a-z0-9]+"," ").Trim()+" ";
+        string prev;
+        do{prev=t;t=Regex.Replace(t," (s a|sa|s r l|srl|ltda|limitada|sociedad anonima|de r l|inc) $"," ");}while(t!=prev);
+        return t.Trim();
+    }
     static async Task<Dictionary<string,(Guid Id,string Code)>> NewArticles(SqlConnection db,SqlTransaction tx,JsonObject record,string supplierId,List<XmlRow> rows,CancellationToken ct)
     {
         var created=new Dictionary<string,(Guid Id,string Code)>();
@@ -41,6 +50,18 @@ internal static partial class PurchaseOriginalApi
         if(list is null||list.Count==0)return created;
         if(list.Count>1000)throw new ArgumentException("Demasiados artículos nuevos en el XML.");
         var lines=(record["lines"] as JsonArray)?.OfType<JsonObject>().ToList()??[];
+        // The articles go to the supplier of the old list when its name is the same (e.g. "DISAL S.A." for the contact
+        // "DISAL"), so they sit with that supplier's other articles; otherwise to the supplier of the purchase.
+        var articleSupplier=supplierId;
+        var supplierName=NameKey(Str((record["supplier"] as JsonObject)?["name"]));
+        if(supplierName.Length>0)
+        {
+            var same=new List<string>();
+            await using(var find=Cmd(db,tx,"SELECT SupplierId,SupplierName FROM dbo.POS365_PurchaseSupplier WHERE SupplierId LIKE N'CSV-%'"))
+            await using(var rd=await find.ExecuteReaderAsync(ct))
+                while(await rd.ReadAsync(ct))if(NameKey(rd.GetString(1))==supplierName)same.Add(rd.GetString(0));
+            if(same.Count==1)articleSupplier=same[0];
+        }
         long next;
         await using(var max=Cmd(db,tx,"SELECT ISNULL(MAX(CONVERT(bigint,Code)),0) FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE Code NOT LIKE N'%[^0-9]%' AND LEN(Code) BETWEEN 1 AND 15"))
             next=Convert.ToInt64(await max.ExecuteScalarAsync(ct));
@@ -58,7 +79,7 @@ internal static partial class PurchaseOriginalApi
             if(name.Length is 0 or >250||!Regex.IsMatch(cabys,@"^\d{13}$")||Field("referencia").Length==0)throw new ArgumentException("El artículo nuevo "+name+" necesita nombre, CABYS y código de proveedor.");
             string code;
             do{next++;code=next.ToString(CultureInfo.InvariantCulture).PadLeft(5,'0');}while(await CodeUsed(db,tx,code,ct));
-            SetGeneral(general,"codigo",code);SetGeneral(general,"barras","");SetGeneral(general,"nombre",name);SetGeneral(general,"cabys",cabys);SetGeneral(general,"proveedor",supplierId);
+            SetGeneral(general,"codigo",code);SetGeneral(general,"barras","");SetGeneral(general,"nombre",name);SetGeneral(general,"cabys",cabys);SetGeneral(general,"proveedor",articleSupplier);
             // The other commercial codes of the XML line go as extra codes, unless another article already has them.
             var codes=new List<string>{code};
             foreach(var c in (a["codes"] as JsonArray)?.Select(Str)??[])
