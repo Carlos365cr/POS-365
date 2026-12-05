@@ -838,18 +838,7 @@ replace("}catch(error){status.textContent='No se cargó el Excel: '+error.messag
 replace("input.dataset.purchaseExcelFile='';purchasesMain.append(input);",
  "input.dataset.purchaseExcelFile='';purchasesMain.append(input);"
  "const template=document.createElement('button');template.type='button';template.textContent='Plantilla';template.dataset.purchaseExcelTemplate='';template.setAttribute('data-tooltip','Descargar la plantilla de Excel para cargar una compra');button.after(template);"
- "template.onclick=async()=>{template.disabled=true;try{const Zip=await loadPurchaseExcelZip(),zip=new Zip(),put=(name,data)=>zip.file(name,data,{createFolders:false}),head='<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>',main='http://schemas.openxmlformats.org/spreadsheetml/2006/main',rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships';"
- "const esc=t=>String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;'),cell=(ref,text,style)=>'<c r=\"'+ref+'\" t=\"inlineStr\"'+(style?' s=\"'+style+'\"':'')+'><is><t>'+esc(text)+'</t></is></c>';"
- "const titles=['Código','Cantidad','Costo S/IVA','Costo C/IVA','Descuento %','Precio 1'],notes=['Cómo llenar la plantilla:','A Código y B Cantidad son obligatorios.','Llene solo un costo por fila: C Costo S/IVA o D Costo C/IVA.','E Descuento % y F Precio 1 son opcionales.','También sirve un Excel sin títulos con las columnas en este mismo orden.'];"
- "let rows='<row r=\"1\">'+titles.map((t,i)=>cell('ABCDEF'[i]+'1',t,1)).join('')+cell('H1',notes[0],1)+'</row>';for(let i=1;i<notes.length;i++)rows+='<row r=\"'+(i+1)+'\">'+cell('H'+(i+1),notes[i],0)+'</row>';"
- "put('[Content_Types].xml',head+'<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/><Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/></Types>');"
- "put('_rels/.rels',head+'<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"'+rel+'/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>');"
- "put('xl/workbook.xml',head+'<workbook xmlns=\"'+main+'\" xmlns:r=\"'+rel+'\"><sheets><sheet name=\"Compra\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>');"
- "put('xl/_rels/workbook.xml.rels',head+'<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"'+rel+'/worksheet\" Target=\"worksheets/sheet1.xml\"/><Relationship Id=\"rId2\" Type=\"'+rel+'/styles\" Target=\"styles.xml\"/></Relationships>');"
- "put('xl/styles.xml',head+'<styleSheet xmlns=\"'+main+'\"><fonts count=\"2\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font><font><b/><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts><fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"3\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/><xf numFmtId=\"49\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/></cellXfs><cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>');"
- "put('xl/worksheets/sheet1.xml',head+'<worksheet xmlns=\"'+main+'\"><sheetViews><sheetView workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView></sheetViews><cols><col min=\"1\" max=\"1\" width=\"20\" style=\"2\" customWidth=\"1\"/><col min=\"2\" max=\"6\" width=\"14\" customWidth=\"1\"/><col min=\"8\" max=\"8\" width=\"66\" customWidth=\"1\"/></cols><sheetData>'+rows+'</sheetData></worksheet>');"
- "const blob=await zip.generateAsync({type:'blob',mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}),url=URL.createObjectURL(blob),link=document.createElement('a');link.href=url;link.download='Plantilla compras POS365.xlsx';document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);}"
- "catch(error){purchasesMain.querySelector('[data-purchase-status]').textContent='No se pudo crear la plantilla: '+error.message;}finally{template.disabled=false;}};")
+ "template.onclick=()=>{const link=document.createElement('a');link.href='/plantillas/Plantilla-compras-POS365.xlsx';link.download='Plantilla compras POS365.xlsx';document.body.append(link);link.click();link.remove();purchasesMain.querySelector('[data-purchase-status]').textContent='Plantilla descargada: Plantilla compras POS365.xlsx. Búsquela en la carpeta de Descargas.';};")
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
 # Every cell of the table that cannot be edited gets a very soft green; editable ones stay plain (style added with the first row).
@@ -1597,9 +1586,35 @@ document.addEventListener('DOMContentLoaded',()=>{
  if(purchaseBtn){purchaseBtn.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{purchaseBtn.disabled=!u?.admin;}).catch(()=>{purchaseBtn.disabled=true;});}
 });
 </script>'''+s[body_end:]
+# Compras · Plantilla: the Excel the Plantilla button downloads (A Código as text, B Cantidad, C Costo S/IVA,
+# D Costo C/IVA, E Descuento %, F Precio 1, and a short guide in H). Fixed dates, so the file only changes with its content.
+def write_purchase_excel_template(path):
+ import zipfile
+ from xml.sax.saxutils import escape
+ main='http://schemas.openxmlformats.org/spreadsheetml/2006/main';rel='http://schemas.openxmlformats.org/officeDocument/2006/relationships';pkg='http://schemas.openxmlformats.org/package/2006/relationships'
+ head='<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+ cell=lambda ref,text,style=0:'<c r="'+ref+'" t="inlineStr"'+(' s="'+str(style)+'"' if style else '')+'><is><t>'+escape(text)+'</t></is></c>'
+ titles=['Código','Cantidad','Costo S/IVA','Costo C/IVA','Descuento %','Precio 1']
+ notes=['Cómo llenar la plantilla:','A Código y B Cantidad son obligatorios.','Llene solo un costo por fila: C Costo S/IVA o D Costo C/IVA.','E Descuento % y F Precio 1 son opcionales.','También sirve un Excel sin títulos con las columnas en este mismo orden.']
+ rows='<row r="1">'+''.join(cell('ABCDEF'[i]+'1',t,1) for i,t in enumerate(titles))+cell('H1',notes[0],1)+'</row>'
+ rows+=''.join('<row r="'+str(i+1)+'">'+cell('H'+str(i+1),n)+'</row>' for i,n in enumerate(notes) if i)
+ parts={
+  '[Content_Types].xml':head+'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>',
+  '_rels/.rels':head+'<Relationships xmlns="'+pkg+'"><Relationship Id="rId1" Type="'+rel+'/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+  'xl/workbook.xml':head+'<workbook xmlns="'+main+'" xmlns:r="'+rel+'"><sheets><sheet name="Compra" sheetId="1" r:id="rId1"/></sheets></workbook>',
+  'xl/_rels/workbook.xml.rels':head+'<Relationships xmlns="'+pkg+'"><Relationship Id="rId1" Type="'+rel+'/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="'+rel+'/styles" Target="styles.xml"/></Relationships>',
+  'xl/styles.xml':head+'<styleSheet xmlns="'+main+'"><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>',
+  'xl/worksheets/sheet1.xml':head+'<worksheet xmlns="'+main+'"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews><cols><col min="1" max="1" width="20" style="2" customWidth="1"/><col min="2" max="6" width="14" customWidth="1"/><col min="8" max="8" width="66" customWidth="1"/></cols><sheetData>'+rows+'</sheetData></worksheet>',
+ }
+ path.parent.mkdir(parents=True,exist_ok=True)
+ with zipfile.ZipFile(path,'w',zipfile.ZIP_DEFLATED) as z:
+  for name,text in parts.items():
+   info=zipfile.ZipInfo(name,(2026,1,1,0,0,0));info.compress_type=zipfile.ZIP_DEFLATED
+   z.writestr(info,text.encode('utf-8'))
 if args.verify_main:
  out=root/'src/POS365.Local/wwwroot/pos-original.html'
  print('Validacion de anclajes SQL contra origin/main completada; no se modifico',out)
 else:
  out=root/'src/POS365.Local/wwwroot/pos-original.html';out.write_text(s,encoding='utf-8')
+ write_purchase_excel_template(root/'src/POS365.Local/wwwroot/plantillas/Plantilla-compras-POS365.xlsx')
 print('POS original conectado a consulta SQL:',out)
