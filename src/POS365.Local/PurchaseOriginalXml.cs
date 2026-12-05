@@ -29,7 +29,7 @@ internal static partial class PurchaseOriginalApi
     }
     static async Task<bool> CodeUsed(SqlConnection db,SqlTransaction tx,string code,CancellationToken ct)
     {
-        await using var cmd=Cmd(db,tx,"SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE Code=@c) OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier WITH(UPDLOCK,HOLDLOCK) WHERE Identifier=@c) THEN 1 ELSE 0 END",("@c",code));
+        await using var cmd=Cmd(db,tx,"SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE Code=@c OR Barcode=@c) OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier WITH(UPDLOCK,HOLDLOCK) WHERE Identifier=@c) THEN 1 ELSE 0 END",("@c",code));
         return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct))==1;
     }
     // The articles the screen offered to create for XML lines without one ("¿Desea crear este producto nuevo?"),
@@ -62,6 +62,7 @@ internal static partial class PurchaseOriginalApi
                 while(await rd.ReadAsync(ct))if(NameKey(rd.GetString(1))==supplierName)same.Add(rd.GetString(0));
             if(same.Count==1)articleSupplier=same[0];
         }
+        var usedBarcodes=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         long next;
         await using(var max=Cmd(db,tx,"SELECT ISNULL(MAX(CONVERT(bigint,Code)),0) FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE Code NOT LIKE N'%[^0-9]%' AND LEN(Code) BETWEEN 1 AND 15"))
             next=Convert.ToInt64(await max.ExecuteScalarAsync(ct));
@@ -77,17 +78,24 @@ internal static partial class PurchaseOriginalApi
             string Field(string name)=>general.OfType<JsonArray>().Where(f=>f.Count>=2&&Str(f[0])==name).Select(f=>Str(f[1]).Trim()).FirstOrDefault()??"";
             var name=Str(a["name"]).Trim();var cabys=Str(a["cabys"]).Trim();var browserCode=Field("codigo");
             if(name.Length is 0 or >250||!Regex.IsMatch(cabys,@"^\d{13}$")||Field("referencia").Length==0)throw new ArgumentException("El artículo nuevo "+name+" necesita nombre, CABYS y código de proveedor.");
+            // Código de barras typed on the Compras line (optional): it must not belong to another article.
+            var barcode=Str(a["barcode"]).Trim();
+            if(barcode.Length>100)throw new ArgumentException("El código de barras de "+name+" es demasiado largo.");
+            if(barcode.Length>0&&(usedBarcodes.Contains(barcode)||await CodeUsed(db,tx,barcode,ct)))
+                throw new ArgumentException("El código de barras "+barcode+" de "+name+" ya está en otro artículo.");
+            if(barcode.Length>0)usedBarcodes.Add(barcode);
             string code;
-            do{next++;code=next.ToString(CultureInfo.InvariantCulture).PadLeft(5,'0');}while(await CodeUsed(db,tx,code,ct));
-            SetGeneral(general,"codigo",code);SetGeneral(general,"barras","");SetGeneral(general,"nombre",name);SetGeneral(general,"cabys",cabys);SetGeneral(general,"proveedor",articleSupplier);
+            do{next++;code=next.ToString(CultureInfo.InvariantCulture).PadLeft(5,'0');}while(await CodeUsed(db,tx,code,ct)||code==barcode);
+            SetGeneral(general,"codigo",code);SetGeneral(general,"barras",barcode);SetGeneral(general,"nombre",name);SetGeneral(general,"cabys",cabys);SetGeneral(general,"proveedor",articleSupplier);
             // The other commercial codes of the XML line go as extra codes, unless another article already has them.
             var codes=new List<string>{code};
+            if(barcode.Length>0)codes.Add(barcode);
             foreach(var c in (a["codes"] as JsonArray)?.Select(Str)??[])
                 if(c.Trim() is {Length:>0 and <=100} extra&&extra!=browserCode&&!codes.Contains(extra,StringComparer.OrdinalIgnoreCase)&&!await CodeUsed(db,tx,extra,ct))codes.Add(extra);
             var id=Guid.NewGuid();
             static System.Text.Json.JsonElement El(JsonNode node)=>System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(node.ToJsonString());
             var other=new JsonObject{["promotions"]=a["promotions"]?.DeepClone()??new JsonObject{["scannerEnabled"]=false,["scaleEnabled"]=false},["origin"]="xml"};
-            await CatalogApi.SaveNative(db,tx,new(new CatalogProduct(id,code,"",name,cabys,true,codes.ToArray(),[new CatalogPrice(0,null,"Colón")],null,null),
+            await CatalogApi.SaveNative(db,tx,new(new CatalogProduct(id,code,barcode,name,cabys,true,codes.ToArray(),[new CatalogPrice(0,null,"Colón")],null,null),
                 El(general),El(costs),El(prices),El(other),row.Rate));
             created[key]=(id,code);
         }

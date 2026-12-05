@@ -749,19 +749,31 @@ if(sqlRow&&window.sqlArticleOpenFromPurchase){
 }
 }
 function updateArticleReturnButtons(){""")
+# Compras: Código de barras column beside Código. It shows the article's barcode; only a new article from the XML
+# lets it be typed, and Procesar saves it with that article.
+replace('<th>Ítem</th><th>Código</th><th>Nombre</th>','<th>Ítem</th><th>Código</th><th>Código de barras</th><th>Nombre</th>')
+replace('<col style="width:48px"><col style="width:115px"><col style="width:210px">','<col style="width:48px"><col style="width:115px"><col style="width:140px"><col style="width:210px">')
+replace("['Código','text',false],['Nombre','text',true]","['Código','text',false],['Código de barras','text',true],['Nombre','text',true]")
+replace('#articulos-cedi .purchase-table td:nth-child(3) input,#articulos-cedi .purchase-table td:nth-child(4) input{text-align:left}','#articulos-cedi .purchase-table td:nth-child(3) input,#articulos-cedi .purchase-table td:nth-child(4) input,#articulos-cedi .purchase-table td:nth-child(5) input{text-align:left}')
+replace("record.sqlNewArticles=xmlPendingArticles.filter(p=>sqlNewIds.has(p.id)).map(p=>({id:p.id,name:p.name,","record.sqlNewArticles=xmlPendingArticles.filter(p=>sqlNewIds.has(p.id)).map(p=>({id:p.id,barcode:p.barcode||'',name:p.name,")
+# Compras: the F8 "Cantidad por caja" window on Cant. x CJ is removed (no longer used); F5 keeps working.
+replace("""row.querySelector('[aria-label="Cant. x CJ"]').setAttribute('aria-keyshortcuts','F8');\nrow.querySelector('[aria-label="Cant. x CJ"]').title='Seleccione esta celda y presione F8 para modificar cantidad por caja';\n""","")
+replace("""document.addEventListener('keydown',event=>{\nif(!['F5','F8'].includes(event.key)||purchasesMain.hidden""","""document.addEventListener('keydown',event=>{\nif(event.key!=='F5'||purchasesMain.hidden""")
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
+# Nombre, Existencia, Cant. x CJ and Código de barras get a very soft green when they cannot be edited; editable ones stay plain.
 replace("function showPurchaseCurrentGain(row,product){\n",
  """let sqlItemStyle=null;
 function sqlMarkPurchaseItem(row,product){
- if(!sqlItemStyle){sqlItemStyle=document.createElement('style');sqlItemStyle.textContent='.purchase-table tr[data-article-state=new] input[aria-label="Ítem"]{background:light-dark(#ffedd5,#5a3412)!important;color:light-dark(#9a3412,#fed7aa)!important;border-color:light-dark(#fdba74,#9a3412)!important;font-weight:700}';purchasesMain.append(sqlItemStyle);}
+ if(!sqlItemStyle){sqlItemStyle=document.createElement('style');sqlItemStyle.textContent='.purchase-table tr[data-article-state=new] input[aria-label="Ítem"]{background:light-dark(#ffedd5,#5a3412)!important;color:light-dark(#9a3412,#fed7aa)!important;border-color:light-dark(#fdba74,#9a3412)!important;font-weight:700}#articulos-cedi .purchase-table input[readonly]:is([aria-label="Nombre"],[aria-label="Existencia"],[aria-label="Cant. x CJ"],[aria-label="Código de barras"]){background:light-dark(#eef7f1,#1f2d24)!important}';purchasesMain.append(sqlItemStyle);}
  const state=product?(product.sqlId||!String(product.id||'').startsWith('xml-')?'existing':'new'):(row.dataset.xmlIndex!==undefined&&currentPurchaseXml?'new':'');
  const item=row.querySelector('[aria-label="Ítem"]');
  if(state){row.dataset.articleState=state;if(item){if(state==='new')item.title='Artículo nuevo';else item.removeAttribute('title');}}
  else{delete row.dataset.articleState;if(item)item.removeAttribute('title');}
  // Only a new article (created from this XML) lets Nombre and Cant. x CJ be changed before it is saved.
  const editable=state==='new'&&Boolean(product)&&String(product.id||'').startsWith('xml-');
- for(const label of ['Nombre','Cant. x CJ']){
+ const barcode=row.querySelector('[aria-label="Código de barras"]');if(barcode)barcode.value=product?.barcode||'';
+ for(const label of ['Código de barras','Nombre','Cant. x CJ']){
   const input=row.querySelector('[aria-label="'+label+'"]');if(!input)continue;
   input.readOnly=!editable;
   if(editable&&!input.dataset.sqlNewEdit){input.dataset.sqlNewEdit='1';input.addEventListener('change',()=>sqlEditNewArticle(input,label));}
@@ -774,6 +786,14 @@ function sqlEditNewArticle(input,label){
  const general=product.details.general,set=(name,value)=>{const field=general.find(f=>f[0]===name);if(field)field[1]=value;else general.push([name,value,null]);};
  const rows=[...purchasesMain.querySelectorAll('.purchase-table tbody tr')].filter(r=>r.dataset.xmlProductId===key);
  const status=purchasesMain.querySelector('[data-purchase-status]');
+ if(label==='Código de barras'){
+  const value=input.value.trim().slice(0,100);
+  const other=xmlPendingArticles.find(p=>p!==product&&value&&String(p.barcode||'')===value);
+  if(other){input.value=product.barcode||'';if(status)status.textContent='El código de barras '+value+' ya está en el artículo nuevo '+other.name+'.';return;}
+  product.barcode=value;set('barras',value);
+  for(const r of rows)r.querySelector('[aria-label="Código de barras"]').value=value;
+  return;
+ }
  if(label==='Nombre'){
   const name=input.value.replace(/\\s+/g,' ').trim().slice(0,250);
   if(!name){input.value=product.name;if(status)status.textContent='El artículo nuevo necesita un nombre.';return;}
