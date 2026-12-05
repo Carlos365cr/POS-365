@@ -207,14 +207,14 @@ design_replace(" function renderBatch(products,printing,models=printActiveDesign
   if(value&&typeof value==='object'&&!Array.isArray(value))for(const [key,mode] of Object.entries(value))if(/^(gondola|handheld)-(regular|scanner|scale)$/.test(key)&&mode==='horizontal')printOrientations[key]='horizontal';
   main.querySelectorAll('[data-cedi-orientation]').forEach(box=>box.dispatchEvent(new Event('cedi-orientation-sync')));
  }
- {const style=document.createElement('style');style.textContent='.cedi-orientation{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}.cedi-orientation small{font-size:12px;color:#244235}.cedi-orientation small.over{color:#b42318;font-weight:600}';main.append(style);}
+ {const style=document.createElement('style');style.textContent='.toolbar.cedi-orientation{align-items:center}.cedi-orientation [data-orientation-note]{font-size:13px;color:#244235}.cedi-orientation [data-orientation-note].over{color:#b42318;font-weight:600}';main.append(style);}
  for(const editor of main.querySelectorAll('[id^=cedi-design-]')){
   const match=/^cedi-design-(normal|studio|scale)(-handheld)?$/.exec(editor.id);if(!match)continue;
   const key=(match[2]?'handheld-':'gondola-')+({normal:'regular',studio:'scanner',scale:'scale'})[match[1]];
   const format=editor.querySelector('#ds-format'),width=editor.querySelector('#ds-width'),height=editor.querySelector('#ds-height');if(!format||!width||!height)continue;
-  const box=document.createElement('span');box.className='cedi-orientation';box.dataset.cediOrientation=key;
-  box.innerHTML='<label>Orientación al imprimir<select data-orientation-mode><option value="vertical">Vertical (como se ve)</option><option value="horizontal">Horizontal (girada)</option></select></label><button type="button" data-orientation-fit title="Pone 72 mm, lo que imprime la Xprinter en el rollo de 80 mm">Ajustar a Xprinter 80 mm</button><small data-orientation-note></small>';
-  height.closest('label').after(box);
+  const toolbar=width.closest('.toolbar');if(!toolbar)continue;const box=document.createElement('div');box.className='toolbar cedi-orientation';box.dataset.cediOrientation=key;
+  box.innerHTML='<label>Orientación al imprimir<select data-orientation-mode><option value="vertical">Vertical (como se ve)</option><option value="horizontal">Horizontal (girada)</option></select></label><button type="button" data-orientation-fit title="Pone 72 mm, lo que imprime la Xprinter en el rollo de 80 mm">Ajustar a Xprinter 80 mm</button><span data-orientation-note></span>';
+  toolbar.after(box);
   const mode=box.querySelector('[data-orientation-mode]'),fit=box.querySelector('[data-orientation-fit]'),note=box.querySelector('[data-orientation-note]');
   const sync=()=>{
    const letter=format.value==='letter',horizontal=printOrientations?.[key]==='horizontal';mode.value=horizontal?'horizontal':'vertical';mode.disabled=letter;fit.disabled=letter;
