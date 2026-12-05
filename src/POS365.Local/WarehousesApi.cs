@@ -3,7 +3,8 @@ using System.Globalization;
 using Microsoft.Data.SqlClient;
 
 // Bodegas of the original screen in SQL Server (schema 15): the fixed warehouse list with its
-// editable display name and active flag. Revision guards concurrent edits.
+// editable display name and active flag. Revision guards concurrent edits. Code (schema 43) is the fixed
+// ID shown on screen (BOG01 = Bodega principal); it never changes.
 internal static class WarehousesApi
 {
     internal sealed record Change(string? Name,bool Active,int Revision);
@@ -13,10 +14,10 @@ internal static class WarehousesApi
         async Task<List<object>> All(SqlConnection db,SqlTransaction? tx,CancellationToken ct)
         {
             var items=new List<object>();
-            await using var cmd=new SqlCommand("SELECT WarehouseId,[Key],DefaultName,Name,IsActive,Revision FROM dbo.POS365_Warehouse ORDER BY SortOrder",db,tx);
+            await using var cmd=new SqlCommand("SELECT WarehouseId,[Key],DefaultName,Name,IsActive,Revision,Code FROM dbo.POS365_Warehouse ORDER BY Code",db,tx);
             await using var rd=await cmd.ExecuteReaderAsync(ct);
             while(await rd.ReadAsync(ct))
-                items.Add(new {id=rd.GetString(0),key=rd.GetString(1),defaultName=rd.GetString(2),name=rd.GetString(3),active=rd.GetBoolean(4),revision=rd.GetInt32(5)});
+                items.Add(new {id=rd.GetString(0),key=rd.GetString(1),defaultName=rd.GetString(2),name=rd.GetString(3),active=rd.GetBoolean(4),revision=rd.GetInt32(5),code=rd.GetString(6)});
             return items;
         }
         group.MapGet("",async Task<IResult> (CancellationToken ct)=>{

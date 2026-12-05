@@ -404,8 +404,12 @@ lookup_span('function showProduct(selected){','function renderMatches(){',r'''as
    if(!stockData){const row=stockBody.insertRow(),cell=row.insertCell();cell.colSpan=2;cell.textContent='No se pudo consultar la existencia.';dialog.querySelector('[data-price-total-stock]').textContent='';}
    else{
     const stock=stockData.stock||{};
-    for(const w of warehouseDirectory.filter(w=>w.active)){const row=stockBody.insertRow();row.insertCell().textContent=w.name;row.insertCell().textContent=stockText(stock[w.key]??0);}
-    dialog.querySelector('[data-price-total-stock]').textContent='Existencia total (todas las bodegas): '+stockText(Object.values(stock).reduce((a,b)=>a+Number(b),0));
+    const billing=sqlPosWarehouseKey(),billingWarehouse=warehouseDirectory.find(w=>w.key===billing);
+    for(const w of warehouseDirectory.filter(w=>w.active)){const row=stockBody.insertRow();row.insertCell().textContent=(w.code?w.code+' · ':'')+w.name+(w.key===billing?' (facturación)':'');row.insertCell().textContent=stockText(stock[w.key]??0);if(w.key===billing)row.style.fontWeight='700';}
+    dialog.querySelector('[data-price-total-stock]').textContent='Bodega de facturación: '+(billingWarehouse?(billingWarehouse.code?billingWarehouse.code+' · ':'')+billingWarehouse.name:'sin bodega activa')+' · Existencia: '+stockText(stock[billing]??0)+'. Total de todas las bodegas: '+stockText(Object.values(stock).reduce((a,b)=>a+Number(b),0))+'.';
+    // Handheld hides the warehouse table, so the billing warehouse and its stock also go in Datos del artículo.
+    const facts=dialog.querySelector('[data-price-facts]');
+    for(const [label,value] of [['Bodega',billingWarehouse?(billingWarehouse.code?billingWarehouse.code+' · ':'')+billingWarehouse.name:'Sin bodega activa'],['Existencia',stockText(stock[billing]??0)]].reverse()){const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=label;dd.textContent=value;facts.prepend(dt,dd);}
    }
    dialog.querySelector('[data-price-promotion]').textContent='Impresión disponible con diseños SQL. Consulte las condiciones de promoción en Dinámicas.';
    focusPriceQuery();
@@ -939,6 +943,13 @@ posWarehouseControls.innerHTML='<legend>Bodega de facturación POS</legend><p>La
 electronicPanel.append(posWarehouseControls,missingSoundControls);""")
 replace("headerStyle.textContent=`#articulos-cedi .pos-window .pos-header.pos-header-row{",
  "headerStyle.textContent=`#articulos-cedi .pos-window select[data-pos-warehouse]:disabled{opacity:1;color:inherit;appearance:none;-webkit-appearance:none;background-image:none;cursor:default;background-color:var(--soft)} #articulos-cedi .pos-window .pos-header.pos-header-row{")
+replace("""function renderWarehouseDirectory(){
+ const body=warehouseTable.tBodies[0];body.replaceChildren();
+ for(const w of warehouseDirectory){
+  const row=body.insertRow();row.insertCell().textContent=w.id;""","""function renderWarehouseDirectory(){
+ const body=warehouseTable.tBodies[0];body.replaceChildren();
+ for(const w of [...warehouseDirectory].sort((a,b)=>(a.code||'~').localeCompare(b.code||'~')).filter(w=>w.active||sqlShowInactiveWarehouses)){
+  const row=body.insertRow();row.insertCell().textContent=w.code||'';""")
 # Notas Comercial Internos and CXC list only the active warehouses.
 replace("Array.from(document.querySelectorAll('[name=bodega] option, [name=compraBodega] option'),o=>o.value).filter(Boolean))];if(!warehouses.length)warehouses.push('Belén');",
  "Array.from(document.querySelectorAll('[name=bodega] option, [name=compraBodega] option'),o=>o.disabled?'':o.value).filter(Boolean))];if(!warehouses.length)warehouses.push(sqlPrincipalWarehouseKey()||'Desamparados');")
@@ -1180,8 +1191,13 @@ sqlCategoryLoad();""")
 # rename or switch waits for the server before it is shown.
 replace("warehouseView.append(warehouseStyle,warehouseScroll);","""warehouseView.append(warehouseStyle,warehouseScroll);
 const sqlWarehouseStatus=document.createElement('p');sqlWarehouseStatus.setAttribute('role','status');warehouseView.append(sqlWarehouseStatus);
+// Inactive warehouses stay out of sight here too; this check shows them so they can be switched on again.
+let sqlShowInactiveWarehouses=false;
+const sqlInactiveToggle=document.createElement('label');sqlInactiveToggle.className='check';sqlInactiveToggle.style.cssText='display:flex;gap:6px;align-items:center;margin:8px 0';
+sqlInactiveToggle.innerHTML='<input type="checkbox" data-show-inactive-warehouses>Mostrar bodegas inactivas';warehouseScroll.before(sqlInactiveToggle);
+sqlInactiveToggle.querySelector('input').onchange=e=>{sqlShowInactiveWarehouses=e.target.checked;renderWarehouseDirectory();};
 function sqlWarehouseApply(items){
- for(const item of items||[]){const w=warehouseDirectory.find(w=>w.id===item.id);if(w){w.name=item.name;w.active=item.active;w.revision=item.revision;}}
+ for(const item of items||[]){const w=warehouseDirectory.find(w=>w.id===item.id);if(w){w.name=item.name;w.active=item.active;w.revision=item.revision;w.code=item.code||'';}}
  refreshWarehouseLabels();renderWarehouseDirectory();sqlPosWarehouseShow();
 }
 async function sqlWarehouseLoad(){
@@ -1197,7 +1213,7 @@ async function sqlWarehouseSave(w,change){
 replace("w.name=value;refreshWarehouseLabels();persistTrialSnapshot();renderWarehouseDirectory();",
  "save.disabled=true;sqlWarehouseSave(w,{name:value,active:w.active}).catch(e=>{save.disabled=false;input.setCustomValidity(e.message);input.reportValidity();sqlWarehouseStatus.textContent=e.message;});")
 replace("toggle.onclick=()=>{w.active=!w.active;refreshWarehouseLabels();persistTrialSnapshot();renderWarehouseDirectory();};",
- "toggle.onclick=()=>{toggle.disabled=true;sqlWarehouseSave(w,{name:w.name,active:!w.active}).catch(e=>{toggle.disabled=false;sqlWarehouseStatus.textContent=e.message;});};")
+ "toggle.onclick=()=>{toggle.disabled=true;const on=!w.active;sqlWarehouseSave(w,{name:w.name,active:on}).then(()=>{if(!on&&!sqlShowInactiveWarehouses)sqlWarehouseStatus.textContent='Bodega '+w.name+' desactivada y oculta. Marque «Mostrar bodegas inactivas» para verla.';}).catch(e=>{toggle.disabled=false;sqlWarehouseStatus.textContent=e.message;});};")
 replace("""warehouseMenu.addEventListener('click',renderWarehouseDirectory);
 refreshWarehouseLabels();renderWarehouseDirectory();""","""warehouseMenu.addEventListener('click',()=>{sqlWarehouseStatus.textContent='';renderWarehouseDirectory();});
 refreshWarehouseLabels();renderWarehouseDirectory();sqlWarehouseLoad();""")
