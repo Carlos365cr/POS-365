@@ -23,7 +23,7 @@ internal static partial class MailDispatchApi
     // Switch of each document kind in the recipients table.
     static readonly string[] Types=["purchase","cashout","cxc","cxp","notes","closing"];
     static string? TypeOf(string kind)=>kind switch{
-        "purchase"=>"purchase","cash-out"=>"cashout","cxc-receipt"=>"cxc","cxp-payment"=>"cxp",
+        "purchase"=>"purchase","cash-out"=>"cashout","cxc-receipt"=>"cxc","cxp-payment"=>"cxp",DailyClosing=>"closing",
         _ when kind.StartsWith("note-",StringComparison.Ordinal)=>"notes",_=>null};
     [GeneratedRegex(@"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$",RegexOptions.IgnoreCase)] private static partial Regex Address();
     const string Unconfirmed="Se cortó la conexión cuando Gmail recibía el correo. Revise Enviados en Gmail antes de usar Reintentar.";
@@ -174,6 +174,96 @@ internal static partial class MailDispatchApi
     }
     static TimeSpan Backoff(int attempts)=>TimeSpan.FromMinutes(attempts switch{<=1=>1,2=>5,3=>15,_=>30});
 
+    // ---- Cierre de caja diario: one summary per day, queued at 11:00 p. m. Costa Rica time. ----
+    // The summary is taken at that moment (the closings of the day and the POS sales still open) and waits in the
+    // queue like any other copy. If the server was off at 11:00 p. m., the day before is queued when it starts
+    // again; older days are not, so nobody gets a pile of old summaries.
+    const string DailyClosing="daily-closing";
+    static readonly TimeSpan CostaRica=TimeSpan.FromHours(-6);
+    static long Cents(JsonNode? n)=>n is JsonValue v&&v.GetValueKind()==JsonValueKind.Number&&decimal.TryParse(v.ToJsonString(),NumberStyles.Float,CultureInfo.InvariantCulture,out var x)?(long)Math.Round(x):0;
+    static string Colones(long cents)=>DynamicNoticesApi.Money(cents/100.0,"Colón").Replace("₡","CRC ");
+
+    static async Task QueueDailyClosing(SqlConnection db,Setting setting,CancellationToken ct)
+    {
+        if(ActiveFor(setting,"closing").Count==0)return;
+        var local=DateTime.UtcNow+CostaRica;
+        var day=(local.Hour>=23?local.Date:local.Date.AddDays(-1)).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture);
+        await using(var exists=Cmd(db,null,"SELECT COUNT(*) FROM dbo.POS365_MailDispatchJob WHERE Kind=@kind AND Document=@day",("@kind",DailyClosing),("@day",day)))
+            if(Convert.ToInt32(await exists.ExecuteScalarAsync(ct))>0)return;
+        var date=DateTime.ParseExact(day,"yyyy-MM-dd",CultureInfo.InvariantCulture);
+        var closings=new JsonArray();
+        await using(var cmd=Cmd(db,null,"SELECT Warehouse,Box,Author,CreatedAt,Payload FROM dbo.POS365_PosClosing WHERE Day=@day ORDER BY CreatedAt",("@day",date)))
+        await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            while(await rd.ReadAsync(ct))
+            {
+                var p=JsonNode.Parse(rd.GetString(4)) as JsonObject??new JsonObject();
+                var t=p["totals"] as JsonObject??new JsonObject();var r=p["request"] as JsonObject??new JsonObject();
+                var c=new JsonObject{["user"]=Str(p["userName"]),["warehouse"]=rd.GetString(0),["box"]=rd.GetString(1),["author"]=rd.GetString(2),["createdAt"]=Iso(rd.GetDateTime(3))};
+                foreach(var k in new[]{"invoices","returns","sales","refunds","netSales","cash","card","sinpe","unknown","voucherUsed","voucherIssued","cashRefund","otherRefund"})c[k]=Cents(t[k]);
+                foreach(var k in new[]{"fund","cashIn","cashOut","counted"})c[k]=Cents(r[k]);
+                c["expected"]=Cents(p["expected"]);c["difference"]=Cents(p["difference"]);
+                closings.Add(c);
+            }
+        var open=new JsonObject();
+        await using(var cmd=Cmd(db,null,"""
+            SELECT (SELECT COUNT(*) FROM dbo.POS365_PosSale s WHERE s.SaleDay=@day AND s.Status='completed' AND NOT EXISTS(SELECT 1 FROM dbo.POS365_PosClosingItem i WHERE i.Kind='sale' AND i.RecordId=s.SaleId)),
+                   (SELECT ISNULL(SUM(s.TotalCents),0) FROM dbo.POS365_PosSale s WHERE s.SaleDay=@day AND s.Status='completed' AND NOT EXISTS(SELECT 1 FROM dbo.POS365_PosClosingItem i WHERE i.Kind='sale' AND i.RecordId=s.SaleId)),
+                   (SELECT COUNT(*) FROM dbo.POS365_PosReturn r WHERE r.ReturnDay=@day AND r.Status='recorded' AND NOT EXISTS(SELECT 1 FROM dbo.POS365_PosClosingItem i WHERE i.Kind='return' AND i.RecordId=r.ReturnId)),
+                   (SELECT ISNULL(SUM(r.RefundCents),0) FROM dbo.POS365_PosReturn r WHERE r.ReturnDay=@day AND r.Status='recorded' AND NOT EXISTS(SELECT 1 FROM dbo.POS365_PosClosingItem i WHERE i.Kind='return' AND i.RecordId=r.ReturnId))
+            """,("@day",date)))
+        await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            if(await rd.ReadAsync(ct)){open["sales"]=rd.GetInt32(0);open["salesCents"]=rd.GetInt64(1);open["returns"]=rd.GetInt32(2);open["refundCents"]=rd.GetInt64(3);}
+        var payload=new JsonObject{["day"]=day,["closings"]=closings,["open"]=open,["takenAt"]=Iso(DateTime.UtcNow),["companyHeader"]=await WhatsappApi.CompanyHeader(db,null,ct)};
+        await using var insert=Cmd(db,null,"""
+            IF NOT EXISTS(SELECT 1 FROM dbo.POS365_MailDispatchJob WHERE Kind=@kind AND Document=@day)
+             INSERT dbo.POS365_MailDispatchJob(Kind,Document,DocVersion,Payload,Author) VALUES(@kind,@day,'1',@payload,N'Cierre automático 11:00 p. m.')
+            """,("@kind",DailyClosing),("@day",day),("@payload",payload.ToJsonString()));
+        await insert.ExecuteNonQueryAsync(ct);
+    }
+
+    static WhatsappApi.Presentation DailyClosingPresentation(JsonObject p)
+    {
+        var company=p["companyHeader"] as JsonObject??new JsonObject();
+        var day=DateTime.ParseExact(Str(p["day"]),"yyyy-MM-dd",CultureInfo.InvariantCulture).ToString("dd/MM/yyyy",CultureInfo.InvariantCulture);
+        var closings=(p["closings"] as JsonArray??[]).OfType<JsonObject>().ToList();
+        var open=p["open"] as JsonObject??new JsonObject();
+        string When(JsonNode? iso)=>DateTime.TryParse(Str(iso),CultureInfo.InvariantCulture,DateTimeStyles.AdjustToUniversal,out var u)?(u+CostaRica).ToString("dd/MM/yyyy hh:mm tt",new CultureInfo("es-CR")):"";
+        long Sum(string k)=>closings.Sum(c=>Cents(c[k]));
+        var name=Str(company["tradeName"]) is {Length:>0} t?t:Str(company["legalName"]) is {Length:>0} l?l:"POS 365";
+        var lines=new List<string>{name};
+        if(Str(company["legalId"]) is {Length:>0} id)lines.Add("Cédula: "+id);
+        lines.Add("");lines.Add("Cierre de caja diario "+day);lines.Add("Resumen tomado: "+When(p["takenAt"]));lines.Add("");
+        if(closings.Count==0)lines.Add("No se registró ningún cierre de caja este día.");
+        else
+        {
+            lines.Add("Resumen del día");
+            lines.Add("Cierres registrados: "+closings.Count);
+            lines.Add("Facturas: "+Sum("invoices")+" · Devoluciones: "+Sum("returns"));
+            lines.Add("Ventas: "+Colones(Sum("sales")));lines.Add("Devoluciones: "+Colones(Sum("refunds")));lines.Add("Venta neta: "+Colones(Sum("netSales")));
+            lines.Add("Efectivo: "+Colones(Sum("cash"))+" · Tarjeta: "+Colones(Sum("card"))+" · SINPE: "+Colones(Sum("sinpe")));
+            if(Sum("unknown")!=0)lines.Add("Otros medios: "+Colones(Sum("unknown")));
+            if(Sum("voucherUsed")!=0||Sum("voucherIssued")!=0)lines.Add("Notas de crédito usadas: "+Colones(Sum("voucherUsed"))+" · emitidas: "+Colones(Sum("voucherIssued")));
+            lines.Add("Efectivo esperado: "+Colones(Sum("expected"))+" · Contado: "+Colones(Sum("counted"))+" · Diferencia: "+Colones(Sum("difference")));
+            lines.Add("");lines.Add("Detalle por cierre");
+            var i=0;
+            foreach(var c in closings)
+            {
+                var who=Str(c["user"]) is {Length:>0} u?u:Str(c["author"]);
+                var where=new[]{Str(c["warehouse"]) is var w&&w.Length>0&&w!="all"?"Bodega "+w:"",Str(c["box"]) is var b&&b.Length>0&&b!="all"?"Caja "+b:""}.Where(x=>x.Length>0);
+                lines.Add(++i+". "+who+(where.Any()?" · "+string.Join(" · ",where):"")+" · "+When(c["createdAt"]));
+                lines.Add("   Facturas: "+Cents(c["invoices"])+" · Devoluciones: "+Cents(c["returns"])+" · Venta neta: "+Colones(Cents(c["netSales"])));
+                lines.Add("   Efectivo: "+Colones(Cents(c["cash"]))+" · Tarjeta: "+Colones(Cents(c["card"]))+" · SINPE: "+Colones(Cents(c["sinpe"])));
+                lines.Add("   Fondo: "+Colones(Cents(c["fund"]))+" · Entradas: "+Colones(Cents(c["cashIn"]))+" · Salidas: "+Colones(Cents(c["cashOut"])));
+                lines.Add("   Esperado: "+Colones(Cents(c["expected"]))+" · Contado: "+Colones(Cents(c["counted"]))+" · Diferencia: "+Colones(Cents(c["difference"])));
+            }
+        }
+        lines.Add("");
+        var openSales=Cents(open["sales"]);var openReturns=Cents(open["returns"]);
+        lines.Add(openSales==0&&openReturns==0?"Todas las ventas POS del día quedaron en un cierre."
+            :"Ventas POS del día sin cerrar: "+openSales+" factura(s) por "+Colones(Cents(open["salesCents"]))+(openReturns>0?" y "+openReturns+" devolución(es) por "+Colones(Cents(open["refundCents"])):"")+".");
+        return new("Cierre de caja diario",day,lines,"POS365-cierre-diario-"+Str(p["day"])+".pdf");
+    }
+
     // One round of the sender: up to 25 messages, one at a time.
     static async Task Tick(string cs,IDataProtector protector,ILogger logger,CancellationToken stop)
     {
@@ -189,6 +279,9 @@ internal static partial class MailDispatchApi
         }
         var setting=await Read(db,null,stop);
         if(!setting.Enabled){problem=null;return;}
+        // Queuing needs no internet, so it happens even while the sender waits for the connection.
+        try{await QueueDailyClosing(db,setting,stop);}
+        catch(Exception ex) when(ex is SqlException or JsonException or FormatException){logger.LogWarning(ex,"Daily closing summary not queued");}
         if(DateTime.UtcNow<waitUntil)return;
         var account=await Account(db,protector,setting.AccountId,stop);
         if(account is null)return;
@@ -221,8 +314,18 @@ internal static partial class MailDispatchApi
             try
             {
                 var payload=JsonNode.Parse(payloadText) as JsonObject??throw new JsonException();
-                doc=WhatsappApi.Present(kind,payload);pdf=WhatsappApi.Pdf(doc.Lines);
-                subject=await Subject(db,kind,document,payload,doc,stop);
+                if(kind==DailyClosing)
+                {
+                    doc=DailyClosingPresentation(payload);
+                    var count=(payload["closings"] as JsonArray)?.Count??0;
+                    subject="Cierre de caja diario · "+doc.Number+" · "+(count==1?"1 cierre":count+" cierres");
+                }
+                else
+                {
+                    doc=WhatsappApi.Present(kind,payload);
+                    subject=await Subject(db,kind,document,payload,doc,stop);
+                }
+                pdf=WhatsappApi.Pdf(doc.Lines);
             }
             catch(Exception ex) when(ex is JsonException or InvalidOperationException or FormatException or ArgumentException)
             {
