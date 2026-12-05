@@ -180,6 +180,10 @@ s=s[:original_search_start]+'''function searchArticleForOperation(){
  return searchSqlArticle();
 }
 '''+s[original_search_end:]
+# Compras -> XML…: an issuer may round TotalComprobante a few céntimos away from the sum of its own lines (a real
+# invoice is ₡0.03 off). Up to ₡1.00 is accepted as rounding for the document total; the other totals stay exact.
+replace("for(const key of Object.keys(totals)){if(xmlSum(rows.map(r=>r[key]))+(key==='total'?xmlFixed(documentCharges):0n)!==xmlFixed(totals[key])){throw new Error('La suma de '+key+' no coincide con el resumen XML.');}}",
+ "for(const key of Object.keys(totals)){const difference=xmlSum(rows.map(r=>r[key]))+(key==='total'?xmlFixed(documentCharges):0n)-xmlFixed(totals[key]);if(key==='total'?(difference>1000000n||difference<-1000000n):difference!==0n){throw new Error('La suma de '+key+' no coincide con el resumen XML.');}}")
 # F6 · Historial de movimientos keeps the 1.97 rule (movementRows) but reads the article's purchases, purchase
 # returns, POS sales and POS returns from SQL (/api/catalog/products/{id}/movements) instead of the trial
 # arrays. It also works for the article found with F2 and for the article loaded from SQL.

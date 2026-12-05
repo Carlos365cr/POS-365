@@ -118,7 +118,9 @@ internal static partial class PurchaseOriginalApi
         if(rows.Count is 0 or >1000)throw new ArgumentException("El XML no tiene líneas o supera 1000 líneas.");
         var charges=XAll(root,"OtrosCargos").Sum(c=>XNum(XText(c,"MontoCargo"),"otros cargos"));
         if(charges!=XOpt(XText(summary,"TotalOtrosCargos"),"otros cargos"))throw new ArgumentException("Los otros cargos no coinciden con el resumen XML.");
-        if(rows.Sum(r=>r.Total)+charges!=XNum(XText(summary,"TotalComprobante"),"el total"))throw new ArgumentException("La suma de las líneas no coincide con el total del XML.");
+        // Some issuers round TotalComprobante a few céntimos away from their own lines (e.g. ₡0.03): up to ₡1.00 is
+        // accepted as rounding and the purchase keeps the sum of its lines, as the screen does.
+        if(Math.Abs(rows.Sum(r=>r.Total)+charges-XNum(XText(summary,"TotalComprobante"),"el total"))>1m)throw new ArgumentException("La suma de las líneas no coincide con el total del XML.");
         if(dosPinos){if(assumed>charges)throw new ArgumentException("Los impuestos asumidos de Dos Pinos superan los otros cargos: revisá la conciliación.");charges-=assumed;}
 
         if(record["lines"] is not JsonArray lines||lines.Count!=rows.Count)throw new ArgumentException("Todas las líneas del XML deben quedar en la compra, una vez cada una ("+rows.Count+" líneas).");
