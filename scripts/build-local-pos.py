@@ -734,6 +734,21 @@ replace("function resolveXmlProviderCode(products,code,supplier,contacts=[]){",
  "function sqlSupplierNameKey(value){let t=' '+String(value||'').normalize('NFD').replace(/\\p{M}/gu,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim()+' ';let prev;do{prev=t;t=t.replace(/ (s a|sa|s r l|srl|ltda|limitada|sociedad anonima|de r l|inc) $/,' ');}while(t!==prev);return t.trim();}\nfunction resolveXmlProviderCode(products,code,supplier,contacts=[]){")
 replace("if(assigned===supplier.name){const sameName=contacts.filter(contact=>contact.name===supplier.name);return sameName.length===1&&sameName[0].id===supplier.id;}return false;});",
  "if(assigned===supplier.name){const sameName=contacts.filter(contact=>contact.name===supplier.name);return sameName.length===1&&sameName[0].id===supplier.id;}const imported=sqlSupplierNameKey(product.sqlSupplierName);if(imported&&/^CSV-/.test(assigned)){const fantasy=supplier.fields?.find(field=>field[0]==='nombre2')?.[1];return [supplier.name,fantasy].some(name=>sqlSupplierNameKey(name)===imported);}return false;});")
+# Compras F5 from a line: Artículos opens with that line's article (Modificación) or a clean Inclusión for a new
+# article, and the line's code in Buscar artículo.
+replace("articleMenu.click();\nupdateArticleReturnButtons();\n}\nfunction updateArticleReturnButtons(){",
+ """articleMenu.click();
+updateArticleReturnButtons();
+const sqlRow=focus?.closest?.('.purchase-table tbody tr');
+if(sqlRow&&window.sqlArticleOpenFromPurchase){
+ const code=sqlRow.querySelector('[aria-label="Código"]')?.value.trim()||'';
+ const key=sqlRow.dataset.articleKey||sqlRow.dataset.xmlProductId||sqlRow.dataset.productBarcode||'';
+ const product=key?findArticleByKey(key):null;
+ const id=product?.sqlId||(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(product?.id||''))?product.id:'');
+ if(code||id)setTimeout(()=>window.sqlArticleOpenFromPurchase({id,code}));
+}
+}
+function updateArticleReturnButtons(){""")
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
 replace("function showPurchaseCurrentGain(row,product){\n",

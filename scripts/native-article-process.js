@@ -386,6 +386,14 @@ document.addEventListener('pos365:product-changed',async event=>{
   catch(error){sqlArticleStatus(error.message,true);}
   finally{sqlNativeBusy=false;}
  };
+ // Compras F5: the article of the line opens in Modificación; a new article (not in SQL yet) opens a clean
+ // Inclusión. The line's code is left in Buscar artículo. Regresar goes back to Compras without saving.
+ window.sqlArticleOpenFromPurchase=async({id,code})=>{
+  const search=root.querySelector('#art-buscar');
+  if(id)await window.sqlArticleLoadKeepingMode({id,code},'modificacion');
+  else{clearTrialArticle({preserveWarehouses:true,clearLocation:true});sqlNativeCurrent=null;setArticleOperation('inclusion');}
+  if(search){search.value=code||'';search.focus();search.select();}
+ };
  async function f2Choose(){
   const item=f2Items[f2Index];if(!item||sqlNativeBusy)return;
   const mode=getArticleOperation();f2.close();
