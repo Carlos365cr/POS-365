@@ -153,6 +153,8 @@ internal static partial class WhatsappApi
             logger.LogWarning(ex,"WhatsApp copy of {Kind} {Id} not queued",kind,documentId);
             await using var back=Cmd(db,tx,"ROLLBACK TRANSACTION WhatsappEnqueue");await back.ExecuteNonQueryAsync(ct);
         }
+        // Administración → Envío por correo gets its copy at the same point (schema 42), with its own switches.
+        await MailDispatchApi.TryEnqueue(logger,db,tx,kind,documentId,version,document,contactName,author,ct);
     }
 
     // Document copies of the SQL records, with the field names the original presentation reads.

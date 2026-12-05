@@ -158,7 +158,7 @@ snapshot_anchor=re.search(r'function persistTrialSnapshot\(requireConfirmation=f
 if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot')
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
-replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Cerrar sesión','Usuarios y permisos','Facturación interna'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
+replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Envío por correo','Cerrar sesión','Usuarios y permisos','Facturación interna'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
 replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Las ventas, devoluciones y notas de crédito comercial se guardan en SQL Server y no mueven inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
@@ -844,6 +844,63 @@ replace("input.dataset.purchaseExcelFile='';purchasesMain.append(input);",
 # A link with download is left to the browser.
 replace('    const href = link?.getAttribute("href");\n    if (href == null) {\n      return;\n    }\n',
  '    const href = link?.getAttribute("href");\n    if (href == null || link.hasAttribute("download")) {\n      return;\n    }\n')
+# Administración → Envío por correo (schema 42): fixed mailboxes, each with its own switch per kind of document, get a
+# PDF copy of the confirmed documents. Off by default; the server keeps the queue and sends it in the background
+# (MailDispatchApi.cs), so this screen only edits the settings and shows the queue.
+MAIL_DISPATCH_JS=r"""function installMailDispatch(){
+ const button=installEmptyModule('Envío por correo','mail-dispatch-view'),main=root.querySelector('.mail-dispatch-view');
+ const types=[['purchase','Compras'],['cashout','Recibos (Control de salidas)'],['cxc','CXC'],['cxp','CXP'],['notes','Notas comerciales'],['closing','Cierre diario 11:00 p. m.']];
+ const kinds={'purchase':'Compra','cash-out':'Recibo de Control de salidas','cxc-receipt':'Recibo CXC','cxp-payment':'Pago CXP'};
+ const states={waiting:'En espera',sending:'Enviando',sent:'Enviado',failed:'Con problema',uncertain:'Por confirmar',cancelled:'Cancelado'};
+ main.insertAdjacentHTML('beforeend','<style>#articulos-cedi .mail-dispatch-view{padding:18px;min-width:0}#articulos-cedi .mail-dispatch-view section{border:1px solid var(--line);border-radius:8px;padding:14px;margin:14px 0;background:var(--paper)}#articulos-cedi .mail-dispatch-view h3{margin:0 0 10px}#articulos-cedi .md-row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:8px 0}#articulos-cedi .md-table-wrap{overflow:auto;max-width:100%}#articulos-cedi .mail-dispatch-view table{border-collapse:collapse;width:100%;min-width:760px}#articulos-cedi .mail-dispatch-view th,#articulos-cedi .mail-dispatch-view td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:middle}#articulos-cedi .mail-dispatch-view th{font-size:12px}#articulos-cedi .md-recipients td:not(:first-child),#articulos-cedi .md-recipients th:not(:first-child){text-align:center}#articulos-cedi .md-recipients input[type=email]{width:100%;min-width:220px}#articulos-cedi .md-badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;border:1px solid var(--line)}#articulos-cedi .md-on{background:#e3f4ea;color:#1f5d3c;border-color:#9fd1b3}#articulos-cedi .md-off{background:#f3f3f3;color:#555}#articulos-cedi .md-bad{background:#fdeaea;color:#8a1f1f;border-color:#efb5b5}#articulos-cedi .md-message{min-height:1.4em;margin:6px 0}#articulos-cedi .md-message.md-error{color:#a32020}#articulos-cedi .mail-dispatch-view .md-switch{display:inline-flex;flex-direction:row;gap:8px;align-items:center;font-weight:600}#articulos-cedi .mail-dispatch-view input[type=checkbox]{width:auto;min-width:0;margin:0}#articulos-cedi .md-muted{color:#5b6472;font-size:13px}</style>'
+  +'<p class="md-muted">Los correos de esta lista reciben una copia en PDF de cada documento confirmado de los tipos que tengan marcados, aunque no estén registrados en el proveedor, el cliente ni en ningún otro lado. Sin internet, los correos esperan guardados y salen solos cuando vuelve la conexión.</p>'
+  +'<div class="md-row"><strong>Estado:</strong> <span class="md-badge md-off" data-md-badge>Desactivado</span><span data-md-problem class="md-muted"></span></div>'
+  +'<section><h3>Configuración</h3><div class="md-row"><label>Cuenta Gmail que envía <select data-md-account></select></label><span class="md-muted" data-md-account-hint></span></div>'
+  +'<div class="md-row"><label class="md-switch"><input type="checkbox" data-md-enabled> Envío automático activado</label></div>'
+  +'<div class="md-table-wrap"><table class="md-recipients"><thead><tr><th>Correo</th><th>Activo</th>'+types.map(([k,l])=>'<th>'+l+(k==='closing'?'<br><span class="md-muted">(próximamente)</span>':'')+'</th>').join('')+'<th></th></tr></thead><tbody data-md-rows></tbody></table></div>'
+  +'<div class="md-row"><button type="button" data-md-add>+ Agregar correo</button><button type="button" class="primary" data-md-save>Guardar</button><button type="button" data-md-test>Enviar prueba</button></div><p class="md-message" data-md-message role="status"></p></section>'
+  +'<section><h3>Envíos</h3><div class="md-row"><span data-md-counts class="md-muted"></span><button type="button" data-md-refresh>Actualizar</button></div><div class="md-table-wrap"><table><thead><tr><th>Fecha</th><th>Tipo</th><th>Asunto</th><th>Para</th><th>Estado</th><th>Intentos</th><th>Detalle</th><th></th></tr></thead><tbody data-md-history></tbody></table></div></section>');
+ const q=s=>main.querySelector(s),message=q('[data-md-message]');let config=null,busy=false,dirty=false;
+ const notify=(text,error=false)=>{message.textContent=text;message.classList.toggle('md-error',error);};
+ const api=async(body)=>{const r=await fetch('/api/mail-dispatch',body?{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}:{cache:'no-store'});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||(r.status===403?'Solo un administrador puede usar Envío por correo.':'El servidor no respondió (HTTP '+r.status+').'));return d;};
+ const when=v=>{const d=new Date(v);return Number.isNaN(d.getTime())?'':d.toLocaleString('es-CR',{dateStyle:'short',timeStyle:'short'});};
+ function addRow(r={email:'',active:true,types:{}}){const tr=document.createElement('tr');const cell=html=>{const td=document.createElement('td');td.append(html);tr.append(td);return td;};
+  const email=document.createElement('input');email.type='email';email.placeholder='correo@ejemplo.com';email.value=r.email||'';email.setAttribute('aria-label','Correo');cell(email);
+  const active=document.createElement('input');active.type='checkbox';active.checked=r.active!==false;active.dataset.mdActive='';active.setAttribute('aria-label','Correo activo');cell(active);
+  for(const [k,l]of types){const box=document.createElement('input');box.type='checkbox';box.dataset.mdType=k;box.checked=k!=='closing'&&Boolean(r.types?.[k]);box.disabled=k==='closing';box.setAttribute('aria-label',l);cell(box);}
+  const remove=document.createElement('button');remove.type='button';remove.textContent='Quitar';remove.onclick=()=>{tr.remove();dirty=true;};cell(remove);
+  q('[data-md-rows]').append(tr);return tr;}
+ function readRows(){return [...q('[data-md-rows]').children].map(tr=>({email:tr.querySelector('input[type=email]').value.trim(),active:tr.querySelector('[data-md-active]').checked,types:Object.fromEntries(types.map(([k])=>[k,tr.querySelector('[data-md-type="'+k+'"]').checked]))})).filter(r=>r.email);}
+ function paintSettings(c){const select=q('[data-md-account]');select.replaceChildren(new Option('— Seleccione —',''),...c.accounts.map(a=>new Option(a.email,a.id)));select.value=c.account||(c.accounts.length===1?c.accounts[0].id:'');
+  q('[data-md-account-hint]').textContent=c.accounts.length?'':'Aún no hay cuenta. Guárdela en Cargas XML → Cuentas con su clave de aplicación de Gmail.';
+  q('[data-md-enabled]').checked=c.enabled;q('[data-md-rows]').replaceChildren();for(const r of c.recipients)addRow(r);if(!c.recipients.length)addRow();dirty=false;}
+ function paintStatus(c){const badge=q('[data-md-badge]');badge.textContent=c.enabled?(c.problem?'Activado · con problema':'Activado'):'Desactivado';badge.className='md-badge '+(c.enabled?(c.problem?'md-bad':'md-on'):'md-off');q('[data-md-problem]').textContent=c.problem||'';
+  const n=c.counts||{};q('[data-md-counts]').textContent='En espera: '+((n.waiting||0)+(n.sending||0))+' · Con problema: '+(n.failed||0)+' · Por confirmar: '+(n.uncertain||0)+' · Enviados: '+(n.sent||0);
+  const body=q('[data-md-history]');body.replaceChildren();
+  if(!c.history.length){const tr=document.createElement('tr');const td=document.createElement('td');td.colSpan=8;td.className='md-muted';td.textContent='Todavía no hay envíos.';tr.append(td);body.append(tr);}
+  for(const h of c.history){const tr=document.createElement('tr');const put=t=>{const td=document.createElement('td');td.textContent=t??'';tr.append(td);return td;};
+   put(when(h.createdAt));put(kinds[h.kind]||(h.kind.startsWith('note-')?'Nota comercial':h.kind));put(h.subject||'(se arma al enviar)');put(Array.isArray(h.recipients)?h.recipients.join(', '):'');
+   const st=put('');const b=document.createElement('span');b.className='md-badge '+(h.state==='sent'?'md-on':['failed','uncertain'].includes(h.state)?'md-bad':'md-off');b.textContent=states[h.state]||h.state;st.append(b);
+   put(String(h.attempts));put(h.error?(h.state==='waiting'?h.error+' Próximo intento: '+when(h.nextAttemptAt):h.error):'');
+   const act=put('');for(const [a,l]of [['retry','Reintentar'],['cancel','Cancelar']]){if(a==='retry'&&!['failed','uncertain','cancelled'].includes(h.state)&&!(h.state==='waiting'&&h.error))continue;if(a==='cancel'&&!['waiting','failed','uncertain'].includes(h.state))continue;const btn=document.createElement('button');btn.type='button';btn.textContent=l;btn.dataset.mdAction=a;btn.dataset.mdId=String(h.id);act.append(btn);}
+   body.append(tr);}}
+ async function refresh(all){try{const c=await api();config=c;if(all||!dirty)paintSettings(c);paintStatus(c);}catch(e){notify(e.message,true);}}
+ const run=async fn=>{if(busy)return;busy=true;try{await fn();}catch(e){notify(e.message,true);}finally{busy=false;}};
+ main.addEventListener('input',e=>{if(e.target.closest('[data-md-rows]')||e.target.matches('[data-md-enabled],[data-md-account]'))dirty=true;});
+ main.addEventListener('change',e=>{if(e.target.closest('[data-md-rows]')||e.target.matches('[data-md-enabled],[data-md-account]'))dirty=true;});
+ q('[data-md-add]').onclick=()=>{if(q('[data-md-rows]').children.length>=20){notify('Máximo 20 correos.',true);return;}addRow().querySelector('input').focus();dirty=true;};
+ q('[data-md-save]').onclick=()=>run(async()=>{notify('Guardando…');const on=q('[data-md-enabled]').checked;try{await api({action:'settings',enabled:on,account:q('[data-md-account]').value,recipients:readRows(),version:config?.version??0});dirty=false;await refresh(true);notify(on?'Guardado. El envío automático está activado.':'Guardado. El envío automático está desactivado.');}catch(e){if(/Otra persona/.test(e.message))await refresh(true);throw e;}});
+ q('[data-md-test]').onclick=()=>run(async()=>{if(dirty){notify('Primero presione Guardar para usar los correos de la lista.',true);return;}notify('Enviando prueba…');const r=await api({action:'test'});notify(r.message);});
+ q('[data-md-refresh]').onclick=()=>run(()=>refresh(false));
+ q('[data-md-history]').onclick=e=>{const b=e.target.closest('[data-md-action]');if(!b)return;run(async()=>{await api({action:b.dataset.mdAction,id:Number(b.dataset.mdId)});await refresh(false);notify(b.dataset.mdAction==='retry'?'Listo: se enviará en el próximo minuto.':'Envío cancelado.');});};
+ button.addEventListener('click',()=>run(()=>refresh(!dirty)));
+ setInterval(()=>{if(!main.hidden&&!busy&&document.visibilityState==='visible')refresh(false);},30000);
+}
+"""
+replace("\nfunction installWhatsapp(){\n","\n"+MAIL_DISPATCH_JS+"function installWhatsapp(){\n")
+replace("\ninstallWhatsapp();\n","\ninstallWhatsapp();\ninstallMailDispatch();\n")
+replace("'Avisos','Envío por WhatsApp']]]","'Avisos','Envío por WhatsApp','Envío por correo']]]")
+replace("'Envío por WhatsApp':'message-circle',","'Envío por WhatsApp':'message-circle','Envío por correo':'mail',")
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
 # Every cell of the table that cannot be edited gets a very soft green; editable ones stay plain (style added with the first row).
@@ -1565,7 +1622,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const menu=shell?.querySelector(':scope>aside');
  if(!menu)return;
  const name=b=>b.getAttribute('aria-label')||b.textContent.trim();
- const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Cerrar sesión','Usuarios y permisos','Facturación interna']);
+ const allowed=new Set(['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Envío por correo','Cerrar sesión','Usuarios y permisos','Facturación interna']);
  const group=b=>b.getAttribute('aria-controls')==='article-menu-options';
  for(const b of menu.querySelectorAll('button')){
    if(group(b)){b.disabled=false;continue;}
