@@ -513,7 +513,29 @@ public static class CatalogApi
     static decimal? NullableDecimal(SqlDataReader rd,int i)=>rd.IsDBNull(i)?null:rd.GetDecimal(i);
     static string? NullableString(SqlDataReader rd,int i)=>rd.IsDBNull(i)?null:rd.GetString(i);
     // The Artículos screen save (also used by Compras for the new articles of an XML, in the purchase transaction).
-    internal static async Task SaveNative(SqlConnection db,SqlTransaction tx,NativeArticle article)
+    // Many article fields in a few statements: one INSERT per field (about 40 per article) made a purchase that creates
+    // or updates many articles slow.
+    internal static async Task InsertFields(SqlConnection db,SqlTransaction tx,Guid id,IReadOnlyList<(string Section,int Index,string Name,string Value,bool? Checked)> fields,CancellationToken ct=default)
+    {
+        for(var start=0;start<fields.Count;start+=300)
+        {
+            var count=Math.Min(300,fields.Count-start);
+            var sql=new System.Text.StringBuilder("INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES");
+            await using var cmd=new SqlCommand("",db,tx){CommandTimeout=60};
+            cmd.Parameters.AddWithValue("@id",id);
+            for(var i=0;i<count;i++)
+            {
+                var f=fields[start+i];
+                sql.Append(i==0?"":",").Append("(@id,@s").Append(i).Append(",@x").Append(i).Append(",@n").Append(i).Append(",@v").Append(i).Append(",@c").Append(i).Append(')');
+                cmd.Parameters.AddWithValue("@s"+i,f.Section);cmd.Parameters.AddWithValue("@x"+i,f.Index);cmd.Parameters.AddWithValue("@n"+i,f.Name);
+                cmd.Parameters.AddWithValue("@v"+i,(object?)f.Value??DBNull.Value);cmd.Parameters.AddWithValue("@c"+i,(object?)f.Checked??DBNull.Value);
+            }
+            cmd.CommandText=sql.ToString();
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+    }
+    // checkSupplierCode=false: the caller already checked the supplier codes of all its articles in one query.
+    internal static async Task SaveNative(SqlConnection db,SqlTransaction tx,NativeArticle article,bool checkSupplierCode=true)
     {
         var id=article.Product.Id;
         var p=CatalogValidation.Normalize(article.Product);
@@ -576,7 +598,7 @@ public static class CatalogApi
         if(supplierCode.Length>0)
             p=p with {Codes=p.Codes.Where(c=>c==p.Code||c==p.Barcode||!string.Equals(c.Trim(),supplierCode,StringComparison.OrdinalIgnoreCase)).ToArray()};
         var (weight,weightUnit)=WeightFromForm(GeneralValue("volumen"),GeneralValue("unidadVolumen"));
-        if(supplierCode.Length>0)
+        if(supplierCode.Length>0&&checkSupplierCode)
         {
             await using var dup=Cmd(db,tx,"""
                 SELECT TOP(1) p.Code,p.Name
@@ -611,15 +633,7 @@ public static class CatalogApi
         await using(var clear=Cmd(db,tx,
             "DELETE dbo.POS365_ProductField WHERE ProductId=@id",("@id",id)))
             await clear.ExecuteNonQueryAsync();
-        foreach(var field in allFields)
-        {
-            await using var cmd=Cmd(db,tx,"""
-                INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked)
-                VALUES(@id,@section,@index,@name,@value,@checked)
-                """,("@id",id),("@section",field.Section),("@index",field.Index),
-                ("@name",field.Name),("@value",field.Value),("@checked",field.Checked));
-            await cmd.ExecuteNonQueryAsync();
-        }
+        await InsertFields(db,tx,id,allFields);
         if(article.TaxRate is decimal tax)
         {
             await using var cmd=Cmd(db,tx,"""

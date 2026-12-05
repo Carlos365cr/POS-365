@@ -65,6 +65,20 @@ internal static partial class PurchaseOriginalApi
             if(same.Count==1)articleSupplier=same[0];
         }
         var usedBarcodes=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Código de proveedor: each article of this supplier keeps its own. One read of the supplier's codes replaces a
+        // check per article (half a second each, 24 s for 47 new articles); the new articles of this XML count too.
+        var supplierCodes=new Dictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+        await using(var read=Cmd(db,tx,"""
+            SELECT LTRIM(RTRIM(r.FieldValue)),p.Code,p.Name
+            FROM dbo.POS365_ProductField r WITH (UPDLOCK,HOLDLOCK)
+            JOIN dbo.POS365_ProductField s WITH (UPDLOCK,HOLDLOCK) ON s.ProductId=r.ProductId
+                AND s.Section=N'General' AND s.FieldName=N'proveedor' AND LTRIM(RTRIM(s.FieldValue))=@supplier
+            JOIN dbo.POS365_Product p ON p.ProductId=r.ProductId
+            WHERE r.Section=N'General' AND r.FieldName=N'referencia' AND LTRIM(RTRIM(r.FieldValue))<>N''
+            ORDER BY p.Code
+            """,("@supplier",articleSupplier)))
+        await using(var rd=await read.ExecuteReaderAsync(ct))
+            while(await rd.ReadAsync(ct))supplierCodes.TryAdd(rd.GetString(0),rd.GetString(1)+" · "+rd.GetString(2));
         long next;
         await using(var max=Cmd(db,tx,"SELECT ISNULL(MAX(CONVERT(bigint,Code)),0) FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE Code NOT LIKE N'%[^0-9]%' AND LEN(Code) BETWEEN 1 AND 15"))
             next=Convert.ToInt64(await max.ExecuteScalarAsync(ct));
@@ -80,6 +94,8 @@ internal static partial class PurchaseOriginalApi
             string Field(string name)=>general.OfType<JsonArray>().Where(f=>f.Count>=2&&Str(f[0])==name).Select(f=>Str(f[1]).Trim()).FirstOrDefault()??"";
             var name=Str(a["name"]).Trim();var cabys=Str(a["cabys"]).Trim();var browserCode=Field("codigo");
             if(name.Length is 0 or >250||!Regex.IsMatch(cabys,@"^\d{13}$")||Field("referencia").Length==0)throw new ArgumentException("El artículo nuevo "+name+" necesita nombre, CABYS y código de proveedor.");
+            if(supplierCodes.TryGetValue(Field("referencia"),out var owner))
+                throw new ArgumentException("Producto repetido: este proveedor ya utiliza el código "+Field("referencia")+" en el artículo "+owner+".");
             // Código de barras typed on the Compras line (optional): it must not belong to another article.
             var barcode=Str(a["barcode"]).Trim();
             if(barcode.Length>100)throw new ArgumentException("El código de barras de "+name+" es demasiado largo.");
@@ -98,7 +114,8 @@ internal static partial class PurchaseOriginalApi
             static System.Text.Json.JsonElement El(JsonNode node)=>System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(node.ToJsonString());
             var other=new JsonObject{["promotions"]=a["promotions"]?.DeepClone()??new JsonObject{["scannerEnabled"]=false,["scaleEnabled"]=false},["origin"]="xml"};
             await CatalogApi.SaveNative(db,tx,new(new CatalogProduct(id,code,barcode,name,cabys,true,codes.ToArray(),[new CatalogPrice(0,null,"Colón")],null,null),
-                El(general),El(costs),El(prices),El(other),row.Rate));
+                El(general),El(costs),El(prices),El(other),row.Rate),checkSupplierCode:false);
+            supplierCodes.TryAdd(Field("referencia"),code+" · "+name);
             created[key]=(id,code);
         }
         return created;

@@ -675,13 +675,14 @@ internal static partial class PurchaseOriginalApi
             END
             """,("@id",product),("@prices",json),("@amount",amount),("@currency",currency)))
             await cmd.ExecuteNonQueryAsync(ct);
+        var fieldRows=new List<(string Section,int Index,string Name,string Value,bool? Checked)>();
         for(var i=0;i<prices.Count;i++)
         {
             if(prices[i] is not JsonArray f||f.Count<2||Str(f[0]).Length==0)continue;
             bool? check=f.Count>2&&f[2] is JsonValue v&&v.TryGetValue<bool>(out var b)?b:null;
-            await using var field=Cmd(db,tx,"INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES(@id,N'Precios',@index,@name,@value,@checked)",("@id",product),("@index",i),("@name",Str(f[0])),("@value",f[1]?.ToString()??""),("@checked",check));
-            await field.ExecuteNonQueryAsync(ct);
+            fieldRows.Add(("Precios",i,Str(f[0]),f[1]?.ToString()??"",check));
         }
+        await CatalogApi.InsertFields(db,tx,product,fieldRows,ct);
         string sourceText;
         await using(var read=Cmd(db,tx,"SELECT SourceJson FROM dbo.POS365_Product WHERE ProductId=@id",("@id",product)))sourceText=(string)(await read.ExecuteScalarAsync(ct))!;
         var source=JsonNode.Parse(sourceText) as JsonObject??[];

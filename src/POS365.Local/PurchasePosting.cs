@@ -214,13 +214,15 @@ internal static class PurchasePosting
         var details=source["details"] as JsonObject;if(details is null){details=new JsonObject();source["details"]=details;}
         details["general"]=general.DeepClone();details["costs"]=costs.DeepClone();
         await Run(db,tx,"UPDATE dbo.POS365_Product SET SourceJson=@source,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id; UPDATE dbo.POS365_ProductExtended SET GeneralJson=@general,CostsJson=@costs,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id; IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductExtended(ProductId,GeneralJson,CostsJson,PricesJson,OtherJson) VALUES(@id,@general,@costs,@prices,@other); DELETE dbo.POS365_ProductField WHERE ProductId=@id AND Section IN(N'General',N'Costos');",ct,("@id",product),("@source",source.ToJsonString()),("@general",general.ToJsonString()),("@costs",costs.ToJsonString()),("@prices",prices),("@other",other));
+        var rows=new List<(string Section,int Index,string Name,string Value,bool? Checked)>();
         foreach(var (section,fields) in new[]{("General",general),("Costos",costs)})
             for(var i=0;i<fields.Count;i++)
             {
                 if(fields[i] is not JsonArray f||f.Count<3||string.IsNullOrWhiteSpace(f[0]?.ToString()))throw new ArgumentException("Campos de articulo invalidos.");
                 bool? check=f[2] is JsonValue v&&v.TryGetValue<bool>(out var b)?b:null;
-                await Run(db,tx,"INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES(@id,@section,@index,@name,@value,@checked)",ct,("@id",product),("@section",section),("@index",i),("@name",f[0]!.ToString()),("@value",f[1]?.ToString()??""),("@checked",check));
+                rows.Add((section,i,f[0]!.ToString(),f[1]?.ToString()??"",check));
             }
+        await CatalogApi.InsertFields(db,tx,product,rows,ct);
         return previous;
     }
 }
