@@ -104,6 +104,8 @@ function sqlArticlePayload(){
  for(const [on,label,start,end] of [[scannerCheckbox.checked,'Venta escáner','scannerInicio','scannerFin'],[scaleEnabled,'Venta escala','escalaInicio','escalaFin']]){
    const from=priceForm.elements[start]?.value||'',to=priceForm.elements[end]?.value||'';
    if(on&&from&&to&&to<from){priceForm.elements[end].focus();throw Error(label+': la fecha de finalización debe ser igual o posterior a la fecha de inicio.');}
+   // A finished dynamic is switched off by itself the next day, so it is not saved switched on.
+   if(on&&to&&to<costaRicaDay()){priceForm.elements[end].focus();throw Error(label+': la fecha de finalización ya pasó. Ponga una fecha de hoy en adelante o desactive la dinámica.');}
  }
  const prices=sqlOriginalPriceRows();
  const product={id,code,barcode,name,cabys,
@@ -329,7 +331,7 @@ document.addEventListener('pos365:product-changed',async event=>{
 function sqlStoredPromotionReady(type){
  const fields=sqlNativeCurrent?.prices||[];const value=name=>String(fields.find(f=>f[0]===name)?.[1]??'').trim();
  const prefix=type==='scanner'?'scanner':'escala';const start=value(prefix+'Inicio'),end=value(prefix+'Fin');
- return Boolean(start&&end&&end>=start&&(type==='scanner'?value('scannerDescuento'):value('escalaPrecio')));
+ return Boolean(start&&end&&end>=start&&end>=costaRicaDay()&&(type==='scanner'?value('scannerDescuento'):value('escalaPrecio')));
 }
 let sqlSwitchBefore=null,sqlSwitchBusy=false;
 for(const [button,type] of [[scannerSwitch,'scanner'],[scaleSwitch,'scale']]){
@@ -343,7 +345,7 @@ for(const [button,type] of [[scannerSwitch,'scanner'],[scaleSwitch,'scale']]){
   if(!sqlNativeCurrent||getArticleOperation()!=='modificacion')return;
   const stored=sqlNativeCurrent.other?.promotions||{};
   const storedOn=type==='scanner'?stored.scannerEnabled===true:stored.scaleEnabled===true;
-  if(enabled&&!sqlStoredPromotionReady(type)){sqlArticleStatus(label+' activada. Complete '+(type==='scanner'?'el descuento':'el combo')+' y las fechas y presione Procesar para guardarla.');return;}
+  if(enabled&&!sqlStoredPromotionReady(type)){sqlArticleStatus(label+' activada. Revise '+(type==='scanner'?'el descuento':'el combo')+' y ponga fechas de hoy en adelante; luego presione Procesar para guardarla.');return;}
   if(!enabled&&!storedOn)return;
   if(sqlSwitchBusy||sqlNativeBusy){restore();sqlArticleStatus('Espere: se está guardando otro cambio.',true);return;}
   function restore(){scannerCheckbox.checked=before.scanner;scaleEnabled=before.scale;updateScanner();updateScale();}

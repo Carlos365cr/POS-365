@@ -69,8 +69,89 @@ public static class CatalogApi
         return new {purchases,sales,returns,general};
     }
 
+    static string CostaRicaToday()=>(DateTime.UtcNow-TimeSpan.FromHours(6)).ToString("yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture);
+
+    // Switches a dynamic on or off: the promotions flags and the descScanner check that Artículos › Precios and
+    // Dinámicas read, keeping the discount, combo and dates. The caller already touched the product (new version).
+    static async Task<(string Prices,string Other,System.Text.Json.Nodes.JsonObject Promotions)> WritePromotionState(SqlConnection db,SqlTransaction tx,Guid id,
+        System.Text.Json.Nodes.JsonArray prices,System.Text.Json.Nodes.JsonObject other,bool scanner,bool enabled)
+    {
+        var promotions=other["promotions"] as System.Text.Json.Nodes.JsonObject;
+        if(promotions is null){promotions=new System.Text.Json.Nodes.JsonObject();other["promotions"]=promotions;}
+        promotions["scannerEnabled"]=enabled && scanner;
+        promotions["scaleEnabled"]=enabled && !scanner;
+        int checkIndex=-1;
+        for(int i=0;i<prices.Count;i++)
+            if(prices[i] is System.Text.Json.Nodes.JsonArray row && row.Count>=3 && row[0]?.GetValue<string>()=="descScanner"){checkIndex=i;break;}
+        bool scannerChecked=enabled && scanner;
+        if(checkIndex<0){checkIndex=prices.Count;prices.Add(new System.Text.Json.Nodes.JsonArray(System.Text.Json.Nodes.JsonValue.Create("descScanner"),System.Text.Json.Nodes.JsonValue.Create("on"),System.Text.Json.Nodes.JsonValue.Create(scannerChecked)));}
+        else prices[checkIndex]!.AsArray()[2]=System.Text.Json.Nodes.JsonValue.Create(scannerChecked);
+        var newPrices=prices.ToJsonString();var newOther=other.ToJsonString();
+        await using(var update=Cmd(db,tx,"""
+            UPDATE dbo.POS365_ProductExtended SET PricesJson=@prices,OtherJson=@other,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;
+            UPDATE dbo.POS365_ProductField SET FieldName=N'descScanner',FieldValue=N'on',IsChecked=@checked WHERE ProductId=@id AND Section=N'Precios' AND FieldIndex=@index;
+            IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES(@id,N'Precios',@index,N'descScanner',N'on',@checked);
+            """,("@id",id),("@prices",newPrices),("@other",newOther),("@index",checkIndex),("@checked",scannerChecked)))
+            await update.ExecuteNonQueryAsync();
+        return (newPrices,newOther,promotions);
+    }
+
+    // A dynamic whose end date has passed (Costa Rica day) is switched off by itself, so Dinámicas and Artículos show
+    // Desactivada from the next day. Runs when the server starts and every 15 minutes; one article per transaction.
+    static async Task<int> SwitchOffFinishedDynamics(string connectionString,CancellationToken ct)
+    {
+        var today=CostaRicaToday();var done=0;
+        await using var db=new SqlConnection(connectionString);await db.OpenAsync(ct);
+        var candidates=new List<Guid>();
+        await using(var find=Cmd(db,null,"SELECT ProductId FROM dbo.POS365_ProductExtended WHERE OtherJson LIKE N'%\"scannerEnabled\":true%' OR OtherJson LIKE N'%\"scaleEnabled\":true%'"))
+        await using(var rd=await find.ExecuteReaderAsync(ct))
+            while(await rd.ReadAsync(ct))candidates.Add(rd.GetGuid(0));
+        foreach(var id in candidates)
+        {
+            await using var tx=(SqlTransaction)await db.BeginTransactionAsync(ct);
+            string pricesRaw,otherRaw;
+            await using(var read=Cmd(db,tx,"SELECT PricesJson,OtherJson FROM dbo.POS365_ProductExtended WITH(UPDLOCK,ROWLOCK) WHERE ProductId=@id",("@id",id)))
+            await using(var rd=await read.ExecuteReaderAsync(ct)){
+                if(!await rd.ReadAsync(ct)){await rd.CloseAsync();await tx.RollbackAsync(ct);continue;}
+                pricesRaw=rd.GetString(0);otherRaw=rd.GetString(1);
+            }
+            System.Text.Json.Nodes.JsonArray prices;System.Text.Json.Nodes.JsonObject other;
+            try{prices=System.Text.Json.Nodes.JsonNode.Parse(pricesRaw)!.AsArray();other=System.Text.Json.Nodes.JsonNode.Parse(otherRaw)!.AsObject();}
+            catch(Exception ex) when(ex is JsonException or InvalidOperationException or NullReferenceException){await tx.RollbackAsync(ct);continue;}
+            var promos=other["promotions"] as System.Text.Json.Nodes.JsonObject;
+            bool On(string key)=>promos?[key] is System.Text.Json.Nodes.JsonValue v&&v.GetValueKind()==JsonValueKind.True;
+            bool scanner=On("scannerEnabled");
+            if(!scanner&&!On("scaleEnabled")){await tx.RollbackAsync(ct);continue;}
+            string end="";
+            foreach(var item in prices)
+                if(item is System.Text.Json.Nodes.JsonArray row&&row.Count>=2&&row[0] is System.Text.Json.Nodes.JsonValue n&&n.GetValueKind()==JsonValueKind.String&&n.GetValue<string>()==(scanner?"scannerFin":"escalaFin"))
+                    end=row[1] is System.Text.Json.Nodes.JsonValue e&&e.GetValueKind()==JsonValueKind.String?e.GetValue<string>().Trim():"";
+            if(!System.Text.RegularExpressions.Regex.IsMatch(end,@"^\d{4}-\d{2}-\d{2}$")||string.CompareOrdinal(end,today)>=0){await tx.RollbackAsync(ct);continue;}
+            await using(var touch=Cmd(db,tx,"UPDATE dbo.POS365_Product SET UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id",("@id",id)))
+                await touch.ExecuteNonQueryAsync(ct);
+            await WritePromotionState(db,tx,id,prices,other,scanner,false);
+            await tx.CommitAsync(ct);done++;
+        }
+        return done;
+    }
+
     public static void Map(WebApplication app,string connectionString)
     {
+        app.Lifetime.ApplicationStarted.Register(()=>_=Task.Run(async()=>{
+            var stop=app.Lifetime.ApplicationStopping;
+            using var timer=new PeriodicTimer(TimeSpan.FromMinutes(15));
+            try
+            {
+                do
+                {
+                    try{var n=await SwitchOffFinishedDynamics(connectionString,stop);if(n>0)app.Logger.LogInformation("Dinámicas finalizadas desactivadas: {Count}",n);}
+                    catch(OperationCanceledException) when(stop.IsCancellationRequested){return;}
+                    catch(Exception ex){app.Logger.LogWarning("Apagado de dinámicas finalizadas falló: {Type}",ex.GetType().Name);}
+                }
+                while(await timer.WaitForNextTickAsync(stop).ConfigureAwait(false));
+            }
+            catch(OperationCanceledException){}
+        }));
         // Shared read model for the original provider-code and dynamics screens.
         app.MapGet("/api/catalog/modules", (int? page,int? size,string? scope,Guid? id)=>Guard(async()=>{
             int n=page??1;if(n<1||n>100000)throw new ArgumentException("Página inválida.");
@@ -139,6 +220,9 @@ public static class CatalogApi
             if(!DateOnly.TryParseExact(input.Start,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out var start)||
                !DateOnly.TryParseExact(input.End,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out var end)||end<start)
                 throw new ArgumentException("Fechas de vigencia inválidas.");
+            // Saving turns the dynamic on; one that already ended would be switched off again by itself.
+            if(string.CompareOrdinal(input.End,CostaRicaToday())<0)
+                throw new ArgumentException("La fecha de finalización ya pasó. Ponga una fecha de hoy en adelante.");
             bool scanner=input.Type=="scanner";
             if(scanner && (input.Discount is not decimal discount || discount<0||discount>100||decimal.Round(discount,2)!=discount))
                 throw new ArgumentException("El descuento debe estar entre 0 y 100% con dos decimales.");
@@ -232,23 +316,9 @@ public static class CatalogApi
                 throw new ArgumentException("La dinámica está incompleta: use Modificar dinámica para completarla.");
             if(input.Enabled && string.CompareOrdinal(Value(prefix+"Fin"),Value(prefix+"Inicio"))<0)
                 throw new ArgumentException("La fecha de finalización es anterior al inicio. Use Modificar fechas para corregirla.");
-            var promotions=other["promotions"] as System.Text.Json.Nodes.JsonObject;
-            if(promotions is null){promotions=new System.Text.Json.Nodes.JsonObject();other["promotions"]=promotions;}
-            promotions["scannerEnabled"]=input.Enabled && scanner;
-            promotions["scaleEnabled"]=input.Enabled && !scanner;
-            int checkIndex=-1;
-            for(int i=0;i<prices.Count;i++)
-                if(prices[i] is System.Text.Json.Nodes.JsonArray row && row.Count>=3 && row[0]?.GetValue<string>()=="descScanner"){checkIndex=i;break;}
-            bool scannerChecked=input.Enabled && scanner;
-            if(checkIndex<0){checkIndex=prices.Count;prices.Add(new System.Text.Json.Nodes.JsonArray(System.Text.Json.Nodes.JsonValue.Create("descScanner"),System.Text.Json.Nodes.JsonValue.Create("on"),System.Text.Json.Nodes.JsonValue.Create(scannerChecked)));}
-            else prices[checkIndex]!.AsArray()[2]=System.Text.Json.Nodes.JsonValue.Create(scannerChecked);
-            var newPrices=prices.ToJsonString();var newOther=other.ToJsonString();
-            await using(var update=Cmd(db,tx,"""
-                UPDATE dbo.POS365_ProductExtended SET PricesJson=@prices,OtherJson=@other,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;
-                UPDATE dbo.POS365_ProductField SET FieldName=N'descScanner',FieldValue=N'on',IsChecked=@checked WHERE ProductId=@id AND Section=N'Precios' AND FieldIndex=@index;
-                IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES(@id,N'Precios',@index,N'descScanner',N'on',@checked);
-                """,("@id",id),("@prices",newPrices),("@other",newOther),("@index",checkIndex),("@checked",scannerChecked)))
-                await update.ExecuteNonQueryAsync();
+            if(input.Enabled && string.CompareOrdinal(Value(prefix+"Fin"),CostaRicaToday())<0)
+                throw new ArgumentException("La dinámica ya finalizó. Use Modificar fechas para darle nuevas fechas; al guardar queda activada.");
+            var (newPrices,newOther,promotions)=await WritePromotionState(db,tx,id,prices,other,scanner,input.Enabled);
             byte[] nextVersion;
             await using(var readVersion=Cmd(db,tx,"SELECT Version FROM dbo.POS365_Product WHERE ProductId=@id",("@id",id)))nextVersion=(byte[])(await readVersion.ExecuteScalarAsync())!;
             await tx.CommitAsync();
