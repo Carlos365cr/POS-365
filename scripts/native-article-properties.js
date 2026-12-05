@@ -28,6 +28,39 @@ const propPhotoBox=document.createElement('div');propPhotoBox.className='propert
 propPhotoBox.innerHTML='<button type="button" data-prop-images-delete>Eliminar imágenes</button><button type="button" data-prop-images-suspend>Suspender imágenes</button>';
 propQuery('.property-batch').after(propPhotoBox);
 const propPhotos=()=>propRows.filter(p=>propSelected.has(p.id)&&p.hasPhoto);
+// Lista de Excel: column A of the first visible sheet holds codes (internal, barcode or any other code of the
+// article). While a list is loaded only its articles show, each once even if several of its codes are listed.
+let propCodeList=null,propCodeFile='',propCodeSkipped=0;
+const propCodeBox=document.createElement('div');propCodeBox.className='property-code-list';
+propCodeBox.innerHTML='<input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" data-prop-code-file hidden><button type="button" data-prop-code-load>Cargar Excel de códigos</button><button type="button" data-prop-code-clear hidden>Limpiar lista</button><span data-prop-code-info role="status"></span>';
+propQuery('.property-filters').after(propCodeBox);
+const propCodeStyle=document.createElement('style');propCodeStyle.textContent='#articulos-cedi .property-code-list{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px}#articulos-cedi .property-code-list [data-prop-code-info]{font-size:13px;color:#5b6472}#articulos-cedi .property-code-list.active [data-prop-code-info]{color:inherit;font-weight:600}';main.append(propCodeStyle);
+const propCodeKey=c=>{let s=String(c??'').trim().toUpperCase();if(/^\d+$/.test(s))s=s.replace(/^0+(?=\d)/,'');return s;};
+const propCodeKeys=p=>[p.code,p.barcode,...(Array.isArray(p.codes)?p.codes:[])].filter(c=>c!=null&&String(c).trim()!=='').map(propCodeKey);
+function propCodeStatus(){
+ const info=propQuery('[data-prop-code-info]');propCodeBox.classList.toggle('active',!!propCodeList);propQuery('[data-prop-code-clear]').hidden=!propCodeList;
+ if(!propCodeList){info.textContent='Cargue un Excel con los códigos en la columna A para ver solo esos artículos.';return;}
+ const found=new Set();for(const p of propRows)for(const k of propCodeKeys(p))if(propCodeList.has(k))found.add(k);
+ const missing=[...propCodeList].filter(([k])=>!found.has(k)).map(([,code])=>code);
+ const shown=propRows.filter(p=>propCodeKeys(p).some(k=>propCodeList.has(k))).length;
+ info.textContent='Lista «'+propCodeFile+'»: '+propCodeList.size+' códigos, '+shown+' artículos.'+(missing.length?' No se encontraron '+missing.length+(propLoading?' (aún cargando)':'')+': '+missing.slice(0,10).join(', ')+(missing.length>10?'…':'')+'.':'')+(propCodeSkipped?' '+propCodeSkipped+' celdas no se pudieron leer como código.':'');
+}
+propQuery('[data-prop-code-load]').onclick=()=>propQuery('[data-prop-code-file]').click();
+propQuery('[data-prop-code-file]').onchange=async e=>{
+ const file=e.target.files?.[0];e.target.value='';if(!file)return;
+ const load=propQuery('[data-prop-code-load]');load.disabled=true;propMessage('Leyendo Excel…');
+ try{
+  if(!/\.xlsx$/i.test(file.name))throw Error('El archivo debe ser Excel .xlsx.');
+  const book=await openPurchaseXlsx(new Uint8Array(await file.arrayBuffer()),{columns:1,maxRows:20000,raw:true});
+  const rows=await book.rows(book.sheets[0]),list=new Map();let skipped=0;
+  rows.forEach((row,i)=>{let code;try{code=purchaseExcelCode(row.cells[0]);}catch{skipped++;return;}
+   if(!code)return;if(i===0&&/^c[oó]digo|^code/i.test(code.normalize('NFC')))return;
+   const key=propCodeKey(code);if(key&&!list.has(key))list.set(key,code);});
+  if(!list.size)throw Error('La columna A del Excel no tiene códigos.');
+  propCodeList=list;propCodeFile=file.name;propCodeSkipped=skipped;propPage=0;propSelected.clear();propRender();propMessage('');
+ }catch(err){propMessage('No se cargó la lista: '+err.message);}finally{load.disabled=false;}
+};
+propQuery('[data-prop-code-clear]').onclick=()=>{propCodeList=null;propCodeFile='';propCodeSkipped=0;propPage=0;propSelected.clear();propRender();propMessage('');};
 function propControls(){
  const n=propSelected.size,b=propQuery('[data-prop-batch-process]');b.disabled=propBusy||propLoading||!n;b.textContent='Procesar seleccionados ('+n+')';
  const all=propQuery('[data-prop-select-filtered]'),matching=propFiltered.filter(p=>propSelected.has(p.id)).length;
@@ -82,7 +115,7 @@ function propSearchText(p){
 function propRender(){
  const filters=Object.fromEntries([...main.querySelectorAll('[data-prop-filter]')].map(i=>[i.dataset.propFilter,i.value]));
  const words=propNormalize(filters.q).split(/\s+/).filter(Boolean);
- propFiltered=propRows.filter(p=>(!propQuery('[data-prop-missing]').checked||!p.barcode)&&(!words.length||(text=>words.every(word=>text.includes(word)))(propSearchText(p)))&&(!filters.supplier||propGeneral(p,'proveedor')===filters.supplier)&&[1,2,3,4].every(i=>!filters['categoria'+i]||propGeneral(p,'categoria'+i)===filters['categoria'+i]));
+ propFiltered=propRows.filter(p=>(!propCodeList||propCodeKeys(p).some(k=>propCodeList.has(k)))&&(!propQuery('[data-prop-missing]').checked||!p.barcode)&&(!words.length||(text=>words.every(word=>text.includes(word)))(propSearchText(p)))&&(!filters.supplier||propGeneral(p,'proveedor')===filters.supplier)&&[1,2,3,4].every(i=>!filters['categoria'+i]||propGeneral(p,'categoria'+i)===filters['categoria'+i]));
  const cols=[...propCore,...propExtra()],head=propQuery('thead'),body=propQuery('tbody');head.replaceChildren();body.replaceChildren();
  const hr=document.createElement('tr');for(const label of ['Elegir',...cols.map(c=>c[0]),'Acción']){const th=document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
  const pages=Math.ceil(propFiltered.length/50);propPage=Math.max(0,Math.min(propPage,pages-1));
@@ -119,7 +152,7 @@ function propRender(){
   };
  }
  propCount.textContent=propFiltered.length+' artículos SQL'+(propLoading?' (cargando el resto…)':'');propQuery('[data-prop-page]').textContent=pages?'Página '+(propPage+1)+' de '+pages:'';
- propQuery('[data-prop-prev]').disabled=propPage===0;propQuery('[data-prop-next]').disabled=propPage+1>=pages;propControls();
+ propQuery('[data-prop-prev]').disabled=propPage===0;propQuery('[data-prop-next]').disabled=propPage+1>=pages;propControls();propCodeStatus();
 }
 // Loads the catalog 1000 articles at a time: the first part is shown at once and the rest arrives behind
 // it. Until it finishes, filters cover the articles already loaded and saving or batch changes wait.
