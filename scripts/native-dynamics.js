@@ -106,15 +106,23 @@ dynamicsDateDialog.innerHTML='<header><h3 id="dynamics-date-title">Modificar fec
 dynamicsMain.append(dynamicsDateDialog);
 const sqlDynamicNote=document.createElement('p');sqlDynamicNote.textContent='Las dinámicas se guardan en SQL y se aplican en Facturación POS (Precio 1). Avisos de vencimiento pendientes.';dynamicsMain.querySelector('h2').after(sqlDynamicNote);
 let editingDynamic=null;
+// The end date cannot be before the start, here and in Artículos › Precios: the calendar starts at the start date,
+// and an earlier date typed by hand is moved to the start date.
+function keepEndAfterStart(form){
+ const start=form.elements.inicio,end=form.elements.fin;
+ const sync=()=>{end.min=start.value||'';if(start.value&&end.value&&end.value<start.value)end.value=start.value;};
+ start.addEventListener('change',sync);end.addEventListener('change',sync);
+}
 function openDynamicsDates(item){
 editingDynamic={id:item.product.id,type:item.promotion.type};
 dynamicsDateDialog.querySelector('[data-product]').textContent=(item.product.code || item.product.barcode)+' · '+item.product.name;
 const fields=dynamicsDateDialog.querySelector('form').elements;
-fields.inicio.value=item.promotion.start;fields.fin.value=item.promotion.end;
+fields.inicio.value=item.promotion.start;fields.fin.value=item.promotion.end;fields.fin.min=item.promotion.start||'';
 dynamicsDateDialog.querySelector('[data-error]').textContent='';
 dynamicsDateDialog.showModal();fields.inicio.focus();
 }
 dynamicsDateDialog.querySelector('[data-cancel]').onclick=()=>dynamicsDateDialog.close();
+keepEndAfterStart(dynamicsDateDialog.querySelector('form'));
 dynamicsDateDialog.addEventListener('close',()=>{editingDynamic=null;});
 dynamicsDateDialog.querySelector('form').onsubmit=async event=>{
 event.preventDefault();
@@ -328,6 +336,7 @@ sqlDynamicsProducts.set(updated.id,updated);renderDynamics();dialog.close();
 dynamicsMain.querySelector('[data-dynamics-message]').textContent='Dinámica guardada y activada para '+updated.name+'. Se aplica en Facturación POS dentro de sus fechas.';
 }catch(error){dialog.querySelector('[data-error]').textContent=error.message;}
 };
+keepEndAfterStart(target);
 bindForm(target);
 }
 
@@ -359,7 +368,9 @@ toggle.setAttribute('aria-checked',String(item.enabled));toggle.setAttribute('ar
 toggle.style.cssText='display:flex;margin-top:4px';
 toggle.innerHTML='<span class="switch-track" aria-hidden="true"></span><span class="switch-label"></span>';toggle.querySelector('.switch-label').textContent=item.enabled?'Activada':'Desactivada';
 toggle.onclick=async()=>{
- const message=dynamicsMain.querySelector('[data-dynamics-message]');toggle.disabled=true;
+ const message=dynamicsMain.querySelector('[data-dynamics-message]');
+ if(!item.enabled&&item.dates==='invalid'){message.textContent='La fecha de finalización de '+item.product.name+' es anterior al inicio. Use Modificar fechas para corregirla; al guardar queda activada.';return;}
+ toggle.disabled=true;
  try{
   const updated=await sqlDynamicSwitch(item.product,item.promotion.type,!item.enabled);
   sqlDynamicsProducts.set(updated.id,updated);renderDynamics();

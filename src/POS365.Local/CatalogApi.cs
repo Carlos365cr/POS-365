@@ -230,6 +230,8 @@ public static class CatalogApi
             var prefix=scanner?"scanner":"escala";
             if(input.Enabled && (Value(prefix+"Inicio")=="" || Value(prefix+"Fin")=="" || (scanner?Value("scannerDescuento")=="":Value("escalaPrecio")=="")))
                 throw new ArgumentException("La dinámica está incompleta: use Modificar dinámica para completarla.");
+            if(input.Enabled && string.CompareOrdinal(Value(prefix+"Fin"),Value(prefix+"Inicio"))<0)
+                throw new ArgumentException("La fecha de finalización es anterior al inicio. Use Modificar fechas para corregirla.");
             var promotions=other["promotions"] as System.Text.Json.Nodes.JsonObject;
             if(promotions is null){promotions=new System.Text.Json.Nodes.JsonObject();other["promotions"]=promotions;}
             promotions["scannerEnabled"]=input.Enabled && scanner;
@@ -582,6 +584,13 @@ public static class CatalogApi
         var allFields=ParseFields(article.General,"General");
         allFields.AddRange(ParseFields(article.Costs,"Costos"));
         allFields.AddRange(ParseFields(article.Prices,"Precios"));
+        // A switched-on Venta escáner or Venta escala cannot end before it starts (the same rule as Dinámicas).
+        bool PromotionOn(string flag)=>article.Other.TryGetProperty("promotions",out var promos)&&promos.ValueKind==JsonValueKind.Object&&
+            promos.TryGetProperty(flag,out var on)&&on.ValueKind==JsonValueKind.True;
+        string PriceValue(string name)=>(allFields.FirstOrDefault(f=>f.Section=="Precios"&&f.Name==name).Value??"").Trim();
+        foreach(var (flag,prefix,label) in new[]{("scannerEnabled","scanner","Venta escáner"),("scaleEnabled","escala","Venta escala")})
+            if(PromotionOn(flag)&&PriceValue(prefix+"Inicio") is {Length:>0} from&&PriceValue(prefix+"Fin") is {Length:>0} to&&string.CompareOrdinal(to,from)<0)
+                throw new ArgumentException(label+": la fecha de finalización debe ser igual o posterior a la fecha de inicio.");
         if(article.TaxRate is decimal rate &&
             (rate<0m || rate>100m || decimal.Round(rate,4)!=rate))
             throw new ArgumentException("Tarifa IVA inválida.");

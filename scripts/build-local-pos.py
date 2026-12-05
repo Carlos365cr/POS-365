@@ -901,6 +901,14 @@ replace("\nfunction installWhatsapp(){\n","\n"+MAIL_DISPATCH_JS+"function instal
 replace("\ninstallWhatsapp();\n","\ninstallWhatsapp();\ninstallMailDispatch();\n")
 replace("'Avisos','Envío por WhatsApp']]]","'Avisos','Envío por WhatsApp','Envío por correo']]]")
 replace("'Envío por WhatsApp':'message-circle',","'Envío por WhatsApp':'message-circle','Envío por correo':'mail',")
+# Artículos › Precios and Dinámicas show the same switch: Activada is the dynamic switched on (its state below says
+# Vigente, Programada, Finalizada or that the dates are wrong), and a switched-on dynamic can always be switched off.
+# The end date cannot be before the start: an earlier date is moved to the start date.
+replace("const active=configured && state==='active';","const active=configured;")
+for prefix,flag,status in (('scanner','scannerCheckbox.checked','scannerStatus'),('escala','scaleEnabled','scaleSummary')):
+    replace("if("+flag+" && ['expired','scheduled','invalid'].includes(state)){\n"+status+".textContent=promotionMessages[state]+' Modificá las fechas para establecer una vigencia actual.';\npriceForm.elements[state==='expired'?'"+prefix+"Fin':'"+prefix+"Inicio'].focus();return;\n}\n","")
+    replace("priceForm.elements."+prefix+"Inicio.onchange=()=>{\npriceForm.elements."+prefix+"Fin.min=priceForm.elements."+prefix+"Inicio.value;\n};",
+     "priceForm.elements."+prefix+"Inicio.onchange=priceForm.elements."+prefix+"Fin.onchange=()=>{\nconst start=priceForm.elements."+prefix+"Inicio,end=priceForm.elements."+prefix+"Fin;\nend.min=start.value;\nif(start.value&&end.value&&end.value<start.value){end.value=start.value;end.dispatchEvent(new Event('input',{bubbles:true}));}\n};")
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
 # Every cell of the table that cannot be edited gets a very soft green; editable ones stay plain (style added with the first row).

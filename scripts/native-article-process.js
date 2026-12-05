@@ -101,6 +101,10 @@ function sqlArticlePayload(){
  const supplierCode=form.elements.referencia.value.trim();
  const codes=[code,barcode,form.elements.sku?.value.trim(),
     ...sqlOriginalExtraCodes().filter(value=>!supplierCode||value.trim()!==supplierCode)].filter(Boolean);
+ for(const [on,label,start,end] of [[scannerCheckbox.checked,'Venta escáner','scannerInicio','scannerFin'],[scaleEnabled,'Venta escala','escalaInicio','escalaFin']]){
+   const from=priceForm.elements[start]?.value||'',to=priceForm.elements[end]?.value||'';
+   if(on&&from&&to&&to<from){priceForm.elements[end].focus();throw Error(label+': la fecha de finalización debe ser igual o posterior a la fecha de inicio.');}
+ }
  const prices=sqlOriginalPriceRows();
  const product={id,code,barcode,name,cabys,
    includesVAT:priceForm.elements.incluyeIVA.checked,
