@@ -20,6 +20,33 @@ public static class PurchaseInboxApi
     static XElement? Child(XElement? node,string name) =>
         node?.Elements().FirstOrDefault(e=>e.Name.LocalName==name);
     static string Value(XElement? node,string name) => Child(node,name)?.Value.Trim() ?? "";
+    static string Digits(string s)=>new(s.Where(char.IsAsciiDigit).ToArray());
+    // Tipo de proveedor (Compra, Gastos, Internos) of the saved supplier contacts with these cédulas, matched by their
+    // digits; a cédula without a contact, or a contact without the field, is left out (the list says No asignado).
+    static async Task<Dictionary<string,string>> SupplierKinds(SqlConnection db,IEnumerable<string> ids,CancellationToken ct)
+    {
+        var result=new Dictionary<string,string>();
+        var wanted=ids.Select(Digits).Where(x=>x.Length>0).Distinct().ToArray();
+        if(wanted.Length==0)return result;
+        await using var cmd=new SqlCommand("",db);
+        var names=new List<string>();
+        for(var i=0;i<wanted.Length;i++){names.Add("@c"+i);cmd.Parameters.Add("@c"+i,SqlDbType.NVarChar,100).Value=wanted[i];}
+        cmd.CommandText="SELECT REPLACE(REPLACE(Cedula,N'-',N''),N' ',N''),RecordJson FROM dbo.POS365_Contact WHERE IsSupplier=1 AND Status='saved' AND REPLACE(REPLACE(Cedula,N'-',N''),N' ',N'') IN ("+string.Join(",",names)+") ORDER BY IsActive DESC";
+        await using var rd=await cmd.ExecuteReaderAsync(ct);
+        while(await rd.ReadAsync(ct))
+        {
+            var cedula=rd.GetString(0);if(result.ContainsKey(cedula))continue;
+            try
+            {
+                var fields=System.Text.Json.Nodes.JsonNode.Parse(rd.GetString(1))?["fields"] as System.Text.Json.Nodes.JsonArray;
+                var field=fields?.OfType<System.Text.Json.Nodes.JsonArray>().FirstOrDefault(f=>f.Count>=2&&f[0]?.ToString()=="tipoProveedor");
+                var value=field?[1]?.ToString().Trim()??"";
+                if(value.Length>0)result[cedula]=value;
+            }
+            catch(System.Text.Json.JsonException){}
+        }
+        return result;
+    }
     // Cargas XML list amounts. IVA is the taxes with code 01 or 07 (less exoneration). Otros cargos is
     // everything else between the net sale and the document total (selective and other taxes, OtrosCargos), so
     // Subtotal neto (total without IVA) = Subtotal bruto - Descuento + Otros cargos, and Total = Subtotal neto + IVA.
@@ -302,14 +329,16 @@ public static class PurchaseInboxApi
                 FROM dbo.POS365_PurchaseInbox i LEFT JOIN dbo.POS365_PurchaseInboxResponse r ON r.DocumentKey=i.DocumentKey
                 ORDER BY i.ReceivedAt DESC
                 """,db);
-            await using var rd=await cmd.ExecuteReaderAsync(ct);var rows=new List<object>();
-            while(await rd.ReadAsync(ct)){
-                var a=Amounts(rd.GetString(12),rd.GetDecimal(6));
-                rows.Add(new {key=rd.GetString(0),type=rd.GetString(1),supplierId=rd.GetString(2),supplier=rd.GetString(3),date=rd.GetDateTimeOffset(4),currency=rd.GetString(5),total=rd.GetDecimal(6),status=rd.GetString(7),
-                receiverId=rd.GetString(8),receiverName=rd.GetString(9),hacienda=rd.IsDBNull(10)?"Pendiente":rd.GetString(10),haciendaDetail=rd.IsDBNull(11)?"":rd.GetString(11),
-                gross=a?.Gross,discount=a?.Discount,net=a?.Net,vat=a?.Vat,other=a?.Other});
-            }
-            return Results.Ok(rows);
+            var list=new List<(string Key,string Type,string SupplierId,string Supplier,DateTimeOffset Date,string Currency,decimal Total,string Status,string ReceiverId,string ReceiverName,string? Hacienda,string? Detail,InboxAmounts? Amounts)>();
+            await using(var rd=await cmd.ExecuteReaderAsync(ct))
+                while(await rd.ReadAsync(ct))
+                    list.Add((rd.GetString(0),rd.GetString(1),rd.GetString(2),rd.GetString(3),rd.GetDateTimeOffset(4),rd.GetString(5),rd.GetDecimal(6),rd.GetString(7),rd.GetString(8),rd.GetString(9),
+                        rd.IsDBNull(10)?null:rd.GetString(10),rd.IsDBNull(11)?null:rd.GetString(11),Amounts(rd.GetString(12),rd.GetDecimal(6))));
+            var kinds=await SupplierKinds(db,list.Select(x=>x.SupplierId),ct);
+            return Results.Ok(list.Select(x=>new {key=x.Key,type=x.Type,supplierId=x.SupplierId,supplier=x.Supplier,date=x.Date,currency=x.Currency,total=x.Total,status=x.Status,
+                receiverId=x.ReceiverId,receiverName=x.ReceiverName,hacienda=x.Hacienda??"Pendiente",haciendaDetail=x.Detail??"",
+                supplierKind=kinds.TryGetValue(Digits(x.SupplierId),out var kind)?kind:"No asignado",
+                gross=x.Amounts?.Gross,discount=x.Amounts?.Discount,net=x.Amounts?.Net,vat=x.Amounts?.Vat,other=x.Amounts?.Other}).ToArray());
         });
         group.MapGet("/{key}/xml",async(string key,CancellationToken ct)=>{
             if(!Regex.IsMatch(key,@"^[0-9]{50}$"))return Results.BadRequest(new{error="Clave invalida."});
