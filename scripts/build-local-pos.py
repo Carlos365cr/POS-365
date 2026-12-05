@@ -184,6 +184,45 @@ s=s[:original_search_start]+'''function searchArticleForOperation(){
 # invoice is ₡0.03 off). Up to ₡1.00 is accepted as rounding for the document total; the other totals stay exact.
 replace("for(const key of Object.keys(totals)){if(xmlSum(rows.map(r=>r[key]))+(key==='total'?xmlFixed(documentCharges):0n)!==xmlFixed(totals[key])){throw new Error('La suma de '+key+' no coincide con el resumen XML.');}}",
  "for(const key of Object.keys(totals)){const difference=xmlSum(rows.map(r=>r[key]))+(key==='total'?xmlFixed(documentCharges):0n)-xmlFixed(totals[key]);if(key==='total'?(difference>1000000n||difference<-1000000n):difference!==0n){throw new Error('La suma de '+key+' no coincide con el resumen XML.');}}")
+# Compras → Proveedor: a text box over the supplier list. Typing part of the name (accents and case ignored) lists the
+# suppliers that match; choosing one sets the original select and fires its change, so the rest of Compras is untouched.
+# The box follows the select when code sets it (Proveedor · Código, XML, Modificación) and when its options are rebuilt.
+replace('installXmlPurchaseImport();',r"""installXmlPurchaseImport();sqlSupplierSearch();
+function sqlSupplierSearch(){
+ const select=purchasesMain.querySelector('[name=compraProveedor]');if(!select||select.dataset.search)return;select.dataset.search='1';
+ const style=document.createElement('style');style.textContent='#articulos-cedi .supplier-search{position:relative}#articulos-cedi .supplier-search input{width:100%}#articulos-cedi .supplier-search-list{position:absolute;left:0;right:0;top:100%;z-index:30;max-height:280px;overflow:auto;background:light-dark(#fff,#1f2a24);border:1px solid light-dark(#c9d6cc,#4d6655);border-radius:6px;box-shadow:0 6px 18px rgba(0,0,0,.14);padding:4px}#articulos-cedi .supplier-search-list[hidden]{display:none}#articulos-cedi .supplier-search-list [role=option]{padding:6px 8px;border-radius:4px;cursor:pointer}#articulos-cedi .supplier-search-list [role=option][aria-selected=true],#articulos-cedi .supplier-search-list [role=option]:hover{background:light-dark(#e3efe6,#2f4637)}#articulos-cedi .supplier-search-list p{margin:4px 8px;font-size:12px;opacity:.75}';purchasesMain.append(style);
+ const wrap=document.createElement('div');wrap.className='supplier-search';
+ const input=document.createElement('input');input.type='text';input.autocomplete='off';input.placeholder='Escriba el nombre del proveedor';input.setAttribute('aria-label','Buscar proveedor por nombre');input.setAttribute('role','combobox');input.setAttribute('aria-autocomplete','list');input.setAttribute('aria-expanded','false');input.setAttribute('aria-controls','supplier-search-list');
+ const list=document.createElement('div');list.id='supplier-search-list';list.className='supplier-search-list';list.setAttribute('role','listbox');list.setAttribute('aria-label','Proveedores');list.hidden=true;
+ wrap.append(input,list);select.before(wrap);select.style.display='none';
+ let matches=[],active=-1;
+ const norm=v=>normalizeCabysText(String(v||''));
+ const current=()=>select.selectedOptions[0];
+ function sync(){const o=current();input.value=o&&o.value?o.textContent:'';input.disabled=select.disabled;}
+ const proto=Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype,'value');
+ Object.defineProperty(select,'value',{configurable:true,get(){return proto.get.call(this);},set(v){proto.set.call(this,v);sync();}});
+ select.addEventListener('change',sync);
+ new MutationObserver(sync).observe(select,{childList:true,attributes:true,attributeFilter:['disabled']});
+ function close(){list.hidden=true;input.setAttribute('aria-expanded','false');input.removeAttribute('aria-activedescendant');active=-1;}
+ function paint(){
+  list.replaceChildren();
+  matches.slice(0,60).forEach((o,i)=>{const item=document.createElement('div');item.id='supplier-search-'+i;item.setAttribute('role','option');item.setAttribute('aria-selected',String(i===active));item.textContent=o.textContent;item.onmousedown=e=>e.preventDefault();item.onclick=()=>choose(o);list.append(item);});
+  const note=document.createElement('p');note.textContent=!matches.length?'Sin coincidencias.':matches.length>60?'Se muestran 60 de '+matches.length+'. Siga escribiendo el nombre.':matches.length+' proveedores';list.append(note);
+  if(active>=0){input.setAttribute('aria-activedescendant','supplier-search-'+active);list.querySelector('#supplier-search-'+active)?.scrollIntoView({block:'nearest'});}else input.removeAttribute('aria-activedescendant');
+  list.hidden=false;input.setAttribute('aria-expanded','true');
+ }
+ function search(text){const words=norm(text).split(/\s+/).filter(Boolean);matches=Array.from(select.options).filter(o=>o.value&&words.every(w=>norm(o.textContent).includes(w)));active=matches.length?0:-1;paint();}
+ function choose(o){close();if(o&&select.value!==o.value){select.value=o.value;select.dispatchEvent(new Event('change',{bubbles:true}));}sync();}
+ input.addEventListener('focus',()=>{input.select();search('');});
+ input.addEventListener('input',()=>search(input.value));
+ input.addEventListener('keydown',e=>{
+  if(e.key==='ArrowDown'||e.key==='ArrowUp'){e.preventDefault();if(list.hidden){search(input.value);return;}if(!matches.length)return;active=(active+(e.key==='ArrowDown'?1:-1)+Math.min(matches.length,60))%Math.min(matches.length,60);paint();}
+  else if(e.key==='Enter'){if(!list.hidden&&active>=0){e.preventDefault();choose(matches[active]);}}
+  else if(e.key==='Escape'){if(!list.hidden){e.preventDefault();close();sync();}}
+ });
+ input.addEventListener('blur',()=>{close();if(!input.value.trim()&&select.value){select.value='';select.dispatchEvent(new Event('change',{bubbles:true}));}sync();});
+ sync();
+}""")
 # Contactos → Proveedor: Tipo de proveedor offers Gastos and Internos besides Compra (saved with the other contact fields).
 replace('name=\\"tipoProveedor\\"><option>Compra</option></select>','name=\\"tipoProveedor\\"><option>Compra</option><option>Gastos</option><option>Internos</option></select>')
 # F6 · Historial de movimientos keeps the 1.97 rule (movementRows) but reads the article's purchases, purchase
