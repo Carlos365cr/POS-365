@@ -186,6 +186,21 @@ internal static partial class PurchaseOriginalApi
                 return Results.Ok(new{record=saved});
             });
         });
+        // Factura ya existe: checked when the person leaves Factura or loads an XML, before Procesar. Same supplier key
+        // (cédula) and table as UX_POS365_Purchase_Reference, so it also finds purchases not listed on the screen.
+        group.MapGet("/invoice-exists",async(string? supplier,string? invoice,string? kind,string? except,CancellationToken ct)=>{
+            invoice=invoice?.Trim()??"";supplier=supplier?.Trim()??"";
+            if(invoice.Length is 0 or >100||supplier.Length is 0 or >100)return Results.Ok(new{exists=false});
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            string key;
+            try{(_,key)=await Supplier(db,null!,supplier,ct);}catch(ArgumentException){return Results.Ok(new{exists=false});}
+            Guid.TryParse(except,out var skip);
+            var sql=kind=="return"
+                ?"SELECT COUNT(*) FROM dbo.POS365_PurchaseReturn WHERE SupplierId=@s AND Reference=@r AND ReturnId<>@x"
+                :"SELECT COUNT(*) FROM dbo.POS365_Purchase WHERE SupplierId=@s AND Reference=@r AND PurchaseId<>@x";
+            await using var cmd=Cmd(db,null,sql,("@s",key),("@r",invoice),("@x",skip));
+            return Results.Ok(new{exists=Convert.ToInt32(await cmd.ExecuteScalarAsync(ct))>0});
+        });
         // Órdenes de compra: the list for Buscar órdenes and Procesar with Proceso = Orden de compra.
         group.MapGet("/orders",async(CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);

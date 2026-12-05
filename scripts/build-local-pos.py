@@ -784,6 +784,27 @@ replace("documentCharges=xmlScaledText(xmlFixed(documentCharges)-allocated);}",
  "for(const line of rows){const isIva=t=>['01','07','08'].includes(t.code),others=line.taxDetails.filter(t=>!isIva(t));if(!others.length||others.length===line.taxDetails.length)continue;"
  "const moved=xmlSum(others.map(t=>t.amount))-xmlFixed(line.assumedTax||'0');if(moved<=0n)continue;"
  "line.movedOC=xmlScaledText(moved);line.tax=xmlScaledText(xmlFixed(line.tax)-moved);line.originalOC=xmlScaledText(xmlFixed(line.originalOC||'0')+moved);}")
+# Compras: Factura ya existe as soon as the cursor leaves Factura (and after an XML fills it), not only at Procesar.
+# Regresar keeps selecting the whole invoice; leaving it again unchanged shows the window again. The server is asked
+# too, so purchases not listed on the screen count.
+replace("duplicateInvoiceDialog.addEventListener('close',()=>{\n const invoiceField=get('compraFactura');\n invoiceField.focus();\n invoiceField.select();\n});",
+ "duplicateInvoiceDialog.addEventListener('close',()=>{\n const invoiceField=get('compraFactura');\n invoiceField.focus();\n invoiceField.select();\n});\n"
+ "let duplicateInvoiceSeq=0;\n"
+ "async function checkDuplicateInvoice(){\n"
+ " const field=get('compraFactura'),invoice=field.value.trim(),supplierId=get('compraProveedor').value,seq=++duplicateInvoiceSeq;\n"
+ " if(!invoice||!supplierId||purchaseExclusion||main.querySelector('[name=compraProceso][value=orden]')?.checked)return;\n"
+ " const returning=purchaseDocumentKind==='return',except=purchaseModification?.record.id||'';\n"
+ " let found=trialPurchases.some(p=>p.id!==except&&isPurchaseReturn(p)===returning&&p.supplier?.id===supplierId&&String(p.invoice||'').toLocaleLowerCase('es')===invoice.toLocaleLowerCase('es'));\n"
+ " if(!found){try{const r=await fetch('/api/purchases/original/invoice-exists?'+new URLSearchParams({supplier:supplierId,invoice,kind:returning?'return':'purchase',except}),{cache:'no-store'});if(!r.ok)return;found=(await r.json()).exists===true;}catch{return;}}\n"
+ " if(!found||seq!==duplicateInvoiceSeq||duplicateInvoiceDialog.open||document.activeElement===field||field.value.trim()!==invoice||get('compraProveedor').value!==supplierId)return;\n"
+ " duplicateInvoiceDialog.showModal();\n"
+ "}\n"
+ "get('compraFactura').addEventListener('blur',()=>{checkDuplicateInvoice();});\n"
+ "main.addEventListener('purchase-invoice-check',()=>{checkDuplicateInvoice();});")
+replace(" duplicateInvoiceDialog.showModal();\n return;\n}",
+ " if(!duplicateInvoiceDialog.open)duplicateInvoiceDialog.showModal();\n return;\n}")
+replace("loadRows();if(catalogChanged)persistTrialSnapshot();",
+ "loadRows();if(catalogChanged)persistTrialSnapshot();purchasesMain.dispatchEvent(new Event('purchase-invoice-check',{bubbles:true}));")
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
 # Every cell of the table that cannot be edited gets a very soft green; editable ones stay plain (style added with the first row).
