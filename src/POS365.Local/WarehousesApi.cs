@@ -5,7 +5,7 @@ using Microsoft.Data.SqlClient;
 // Bodegas of the original screen in SQL Server (schema 15): the fixed warehouse list with its
 // editable display name and active flag. Revision guards concurrent edits. Code (schema 43) is the fixed
 // ID shown on screen (BOG01 = Bodega principal); it never changes. Schema 44: new warehouses take the next
-// consecutive ID, and a warehouse with no stock can be removed: its row stays in SQL (DeletedAt) for the history.
+// consecutive ID and a 0-unit stock row for every article, and a warehouse with no stock can be removed: its row stays in SQL (DeletedAt) for the history.
 internal static class WarehousesApi
 {
     internal sealed record Change(string? Name,bool Active,int Revision);
@@ -54,9 +54,16 @@ internal static class WarehousesApi
                     add.Parameters.Add("@user",SqlDbType.NVarChar,256).Value=context.User.Identity?.Name??"";
                     await add.ExecuteNonQueryAsync(ct);
                 }
+                // The new warehouse starts with its inventory: one row with 0 units for every article.
+                int rows0;
+                await using(var stock=new SqlCommand("INSERT dbo.POS365_ProductStock(ProductId,Warehouse,Quantity) SELECT p.ProductId,@code,0 FROM dbo.POS365_Product p WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_ProductStock s WHERE s.ProductId=p.ProductId AND s.Warehouse=@code)",db,tx){CommandTimeout=120})
+                {
+                    stock.Parameters.Add("@code",SqlDbType.NVarChar,200).Value=code;
+                    rows0=await stock.ExecuteNonQueryAsync(ct);
+                }
                 var items=await All(db,tx,ct);
                 await tx.CommitAsync(ct);
-                return Results.Ok(new {items,code});
+                return Results.Ok(new {items,code,articles=rows0});
             }catch(SqlException ex){app.Logger.LogWarning("Warehouses POST SQL {Number}",ex.Number);return Results.Json(new {error="No se agregó la bodega en SQL. Inicialice el esquema 44."},statusCode:503);}
         });
         // Eliminar bodega: only when every product has 0 units in it, never the Bodega principal nor the POS

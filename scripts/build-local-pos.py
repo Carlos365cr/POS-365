@@ -1258,7 +1258,7 @@ sqlAddForm.onsubmit=async e=>{
   const r=await fetch('/api/warehouses',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});
   const data=await r.json().catch(()=>({}));if(!r.ok)throw Error(data.error||'No se agregó la bodega (HTTP '+r.status+').');
   sqlWarehouseApply(data.items);sqlAddForm.style.display='none';sqlAddWarehouse.hidden=false;
-  sqlWarehouseStatus.textContent='Bodega '+name+' agregada con el ID '+(data.code||'')+'. Ya aparece en todo el sistema.';
+  sqlWarehouseStatus.textContent='Bodega '+name+' agregada con el ID '+(data.code||'')+(data.articles!=null?' y existencia 0 para '+Number(data.articles).toLocaleString('es-CR')+' artículos':'')+'. Ya aparece en todo el sistema.';
  }catch(err){input.setCustomValidity(err.message);input.reportValidity();sqlWarehouseStatus.textContent=err.message;}
  finally{save.disabled=false;}
 };
