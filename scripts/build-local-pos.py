@@ -762,6 +762,12 @@ replace("record.sqlNewArticles=xmlPendingArticles.filter(p=>sqlNewIds.has(p.id))
 replace("""row.querySelector('[aria-label="Cant. x CJ"]').setAttribute('aria-keyshortcuts','F8');\nrow.querySelector('[aria-label="Cant. x CJ"]').title='Seleccione esta celda y presione F8 para modificar cantidad por caja';\n""","")
 replace("""document.addEventListener('keydown',event=>{\nif(!['F5','F8'].includes(event.key)||purchasesMain.hidden""","""document.addEventListener('keydown',event=>{\nif(event.key!=='F5'||purchasesMain.hidden""")
 replace("function addPurchaseRow(){"+chr(10)+"const row=document.createElement('tr');","function addPurchaseRow(){"+chr(10)+"sqlEnsureItemStyle();const row=document.createElement('tr');")
+# % GAN. actual of Compras: the same Precio 1 gain that Mantenimiento de artículos shows (calculated from the article's
+# Precio 1 and its current cost of the configured type, with its CABYS IVA). Imported articles have no stored gain.
+replace("const gain=stored!==undefined&&String(stored).trim()!==''&&Number.isFinite(Number(stored))?Number(stored):null;\nrow.querySelector('[aria-label=\"% Gan. actual\"]')",
+ "const sqlCost=current&&(current.currency||'Colón')==='Colón'?getProductCurrentCost(current,costBasis.value):null,sqlTaxRaw=current?(current.includesVAT===false?0:cabysCatalog?.get(current.cabys)?.[2]):null,sqlTax=sqlTaxRaw==='Exento'?0:sqlTaxRaw;"
+ "const sqlGain=sqlCost!==null&&sqlCost>0&&typeof sqlTax==='number'&&Number.isFinite(sqlTax)&&typeof current.price==='number'&&Number.isFinite(current.price)?gainFromPrice(sqlCost,sqlTax,current.price):null;"
+ "const gain=sqlGain!==null&&Number.isFinite(sqlGain)?sqlGain:stored!==undefined&&String(stored).trim()!==''&&Number.isFinite(Number(stored))?Number(stored):null;\nrow.querySelector('[aria-label=\"% Gan. actual\"]')")
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
 # Every cell of the table that cannot be edited gets a very soft green; editable ones stay plain (style added with the first row).
