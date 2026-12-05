@@ -159,7 +159,7 @@ if not snapshot_anchor: raise RuntimeError('No se encontro persistTrialSnapshot'
 snapshot_signature=snapshot_anchor.group(0)
 replace(snapshot_signature,snapshot_signature+"if(requireConfirmation)throw Error('Operación no migrada a SQL Server.');window.sqlContactsSync?.();window.sqlConfigSync?.();return;\n")
 replace("const entryModule=[...menu.querySelectorAll('button.menu-item')]", "for(const b of menu.querySelectorAll('button')){if(b.closest('.ds-properties,dialog,form'))continue;const name=b.textContent.trim();const group=b.getAttribute('aria-controls')==='article-menu-options';if(!group&&!['Inicio','Handheld','Facturación POS','Artículos','Propiedad artículo','Propiedad de artículo','Cargas XML','Compras','Código proveedor','Dinámicas','Diseños','Control de salidas','Contactos','Categorías','Bodegas','Lotes','Productos restringidos','Encuestas','Preguntas','Configuración','CXC','CXP','FMG','Dashboard POS','Riesgo de hurto','Análisis perecederos','Avisos','Notas Comercial Internos','Cierre de cajas','Envío por WhatsApp','Envío por correo','Cerrar sesión','Usuarios y permisos','Facturación interna'].includes(name)){b.disabled=true;b.title='Pendiente de migración a SQL Server';}}\nconst entryModule=[...menu.querySelectorAll('button.menu-item')]")
-replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Las ventas, devoluciones y notas de crédito comercial se guardan en SQL Server y no mueven inventario. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
+replace('const saleDate=posMain.querySelector', '''const sqlNotice=document.createElement('p');sqlNotice.style.cssText='padding:12px;background:#fff1d0;color:#493400';sqlNotice.textContent='DESARROLLO SQL · Pantalla original · Lista 0 · Detalle temporal. Las ventas, devoluciones y notas de crédito comercial se guardan en SQL Server; las ventas restan y las devoluciones suman existencia en la bodega de facturación. Dinámicas (Precio 1) aplicadas desde SQL; costos aún no migrados.';posMain.prepend(sqlNotice);
 const saleDate=posMain.querySelector''')
 replace('async function restoreTrialState(){', 'async function restoreTrialState(){return;\n')
 # Disable clear while a lookup is in flight, so delayed responses cannot refill a cleared cart.
@@ -924,16 +924,28 @@ replace("root.querySelectorAll('select[name=compraBodega],select[name=bodega],se
 replace("if(select.selectedOptions[0]?.disabled){select.selectedIndex=[...select.options].findIndex(o=>!o.disabled);",
  "if(select.selectedOptions[0]?.disabled){const opts=[...select.options];let at=opts.findIndex(o=>!o.disabled&&o.value===sqlPrincipalWarehouseKey());if(at<0)at=opts.findIndex(o=>!o.disabled);select.selectedIndex=at;")
 replace("const warehouseDirectory=[","""const sqlWarehouseSelects='select[name=compraBodega],select[name=bodega],select[data-warehouse],select[data-inv-filter=warehouse],select[data-sp-warehouse]';
+function sqlPosWarehouseKey(){const w=warehouseDirectory.find(w=>w.active&&w.key===posBillingWarehouse);return w?w.key:sqlPrincipalWarehouseKey();}
+function sqlPosWarehouseShow(){const key=sqlPosWarehouseKey();for(const s of document.querySelectorAll('select[data-pos-warehouse],select[data-billing-warehouse]'))s.value=key;}
 function sqlPrincipalWarehouseKey(){const p=warehouseDirectory.find(w=>w.id==='ID-BODEGA-002');return p?.active?p.key:(warehouseDirectory.find(w=>w.active)?.key||'');}
 for(const type of ['focusin','mousedown'])document.addEventListener(type,e=>{const select=e.target instanceof HTMLSelectElement?e.target:null;if(!select?.matches(sqlWarehouseSelects))return;for(const o of select.options){const w=warehouseDirectory.find(w=>w.key===o.value);if(w){o.disabled=!w.active;o.hidden=!w.active;}}},true);
 const warehouseDirectory=[""")
+# Configuración → Facturación: Bodega de facturación POS (only active warehouses; Bodega principal when none
+# is chosen or the chosen one is switched off). The POS shows it and the server takes it from this setting.
+replace("let roundingEnabled=true;","let roundingEnabled=true;let posBillingWarehouse='';")
+replace("electronicPanel.append(missingSoundControls);",r"""const posWarehouseControls=document.createElement('fieldset');posWarehouseControls.style.marginTop='12px';
+posWarehouseControls.innerHTML='<legend>Bodega de facturación POS</legend><p>Las ventas y devoluciones de Facturación POS usan esta bodega. Solo aparecen las bodegas activas.</p><label>Bodega<select data-billing-warehouse data-warehouse></select></label>';
+{const sel=posWarehouseControls.querySelector('select');const main=sqlPrincipalWarehouseKey();sel.append(...warehouseDirectory.map(w=>new Option(w.name,w.key,w.key===main,w.key===main)));
+ sel.addEventListener('change',()=>{posBillingWarehouse=sel.value;sqlPosWarehouseShow();window.sqlConfigSync?.();});}
+electronicPanel.append(posWarehouseControls,missingSoundControls);""")
+replace("headerStyle.textContent=`#articulos-cedi .pos-window .pos-header.pos-header-row{",
+ "headerStyle.textContent=`#articulos-cedi .pos-window select[data-pos-warehouse]:disabled{opacity:1;color:inherit;appearance:none;-webkit-appearance:none;background-image:none;cursor:default;background-color:var(--soft)} #articulos-cedi .pos-window .pos-header.pos-header-row{")
 # Notas Comercial Internos and CXC list only the active warehouses.
 replace("Array.from(document.querySelectorAll('[name=bodega] option, [name=compraBodega] option'),o=>o.value).filter(Boolean))];if(!warehouses.length)warehouses.push('Belén');",
  "Array.from(document.querySelectorAll('[name=bodega] option, [name=compraBodega] option'),o=>o.disabled?'':o.value).filter(Boolean))];if(!warehouses.length)warehouses.push(sqlPrincipalWarehouseKey()||'Desamparados');")
 replace("root.querySelectorAll('[data-ii-form] [name=bodega] option,[name=compraBodega] option,#art-bodegas input[name=bodega]'),o=>o.value).filter(Boolean))];",
  "root.querySelectorAll('[data-ii-form] [name=bodega] option,[name=compraBodega] option,#art-bodegas input[name=bodega]'),o=>o.disabled?'':o.value).filter(Boolean))];")
 # Facturación POS: its Bodega selector starts on the Bodega principal; each sale takes its units out of it.
-replace("posWarehouseLabel.append(posWarehouseSelect);compactHeader.append(posWarehouseLabel);","{const main=sqlPrincipalWarehouseKey();for(const o of posWarehouseSelect.options)o.defaultSelected=o.value===main;if(main)posWarehouseSelect.value=main;}posWarehouseSelect.setAttribute('aria-label','Bodega de la venta');posWarehouseLabel.append(posWarehouseSelect);compactHeader.append(posWarehouseLabel);")
+replace("posWarehouseLabel.append(posWarehouseSelect);compactHeader.append(posWarehouseLabel);","{const main=sqlPosWarehouseKey();for(const o of posWarehouseSelect.options)o.defaultSelected=o.value===main;if(main)posWarehouseSelect.value=main;}posWarehouseSelect.setAttribute('aria-label','Bodega de la venta');posWarehouseSelect.disabled=true;posWarehouseSelect.title='Se fija en Configuración → Facturación';posWarehouseLabel.append(posWarehouseSelect);compactHeader.append(posWarehouseLabel);")
 # Dashboard POS: an article with no stock row has 0, in every warehouse and in total.
 replace("""function inventoryStock(product,warehouse=''){
  const byWarehouse=product.stockByWarehouse;
@@ -1170,7 +1182,7 @@ replace("warehouseView.append(warehouseStyle,warehouseScroll);","""warehouseView
 const sqlWarehouseStatus=document.createElement('p');sqlWarehouseStatus.setAttribute('role','status');warehouseView.append(sqlWarehouseStatus);
 function sqlWarehouseApply(items){
  for(const item of items||[]){const w=warehouseDirectory.find(w=>w.id===item.id);if(w){w.name=item.name;w.active=item.active;w.revision=item.revision;}}
- refreshWarehouseLabels();renderWarehouseDirectory();
+ refreshWarehouseLabels();renderWarehouseDirectory();sqlPosWarehouseShow();
 }
 async function sqlWarehouseLoad(){
  try{const r=await fetch('/api/warehouses',{cache:'no-store'});const data=await r.json().catch(()=>({}));if(!r.ok)throw Error(data.error||'HTTP '+r.status);sqlWarehouseApply(data.items);}
@@ -1258,7 +1270,7 @@ async function sqlSurveySave(next,rebase){
  }
 }
 function sqlConfigCapture(){
- return {costBasis:costBasis.value,expectedEnabled,roundingEnabled,defaultExpected:defaultExpectedInput.value,missingProductSoundId,
+ return {costBasis:costBasis.value,expectedEnabled,roundingEnabled,defaultExpected:defaultExpectedInput.value,missingProductSoundId,posWarehouse:posBillingWarehouse,
   posThemeSettings:{...posThemeSettings},posValentineSettings:{...posValentineSettings},posMothersSettings:{...posMothersSettings},posNewYearSettings:{...posNewYearSettings}};
 }
 // Same steps as the original restore for these settings.
@@ -1266,6 +1278,7 @@ function sqlConfigApply(settings){
  costBasis.value=['reposicion','promedio'].includes(settings.costBasis)?settings.costBasis:'reposicion';
  expectedEnabled=settings.expectedEnabled===true;
  roundingEnabled=settings.roundingEnabled!==false;
+ posBillingWarehouse=typeof settings.posWarehouse==='string'?settings.posWarehouse:'';sqlPosWarehouseShow();
  missingProductSoundId=normalizeMissingProductSound(settings.missingProductSoundId);renderMissingSoundControls();if(!missingProductSoundId)stopMissingProductSound();
  const theme=settings.posThemeSettings;posThemeSettings={enabled:theme?.enabled===true,start:validThemeMonthDay(theme?.start)?theme.start:'12-01',end:validThemeMonthDay(theme?.end)?theme.end:'01-06'};const valentine=settings.posValentineSettings;posValentineSettings={enabled:valentine?.enabled===true,start:validThemeMonthDay(valentine?.start)?valentine.start:'02-01',end:validThemeMonthDay(valentine?.end)?valentine.end:'02-14'};const mothers=settings.posMothersSettings;posMothersSettings={enabled:mothers?.enabled===true,start:validThemeMonthDay(mothers?.start)?mothers.start:'08-01',end:validThemeMonthDay(mothers?.end)?mothers.end:'08-15'};const newyear=settings.posNewYearSettings;posNewYearSettings={enabled:newyear?.enabled===true,start:validThemeMonthDay(newyear?.start)?newyear.start:'12-31',end:validThemeMonthDay(newyear?.end)?newyear.end:'01-02'};applyPosTheme();
  updateRoundingSwitch();

@@ -12,7 +12,7 @@ using static CxcApi;
 // that the amounts add up, links every line to a SQL product, gives the next internal invoice number of the box
 // under a lock and stores it. GET returns every sale so the screen keeps numbering, reports and returns lookup
 // as before. Repeating a save with the same receipt id returns the sale already stored. Each sale takes its units
-// out of the active warehouse chosen on the screen in the same transaction (stock may go below zero); the
+// out of the Bodega de facturación POS set in Configuración in the same transaction (stock may go below zero); the
 // payload keeps stockPosted so its returns know to put them back.
 internal static partial class PosSalesApi
 {
@@ -97,9 +97,15 @@ internal static partial class PosSalesApi
                         await tx.CommitAsync(ct);
                         return Results.Ok(new {sale=JsonNode.Parse(stored),alreadySaved=true});
                     }
-                var warehouse=Str(receipt["warehouse"]);
-                await using(var wh=Cmd(db,tx,"SELECT IsActive FROM dbo.POS365_Warehouse WHERE [Key]=@w",("@w",SqlDbType.NVarChar,60,warehouse)))
-                    if(await wh.ExecuteScalarAsync(ct) is not true)return Results.BadRequest(new {error="Elija una bodega activa para la venta."});
+                // The warehouse is the Bodega de facturación POS of Configuración (Facturación tab); when it is not set or
+                // is switched off, the Bodega principal (ID-BODEGA-002), else the first active one. The screen only shows it.
+                string configured="";
+                await using(var cfg=Cmd(db,tx,"SELECT Json FROM dbo.POS365_AppState WHERE StateKey='configuration'"))
+                    if(await cfg.ExecuteScalarAsync(ct) is string json)try{configured=JsonNode.Parse(json)?["posWarehouse"]?.GetValue<string>()??"";}catch(Exception e) when (e is JsonException or InvalidOperationException){}
+                string warehouse;
+                await using(var wh=Cmd(db,tx,"SELECT TOP(1) [Key] FROM dbo.POS365_Warehouse WHERE IsActive=1 ORDER BY CASE WHEN [Key]=@w THEN 0 WHEN WarehouseId='ID-BODEGA-002' THEN 1 ELSE 2 END,SortOrder",("@w",SqlDbType.NVarChar,60,configured)))
+                    if(await wh.ExecuteScalarAsync(ct) is string key)warehouse=key;else return Results.BadRequest(new {error="No hay una bodega activa para facturar. Active una en Bodegas."});
+                receipt["warehouse"]=warehouse;
                 // Every line must be a SQL product: by its id (what the screen sends) or else by barcode or code.
                 var lines=(JsonArray)receipt["lines"]!;var products=new List<(Guid Id,string Code)>();
                 foreach(var l in lines.Cast<JsonObject>())
