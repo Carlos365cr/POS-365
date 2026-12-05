@@ -322,13 +322,14 @@ document.addEventListener('pos365:product-changed',async event=>{
  f2.style.cssText='width:min(920px,94vw);max-width:94vw';
  f2.innerHTML='<header><h3 id="sql-f2-title">Buscar artículo · F2</h3><button type="button" data-close>Cerrar</button></header>'+
   '<label>Nombre, código interno, código proveedor o código de barras<input type="search" data-f2-query autocomplete="off"></label>'+
-  '<div style="max-height:min(560px,62vh);overflow:auto;margin-top:8px"><table data-f2-table style="width:100%"><thead><tr><th>Código de barras</th><th>Código proveedor</th><th>Nombre</th><th style="text-align:right">Precio 1</th><th style="text-align:right">Costo con IVA</th><th>Acción</th></tr></thead><tbody></tbody></table></div>'+
+  '<div style="max-height:min(560px,62vh);overflow:auto;margin-top:8px"><table data-f2-table style="width:100%"><thead><tr><th>Código de barras</th><th>Código proveedor</th><th data-f2-supplier hidden>Proveedor</th><th>Nombre</th><th style="text-align:right">Precio 1</th><th style="text-align:right">Costo con IVA</th><th>Acción</th></tr></thead><tbody></tbody></table></div>'+
   '<footer style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:8px"><small data-f2-page aria-live="polite"></small><div class="actions"><button type="button" data-f2-history aria-keyshortcuts="F6">F6 · Historial de movimientos</button><button type="button" data-f2-prev>Anterior</button><button type="button" data-f2-next>Siguiente</button></div></footer>';
  const f2Style=document.createElement('style');
  f2Style.textContent='[aria-labelledby="sql-f2-title"] tbody tr{cursor:pointer}[aria-labelledby="sql-f2-title"] tbody tr[data-selected="true"]{background:var(--soft,#e8f1ec);outline:2px solid #23633f;outline-offset:-2px}[aria-labelledby="sql-f2-title"] td{padding:6px 8px}';
  root.append(f2Style,f2);
  const f2Query=f2.querySelector('[data-f2-query]'),f2Body=f2.querySelector('tbody'),f2Page=f2.querySelector('[data-f2-page]');
  const f2Prev=f2.querySelector('[data-f2-prev]'),f2Next=f2.querySelector('[data-f2-next]');
+ let f2Supplier=false;
  let f2Items=[],f2Index=0,f2PageNumber=1,f2Total=0,f2Generation=0,f2Timer=null,f2Loading=false;
  const f2Pages=()=>Math.max(1,Math.ceil(f2Total/20));
  const f2Money=(amount,currency)=>amount==null||!Number.isFinite(Number(amount))?'—':
@@ -341,11 +342,15 @@ document.addEventListener('pos365:product-changed',async event=>{
   const rate=tax==='Exento'?0:typeof tax==='number'?tax:null;
   return rate===null?null:cost*(1+rate);
  }
+ function f2SupplierLabel(item){
+  try{return purchaseSupplierLabel({details:{general:[['proveedor',item.supplier||'',null]]}});}catch{return item.supplier||'Sin asignar';}
+ }
  function f2Render(){
   f2Body.replaceChildren();
   f2Items.forEach((item,index)=>{
    const row=f2Body.insertRow();row.dataset.selected=String(index===f2Index);
-   for(const [value,right] of [[item.barcode||'—'],[item.supplierCode||'—'],[item.name],[f2Money(item.price,item.currency),true],[f2Money(f2TaxedCost(item),'Colón'),true]]){
+   const values=[[item.barcode||'—'],[item.supplierCode||'—'],...(f2Supplier?[[f2SupplierLabel(item)]]:[]),[item.name],[f2Money(item.price,item.currency),true],[f2Money(f2TaxedCost(item),'Colón'),true]];
+   for(const [value,right] of values){
     const cell=row.insertCell();cell.textContent=value;if(right){cell.style.textAlign='right';cell.style.whiteSpace='nowrap';}
    }
    const action=row.insertCell(),choose=document.createElement('button');choose.type='button';choose.textContent='Seleccionar';choose.setAttribute('aria-label','Seleccionar '+item.name);
@@ -353,7 +358,7 @@ document.addEventListener('pos365:product-changed',async event=>{
    row.onclick=()=>{f2Index=index;f2Render();f2Query.focus();};
    row.ondblclick=()=>{f2Index=index;f2Choose();};
   });
-  if(!f2Items.length){const cell=f2Body.insertRow().insertCell();cell.colSpan=6;cell.textContent=f2Loading?'Buscando…':'No hay artículos con ese nombre o código.';}
+  if(!f2Items.length){const cell=f2Body.insertRow().insertCell();cell.colSpan=f2Supplier?7:6;cell.textContent=f2Loading?'Buscando…':'No hay artículos con ese nombre o código.';}
   f2Page.textContent=f2Total?f2Total+(f2Total===1?' artículo':' artículos')+' · Página '+f2PageNumber+' de '+f2Pages():'';
   f2Prev.disabled=f2Loading||f2PageNumber<=1;f2Next.disabled=f2Loading||f2PageNumber>=f2Pages();
   f2Body.querySelector('tr[data-selected="true"]')?.scrollIntoView({block:'nearest'});
@@ -380,7 +385,9 @@ document.addEventListener('pos365:product-changed',async event=>{
   const mode=getArticleOperation();f2.close();
   await window.sqlArticleLoadKeepingMode(item,mode);
  }
+ // Consulta also shows the Proveedor column (its Buscar artículo window opens here too).
  function f2Open(){
+  f2Supplier=getArticleOperation()==='consulta';f2.querySelector('[data-f2-supplier]').hidden=!f2Supplier;f2.style.width=f2Supplier?'min(1080px,96vw)':'min(920px,94vw)';
   f2Query.value=root.querySelector('#art-buscar').value.trim();
   if(!f2.open)f2.showModal();
   f2Query.focus();f2Query.select();f2Search(1);
@@ -399,7 +406,8 @@ document.addEventListener('pos365:product-changed',async event=>{
  f2.querySelector('[data-f2-history]').onclick=()=>window.sqlShowMovements?.();
  // Historial de movimientos (F6): the line marked here, or the article loaded from SQL on the screen.
  window.sqlArticleF2Dialog=f2;
- window.sqlArticleF2Product=()=>{const item=f2Items[f2Index];return item?{id:item.id,code:item.code,barcode:item.barcode,name:item.name,cabys:item.cabys,price:item.price,currency:item.currency}:null;};
+ window.sqlArticleF2Open=f2Open;
+ window.sqlArticleF2Product=()=>{const item=f2Items[f2Index];return item?{id:item.id,code:item.code,barcode:item.barcode,name:item.name,cabys:item.cabys,price:item.price,currency:item.currency,details:{general:[['referencia',item.supplierCode||'',null],['proveedor',item.supplier||'',null],['fabricante',item.manufacturer||'',null]]}}:null;};
  window.sqlArticleLoadedProduct=()=>{const p=sqlNativeCurrent?.product;return p?{id:p.id,code:p.code,barcode:p.barcode,name:p.name,cabys:p.cabys,codes:p.codes,details:{general:sqlNativeCurrent.general||[]}}:undefined;};
  f2.addEventListener('close',()=>{clearTimeout(f2Timer);f2Generation++;setTimeout(focusArticleCode);});
  root.querySelector('#art-buscar').addEventListener('keydown',event=>{

@@ -255,6 +255,7 @@ if(failure)trialSearchDialog.querySelector('[data-count]').textContent='Error SQ
 }
 function searchTrialProducts(){clearTimeout(sqlTrialTimer);sqlTrialTimer=setTimeout(()=>sqlTrialSearch(1),200);}
 function openTrialSearch(){
+if(window.sqlArticleF2Open){window.sqlArticleF2Open();return;}
 const manufacturerFilter=manufacturerSearch.value;manufacturerSearch.replaceChildren(new Option('Todos los fabricantes',''),new Option('Sin asignar','__none__'));for(const c of captureContactsState()?.records||[])if(c.manufacturer)manufacturerSearch.add(new Option(c.code+' · '+c.name,c.id));manufacturerSearch.value=[...manufacturerSearch.options].some(o=>o.value===manufacturerFilter)?manufacturerFilter:'';
 trialSearchDialog.querySelector('input').value=root.querySelector('#art-buscar').value;
 if(!trialSearchDialog.open){trialSearchDialog.showModal();}
