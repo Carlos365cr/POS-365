@@ -774,7 +774,7 @@ replace("const gain=stored!==undefined&&String(stored).trim()!==''&&Number.isFin
 replace("function showPurchaseCurrentGain(row,product){\n",
  """let sqlItemStyle=null;
 function sqlEnsureItemStyle(){
- if(!sqlItemStyle){sqlItemStyle=document.createElement('style');sqlItemStyle.textContent='#articulos-cedi .purchase-table td input:not([type=checkbox]):is([readonly],:disabled){background:light-dark(#eef7f1,#1f2d24)!important}#articulos-cedi .purchase-table tr[data-article-state=new] input[aria-label="Ítem"]{background:light-dark(#ffedd5,#5a3412)!important;color:light-dark(#9a3412,#fed7aa)!important;border-color:light-dark(#fdba74,#9a3412)!important;font-weight:700}';purchasesMain.append(sqlItemStyle);}
+ if(!sqlItemStyle){sqlItemStyle=document.createElement('style');sqlItemStyle.textContent='#articulos-cedi .purchase-table td input:not([type=checkbox]):is([readonly],:disabled){background:light-dark(#eef7f1,#1f2d24)!important}#articulos-cedi .purchase-table tr[data-article-state=new] input[aria-label="Ítem"]{background:light-dark(#ffedd5,#5a3412)!important;color:light-dark(#9a3412,#fed7aa)!important;border-color:light-dark(#fdba74,#9a3412)!important;font-weight:700}#articulos-cedi .purchase-table td:has(>output[aria-label="% Gan. actual"]){text-align:center}';purchasesMain.append(sqlItemStyle);}
 }
 function sqlMarkPurchaseItem(row,product){
  sqlEnsureItemStyle();
