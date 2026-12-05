@@ -591,3 +591,30 @@ function sqlArticleStockPaint(){
 window.sqlArticleStockPaint=sqlArticleStockPaint;
 form.addEventListener('reset',()=>{sqlArticleStock=null;setTimeout(sqlArticleStockPaint);});
 sqlArticleStockPaint();
+// General, tidier (5/12/2026): Categoría 1-4 fit on one line, Presentaciones keeps only Cantidad por caja,
+// Tipo y estado keeps Producto and Servicio plus Combos (not available yet, so disabled and never saved), and
+// the checks sit on one row with Estado del artículo. Hidden fields stay in the form, so saving is unchanged.
+{
+ const style=document.createElement('style');
+ style.textContent='@media (min-width:1000px) and (max-height:900px){#articulos-cedi .article-view #art-form fieldset.article-classification .grid>label{display:grid;grid-template-columns:5.9em minmax(0,1fr);align-items:center;white-space:nowrap}#articulos-cedi .article-view #art-form fieldset.article-presentations label{white-space:nowrap}}'+
+  '#articulos-cedi #art-form fieldset.article-presentations .grid{grid-template-columns:repeat(2,minmax(0,1fr))}'+
+  '#articulos-cedi #art-form fieldset.article-type{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px 16px}'+
+  '#articulos-cedi #art-form fieldset.article-type>legend{flex-basis:100%}'+
+  '#articulos-cedi #art-form fieldset.article-type>.checks{display:flex;flex-wrap:wrap;gap:4px 16px;border:0;margin:0;padding:0}'+
+  '#articulos-cedi #art-form fieldset.article-type>.status-control{border:0;margin:0 0 0 auto;padding:0;display:flex;align-items:center;gap:10px}';
+ root.append(style);
+ const tidy=()=>{
+  const sets=[...form.querySelectorAll('fieldset')],by=name=>sets.find(f=>f.querySelector(':scope>legend')?.textContent.trim()===name);
+  const classes=by('Clasificación'),presentations=by('Presentaciones'),type=by('Tipo y estado');
+  if(!classes||!presentations||!type)return false;
+  if(type.querySelector('[data-article-combos]'))return true;
+  classes.classList.add('article-classification');presentations.classList.add('article-presentations');type.classList.add('article-type');
+  for(const name of ['fraccionado','automatico'])form.elements[name]?.closest('label')?.setAttribute('hidden','');
+  for(const box of type.querySelectorAll('input[name=tipo]'))if(['Alquiler','Materia prima','Activo fijo'].includes(box.value))box.closest('label').hidden=true;
+  const combos=document.createElement('label');combos.className='check';combos.title='Combos todavía no está disponible.';
+  combos.innerHTML='<input type="checkbox" disabled data-article-combos>Combos';
+  type.querySelector('.checks')?.append(combos);
+  return true;
+ };
+ if(!tidy()){const timer=setInterval(()=>{if(tidy())clearInterval(timer);},300);setTimeout(()=>clearInterval(timer),30000);}
+}
