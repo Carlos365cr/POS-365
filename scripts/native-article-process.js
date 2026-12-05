@@ -419,3 +419,94 @@ document.addEventListener('pos365:product-changed',async event=>{
   if(!event.repeat)f2Open();
  });
 }
+
+// Mantenimiento de artículos -> Clasificación: Categoría 1-4, Proveedor and Fabricante open their list as before
+// and also accept typed text that filters the options (accents and case ignored, every word must appear).
+// The original <select> stays in the form, hidden, so loading, saving and Consulta locking work unchanged.
+{
+ const comboNames=['categoria1','categoria2','categoria3','categoria4','proveedor','fabricante'];
+ const combos=new Map();
+ const comboStyle=document.createElement('style');
+ comboStyle.textContent='.sql-combo{position:relative;display:block;width:100%;min-width:0}'+
+  '.sql-combo>input{padding-right:30px!important}'+
+  '.sql-combo>button{position:absolute;right:1px;top:1px;bottom:1px;width:28px;border:0;background:transparent;color:inherit;cursor:pointer;padding:0;min-height:0;font-size:12px}'+
+  '.sql-combo>button:disabled{cursor:default;opacity:.5}'+
+  '.sql-combo [role=listbox]{position:absolute;left:0;right:0;top:calc(100% + 2px);z-index:60;max-height:280px;overflow:auto;background:var(--paper,#fff);border:1px solid var(--line,#ccd);border-radius:6px;box-shadow:0 6px 18px #0002}'+
+  '.sql-combo [role=option]{padding:7px 10px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}'+
+  '.sql-combo [role=option][aria-selected=true]{background:#23633f;color:#fff}'+
+  '.sql-combo [data-empty]{padding:7px 10px;color:#6b7280}';
+ root.append(comboStyle);
+ const plain=value=>String(value??'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLocaleLowerCase('es').trim();
+ function enhance(select){
+  const wrap=document.createElement('span');wrap.className='sql-combo';
+  const input=document.createElement('input');input.type='text';input.autocomplete='off';input.spellcheck=false;
+  input.setAttribute('role','combobox');input.setAttribute('aria-expanded','false');input.setAttribute('aria-autocomplete','list');
+  input.placeholder='Escriba para filtrar';
+  const toggle=document.createElement('button');toggle.type='button';toggle.tabIndex=-1;toggle.textContent='▾';toggle.setAttribute('aria-label','Mostrar la lista');
+  const list=document.createElement('div');list.setAttribute('role','listbox');list.hidden=true;
+  wrap.append(input,toggle,list);
+  select.after(wrap);select.hidden=true;select.tabIndex=-1;
+  let shown=[],active=0,typed=false,lastValue=null;
+  const text=()=>select.selectedOptions[0]?.textContent??'';
+  function show(){input.value=text();lastValue=select.value;typed=false;}
+  function close(){list.hidden=true;input.setAttribute('aria-expanded','false');}
+  function paint(){
+   list.replaceChildren();
+   shown.slice(0,400).forEach((option,index)=>{
+    const item=document.createElement('div');item.setAttribute('role','option');item.textContent=option.textContent;item.title=option.textContent;
+    item.setAttribute('aria-selected',String(index===active));
+    item.onmousedown=event=>{event.preventDefault();choose(option);};
+    list.append(item);
+   });
+   if(!shown.length){const empty=document.createElement('div');empty.dataset.empty='';empty.textContent='Sin coincidencias';list.append(empty);}
+   list.children[active]?.scrollIntoView?.({block:'nearest'});
+  }
+  function open(filter){
+   if(select.disabled)return;
+   const words=plain(filter).split(/\s+/).filter(Boolean);
+   shown=[...select.options].filter(option=>!option.disabled&&words.every(word=>plain(option.textContent).includes(word)));
+   active=Math.max(0,filter?0:shown.findIndex(option=>option.value===select.value));
+   list.hidden=false;input.setAttribute('aria-expanded','true');paint();
+  }
+  function choose(option){
+   if(!option)return;
+   const changed=select.value!==option.value;
+   select.value=option.value;show();close();
+   if(changed){select.dispatchEvent(new Event('input',{bubbles:true}));select.dispatchEvent(new Event('change',{bubbles:true}));}
+  }
+  input.addEventListener('focus',()=>{select.dispatchEvent(new Event('focus'));select.dispatchEvent(new Event('mousedown'));setTimeout(()=>{if(document.activeElement===input){input.select();open('');}});});
+  input.addEventListener('input',()=>{typed=true;open(input.value);});
+  input.addEventListener('keydown',event=>{
+   if(event.key==='ArrowDown'||event.key==='ArrowUp'){
+    event.preventDefault();if(list.hidden){open(typed?input.value:'');return;}
+    active=Math.max(0,Math.min(shown.length-1,active+(event.key==='ArrowDown'?1:-1)));paint();
+   }else if(event.key==='Enter'){
+    if(!list.hidden){event.preventDefault();event.stopPropagation();choose(shown[active]);}
+   }else if(event.key==='Escape'){
+    if(!list.hidden){event.preventDefault();event.stopPropagation();show();close();}
+   }else if(event.key==='Tab'){
+    if(!list.hidden&&typed&&shown[active])choose(shown[active]);else{show();close();}
+   }
+  });
+  input.addEventListener('blur',()=>setTimeout(()=>{if(document.activeElement!==input){show();close();}},120));
+  toggle.onmousedown=event=>{event.preventDefault();if(select.disabled)return;if(list.hidden){input.focus();open('');}else close();};
+  const sync=()=>{
+   input.disabled=select.disabled;toggle.disabled=select.disabled;
+   if(document.activeElement!==input&&(select.value!==lastValue||input.value!==text()))show();
+  };
+  new MutationObserver(sync).observe(select,{attributes:true,attributeFilter:['disabled'],childList:true,subtree:true,characterData:true});
+  select.addEventListener('change',()=>{if(document.activeElement!==input)show();});
+  show();sync();
+  combos.set(select,sync);
+ }
+ function enhanceAll(){
+  for(const name of comboNames){
+   const select=form.elements[name];
+   if(select instanceof HTMLSelectElement&&!combos.has(select))enhance(select);
+  }
+ }
+ enhanceAll();
+ form.addEventListener('reset',()=>setTimeout(()=>combos.forEach(sync=>sync())));
+ // Code that sets a value directly (loading an article, category defaults) fires no event: keep the text in step.
+ setInterval(()=>{if(!form.offsetParent)return;enhanceAll();combos.forEach(sync=>sync());},400);
+}
