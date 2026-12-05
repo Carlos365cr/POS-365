@@ -303,6 +303,8 @@ async function saveSqlArticle(event){
   root.querySelector('#art-buscar').value='';
   focusArticleSearch();
   sqlArticleStatus('Artículo '+result.product.code+' guardado correctamente en SQL Server. Puede buscarlo en facturación.');
+  // Opened from Compras (F5 or the barcode Aviso): go back to the same line, linked to this article.
+  window.sqlArticleSavedFromPurchase?.(result.product.id);
  }catch(error){sqlArticleStatus('No se guardó: '+error.message,true);}
  finally{sqlNativeBusy=false;}
 }

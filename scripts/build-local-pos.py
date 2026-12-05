@@ -801,6 +801,33 @@ function sqlBarcodeTakenNotice(input,value,found){
  open.onclick=()=>{close();input.focus({preventScroll:true});window.sqlPurchaseArticleOverride={id:found.sqlId||found.id,code:value};openArticlesFromPurchases();};
  dialog.showModal();back.focus();
 }
+// Artículos saved after it was opened from Compras (F5 or the barcode Aviso): back to Compras at the same line. A line
+// of a new XML article takes the article just saved (it is no longer orange) and the pending new article is dropped;
+// a line of an existing article is refreshed with its saved data.
+window.sqlArticleSavedFromPurchase=async id=>{
+ const context=purchaseArticleReturn;if(!context)return;
+ const row=context.focus?.closest?.('.purchase-table tbody tr');
+ let product=null;
+ try{
+  const r=await fetch('/api/purchases/original/products?ids='+encodeURIComponent(id),{cache:'no-store'});
+  const d=r.ok?await r.json():{items:[]};
+  for(const item of d.items||[])savedTrialProducts.set(item.barcode||item.id,item);
+  product=(d.items||[])[0]||null;
+ }catch{}
+ returnToPurchases();
+ if(!product||!row?.isConnected||row.dataset.xmlIndex===undefined||!currentPurchaseXml)return;
+ const oldKey=currentPurchaseXml.mapping[Number(row.dataset.xmlIndex)];
+ const rows=[...purchasesMain.querySelectorAll('.purchase-table tbody tr')].filter(r=>r.dataset.xmlIndex!==undefined&&currentPurchaseXml.mapping[Number(r.dataset.xmlIndex)]===oldKey);
+ const status=purchasesMain.querySelector('[data-purchase-status]');
+ if(String(oldKey||'').startsWith('xml-')){
+  for(const r of rows)populateXmlPurchaseRow(r,product);
+  xmlPendingArticles=xmlPendingArticles.filter(p=>p.id!==oldKey);
+  if(status)status.textContent='Línea vinculada al artículo '+[product.code,product.name].filter(Boolean).join(' · ')+'.';
+ }else{
+  for(const r of rows)populateXmlPurchaseRow(r);
+ }
+ requestAnimationFrame(()=>{if(context.focus?.isConnected)context.focus.focus({preventScroll:true});});
+};
 // A change goes to the new article (name or units per box) and to every line of the XML that uses it.
 function sqlEditNewArticle(input,label){
  const row=input.closest('tr'),key=row?.dataset.xmlProductId||'',product=key?pendingProduct(key):null;
