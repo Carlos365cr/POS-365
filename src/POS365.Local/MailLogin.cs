@@ -128,6 +128,34 @@ internal static class MailLogin
         }
     }
 
+    // Every folder with received mail. Gmail: "Todos" (each mail of every label once) and Spam. Others (Hotmail…):
+    // the inbox and every other folder, Spam included. Sent, Drafts and Trash are left out: no received invoices there.
+    internal static async Task<List<IMailFolder>> Folders(ImapClient client,CancellationToken ct)
+    {
+        var special=(client.Capabilities&(ImapCapabilities.SpecialUse|ImapCapabilities.XList))!=0;
+        IMailFolder? Special(SpecialFolder kind)
+        {
+            if(!special)return null;
+            try{return client.GetFolder(kind);}
+            catch(Exception ex) when(ex is NotSupportedException or FolderNotFoundException){return null;}
+        }
+        var list=new List<IMailFolder>();
+        if(Special(SpecialFolder.All) is { } all)
+        {
+            list.Add(all);
+            if(Special(SpecialFolder.Junk) is { } junk)list.Add(junk);
+            return list;
+        }
+        list.Add(client.Inbox);
+        if(client.PersonalNamespaces.Count>0)
+            foreach(var f in await client.GetFoldersAsync(client.PersonalNamespaces[0],StatusItems.None,false,ct))
+            {
+                if(f.FullName==client.Inbox.FullName||(f.Attributes&(FolderAttributes.Inbox|FolderAttributes.NoSelect|FolderAttributes.NonExistent|FolderAttributes.Sent|FolderAttributes.Drafts|FolderAttributes.Trash))!=0)continue;
+                list.Add(f);
+            }
+        return list.Take(60).ToList();
+    }
+
     // ---- Connecting a Hotmail account with a code (OAuth 2.0 device authorization). ----
     internal sealed record Pending(string Email,string Receiver,string ClientId,string DeviceCode,DateTime Until,int Interval,DateTime Next);
     internal static readonly ConcurrentDictionary<Guid,Pending> Waiting=new();

@@ -334,13 +334,21 @@ public static class PurchaseInboxApi
                     await client.ConnectAsync(host!,993,SecureSocketOptions.SslOnConnect,ct);
                     await client.AuthenticateAsync(user!,secret!,ct);
                 }
-                var folder=client.Inbox;await folder.OpenAsync(FolderAccess.ReadOnly,ct);
-                var ids=await folder.SearchAsync(SearchQuery.DeliveredAfter(input.From.ToDateTime(TimeOnly.MinValue)).And(SearchQuery.DeliveredBefore(input.To.AddDays(1).ToDateTime(TimeOnly.MinValue))),ct);
+                // Every folder with received mail (MailLogin.Folders), as one list: the offset goes through all of them.
+                var dates=SearchQuery.DeliveredAfter(input.From.ToDateTime(TimeOnly.MinValue)).And(SearchQuery.DeliveredBefore(input.To.AddDays(1).ToDateTime(TimeOnly.MinValue)));
+                var ids=new List<(IMailFolder Folder,MailKit.UniqueId Uid)>();
+                foreach(var f in await MailLogin.Folders(client,ct))
+                {
+                    try{await f.OpenAsync(FolderAccess.ReadOnly,ct);}
+                    catch(Exception ex) when(ex is ImapCommandException or FolderNotFoundException){continue;}
+                    foreach(var u in await f.SearchAsync(dates,ct))ids.Add((f,u));
+                }
                 int inserted=0,duplicate=0,ignored=0,errors=0,processed=0,responses=0;
-                foreach(var uid in ids.Skip(input.Offset).Take(20))
+                foreach(var (folder,uid) in ids.Skip(input.Offset).Take(20))
                 {
                     try
                     {
+                        if(!folder.IsOpen)await folder.OpenAsync(FolderAccess.ReadOnly,ct);
                         var summaries=await folder.FetchAsync(new[]{uid},MessageSummaryItems.Size,ct);
                         if(summaries.Count==0 || summaries[0].Size>15_000_000){errors++;processed++;continue;}
                         var message=await folder.GetMessageAsync(uid,ct);

@@ -104,39 +104,68 @@ internal static class MailSyncApi
             var login=Login(protector,rd,3);if(login is null)readable=false;else (email,password,receiver)=login.Value;
             provider=rd.GetString(6);
         }
+        var done=new Dictionary<string,(long Validity,long Last)>(StringComparer.Ordinal);
+        await using(var read=Cmd(db,"SELECT Folder,UidValidity,LastUid FROM dbo.POS365_MailSyncFolder WHERE AccountId=@id",("@id",id)))
+        await using(var rd=await read.ExecuteReaderAsync(ct))
+            while(await rd.ReadAsync(ct))done[rd.GetString(0)]=(rd.GetInt64(1),rd.GetInt64(2));
         var delay=TimeSpan.FromMinutes(minutes);string notice="";bool complete=false;
         try
         {
             if(!readable)throw new SyncNotice("No se pudo descifrar la cuenta. Quítela y guárdela de nuevo.");
             using var client=await Open(db,protector,new(id,provider,email,password),ct);
-            var inbox=client.Inbox;
-            // If Gmail recreated the folder its UIDs start again.
-            if(validity!=0&&inbox.UidValidity!=0&&validity!=inbox.UidValidity)last=0;
-            validity=inbox.UidValidity;
-            // One day of margin for time zones. "n:*" always returns the last mail even when its UID is lower.
-            SearchQuery query=SearchQuery.Uids(new UniqueIdRange(new UniqueId((uint)Math.Min(last+1,uint.MaxValue)),UniqueId.MaxValue));
-            if(last==0)query=query.And(SearchQuery.DeliveredAfter(since.AddDays(-1).ToDateTime(TimeOnly.MinValue)));
-            var uids=(await inbox.SearchAsync(query,ct)).Where(u=>u.Id>last).OrderBy(u=>u.Id).ToList();
-            var batch=uids.Take(MailsPerRound).ToList();
-            foreach(var uid in batch)
+            // Reads up to "max" new mails of one folder and saves after each one where it went.
+            async Task<(int Taken,bool More)> Scan(IMailFolder folder,long validity,long last,int max)
             {
-                var summaries=await inbox.FetchAsync(new[]{uid},MessageSummaryItems.Size,ct);
-                if(summaries.Count>0&&summaries[0].Size>15_000_000)throw new SyncNotice("Pendiente de revisar, correo "+uid.Id+": pasa de 15 MB.");
-                var message=await inbox.GetMessageAsync(uid,ct);int inserted=0;
-                try
+                // If the server recreated the folder its UIDs start again.
+                if(validity!=0&&folder.UidValidity!=0&&validity!=folder.UidValidity)last=0;
+                validity=folder.UidValidity;
+                // One day of margin for time zones. "n:*" always returns the last mail even when its UID is lower.
+                SearchQuery query=SearchQuery.Uids(new UniqueIdRange(new UniqueId((uint)Math.Min(last+1,uint.MaxValue)),UniqueId.MaxValue));
+                if(last==0)query=query.And(SearchQuery.DeliveredAfter(since.AddDays(-1).ToDateTime(TimeOnly.MinValue)));
+                var uids=(await folder.SearchAsync(query,ct)).Where(u=>u.Id>last).OrderBy(u=>u.Id).ToList();
+                var batch=uids.Take(max).ToList();var where=(folder==client.Inbox?"":folder.Name+", ")+"correo ";
+                foreach(var uid in batch)
                 {
-                    foreach(var bytes in PurchaseInboxApi.XmlParts(message))
-                        if(await PurchaseInboxApi.Store(cs,bytes,receiver,ct) is "inserted" or "response")inserted++;
+                    var summaries=await folder.FetchAsync(new[]{uid},MessageSummaryItems.Size,ct);
+                    if(summaries.Count>0&&summaries[0].Size>15_000_000)throw new SyncNotice("Pendiente de revisar, "+where+uid.Id+": pasa de 15 MB.");
+                    var message=await folder.GetMessageAsync(uid,ct);int inserted=0;
+                    try
+                    {
+                        foreach(var bytes in PurchaseInboxApi.XmlParts(message))
+                            if(await PurchaseInboxApi.Store(cs,bytes,receiver,ct) is "inserted" or "response")inserted++;
+                    }
+                    catch(Exception ex) when(ex is FormatException or XmlException or InvalidDataException or OverflowException)
+                    {throw new SyncNotice("Pendiente de revisar, "+where+uid.Id+": "+(ex is FormatException?ex.Message:"XML o ZIP dañado."));}
+                    await using var save=Cmd(db,"""
+                        UPDATE dbo.POS365_MailSyncProgress SET RoundCount=RoundCount+@inserted WHERE AccountId=@id AND Lease=@lease;
+                        IF @@ROWCOUNT=1
+                        BEGIN
+                         UPDATE dbo.POS365_MailSyncFolder SET UidValidity=@validity,LastUid=@uid WHERE AccountId=@id AND Folder=@folder;
+                         IF @@ROWCOUNT=0 INSERT dbo.POS365_MailSyncFolder(AccountId,Folder,UidValidity,LastUid) VALUES(@id,@folder,@validity,@uid);
+                         SELECT 1;
+                        END
+                        ELSE SELECT 0;
+                        """,("@validity",validity),("@uid",(long)uid.Id),("@inserted",inserted),("@id",id),("@lease",lease),("@folder",folder.FullName));
+                    if(Convert.ToInt32(await save.ExecuteScalarAsync(ct))!=1)throw new SyncNotice("La programación cambió.");
+                    last=uid.Id;
                 }
-                catch(Exception ex) when(ex is FormatException or XmlException or InvalidDataException or OverflowException)
-                {throw new SyncNotice("Pendiente de revisar, correo "+uid.Id+": "+(ex is FormatException?ex.Message:"XML o ZIP dañado."));}
-                await using var save=Cmd(db,"UPDATE dbo.POS365_MailSyncProgress SET UidValidity=@validity,LastUid=@uid,RoundCount=RoundCount+@inserted WHERE AccountId=@id AND Lease=@lease",
-                    ("@validity",validity),("@uid",(long)uid.Id),("@inserted",inserted),("@id",id),("@lease",lease));
-                if(await save.ExecuteNonQueryAsync(ct)!=1)throw new SyncNotice("La programación cambió.");
-                last=uid.Id;
+                return (batch.Count,uids.Count>batch.Count);
+            }
+            // Every folder with received mail, one after another, sharing the five mails of the round. Only the XML
+            // attachments of each mail are kept (Spam too).
+            int taken=0;bool more=false;
+            foreach(var folder in await MailLogin.Folders(client,ct))
+            {
+                if(folder.FullName.Length>400)continue;
+                if(taken>=MailsPerRound){more=true;break;}
+                try{if(!folder.IsOpen)await folder.OpenAsync(FolderAccess.ReadOnly,ct);}
+                catch(Exception ex) when(ex is ImapCommandException or FolderNotFoundException){continue;}
+                var (v,l)=done.TryGetValue(folder.FullName,out var known)?known:folder==client.Inbox?(validity,last):(0L,0L);
+                var (count,left)=await Scan(folder,v,l,MailsPerRound-taken);
+                taken+=count;more|=left;
             }
             await client.DisconnectAsync(true,ct);
-            if(uids.Count>batch.Count)delay=TimeSpan.FromMinutes(1);else complete=true;
+            if(more)delay=TimeSpan.FromMinutes(1);else complete=true;
         }
         catch(OperationCanceledException) when(ct.IsCancellationRequested){throw;}
         catch(SyncNotice ex){delay=TimeSpan.FromMinutes(1);notice=ex.Message;}
