@@ -643,7 +643,10 @@ function renderSql(){
  const purchase=window.document.createElement('button');purchase.type='button';purchase.textContent='Ingresar compras';purchase.disabled=d.type!=='FacturaElectronica'||d.status!=='Pending';purchase.onclick=async()=>{
  purchase.disabled=true;
  try{
- await spLoad(d);
+ // Same as Compras → XML…: the 1.97 purchase screen opens with this XML loaded (supplier, articles and amounts).
+ const raw=await api('/api/purchases/inbox/'+encodeURIComponent(d.key)+'/xml');
+ const bytes=new TextEncoder().encode(raw.xml);
+ await openInboxDocumentInPurchases({type:d.type,originalXml:{filename:d.key+'.xml',byteLength:bytes.byteLength,base64:encodeXmlBytes(bytes)}});
  }catch(e){status.textContent=e.message;}finally{purchase.disabled=false;}
  };td.append(purchase);tr.append(td);
  // Schema 46: answer of Hacienda (its detail on hover) and the receiver with name and cédula.
