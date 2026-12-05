@@ -571,6 +571,10 @@ public static class CatalogApi
         if(supplier=="Sin asignar")supplier="";
         if(supplierCode.Length>0&&supplier.Length==0)
             throw new ArgumentException("Seleccioná un proveedor porque ingresaste un Código proveedor.");
+        // The Código proveedor is not repeated as an extra code of the same article (the catalog import copied it
+        // there); it stays only when it is also the Código interno or the Código de barras.
+        if(supplierCode.Length>0)
+            p=p with {Codes=p.Codes.Where(c=>c==p.Code||c==p.Barcode||!string.Equals(c.Trim(),supplierCode,StringComparison.OrdinalIgnoreCase)).ToArray()};
         var (weight,weightUnit)=WeightFromForm(GeneralValue("volumen"),GeneralValue("unidadVolumen"));
         if(supplierCode.Length>0)
         {

@@ -97,8 +97,10 @@ function sqlArticlePayload(){
  if(form.elements.referencia.value.trim()&&(!form.elements.proveedor.value||
       form.elements.proveedor.value==='Sin asignar'))
    throw Error('Seleccioná un proveedor porque ingresaste un Código proveedor.');
+ // The Código proveedor is not saved again as a Código de barras adicional of the same article.
+ const supplierCode=form.elements.referencia.value.trim();
  const codes=[code,barcode,form.elements.sku?.value.trim(),
-    ...sqlOriginalExtraCodes()].filter(Boolean);
+    ...sqlOriginalExtraCodes().filter(value=>!supplierCode||value.trim()!==supplierCode)].filter(Boolean);
  const prices=sqlOriginalPriceRows();
  const product={id,code,barcode,name,cabys,
    includesVAT:priceForm.elements.incluyeIVA.checked,
@@ -115,9 +117,9 @@ function sqlArticlePayload(){
 // Proveedor list: the original fills it from Contactos (not in SQL yet), so the SQL suppliers
 // registered by Compras are added as options with the same value (SupplierId).
 let sqlSuppliers=[];
-function sqlFillSuppliers(){
+function sqlFillSuppliers(preferred){
  const select=form.elements.proveedor;if(!select)return;
- const current=select.value;
+ const current=preferred||select.value;
  for(const s of sqlSuppliers){
   // Only the supplier's name is shown; its internal key stays as the option value.
   const text=s.name||s.id;
@@ -132,15 +134,16 @@ async function sqlLoadSuppliers(){
  try{const data=await sqlArticleRequest(sqlCatalogUrl+'suppliers');sqlSuppliers=data.items||[];sqlFillSuppliers();}
  catch(error){console.warn('Proveedores SQL',error);}
 }
-form.elements.proveedor?.addEventListener('focus',sqlFillSuppliers);
-form.elements.proveedor?.addEventListener('mousedown',sqlFillSuppliers);
+form.elements.proveedor?.addEventListener('focus',()=>sqlFillSuppliers());
+form.elements.proveedor?.addEventListener('mousedown',()=>sqlFillSuppliers());
 sqlLoadSuppliers();
 // Every code of the article in SQL (POS365_ProductIdentifier) that is not already in Código interno,
 // Código de barras, SKU or a code box goes into the next empty "Código de barras adicional" box
 // (adding boxes when needed), so the article shows all its codes and keeps them when saved.
 function sqlShowExtraCodes(codes){
  const boxes=()=>Array.from(root.querySelectorAll('#art-codigos input'));
- const shown=new Set([form.elements.codigo.value,form.elements.barras.value,form.elements.sku?.value,
+ // The Código proveedor already has its own box: it is not shown again as an additional barcode.
+ const shown=new Set([form.elements.codigo.value,form.elements.barras.value,form.elements.sku?.value,form.elements.referencia?.value,
    ...boxes().map(input=>input.value)].map(value=>String(value??'').trim()).filter(Boolean));
  for(const raw of codes){
   const code=String(raw??'').trim();
@@ -172,7 +175,8 @@ async function sqlArticleLoad(id){
  loadTrialProduct(oldStyle);
  sqlShowExtraCodes(p.codes||[]);
  applyCategoryDefaults(Object.fromEntries((data.general||[]).filter(f=>sqlCategoryNames.includes(f[0])).map(f=>[f[0],f[1]])));
- sqlFillSuppliers();
+ // The saved Proveedor may not be an option yet when the article is drawn (it shows "Sin asignar"): select it again.
+ sqlFillSuppliers(String((data.general||[]).find(f=>f[0]==='proveedor')?.[1]||'').trim());
  sqlNativeCurrent=data;
  if(priceForm.elements.sqlTaxRate)
    priceForm.elements.sqlTaxRate.value=t.rate??'';
