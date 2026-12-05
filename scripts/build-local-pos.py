@@ -740,7 +740,9 @@ replace("articleMenu.click();\nupdateArticleReturnButtons();\n}\nfunction update
  """articleMenu.click();
 updateArticleReturnButtons();
 const sqlRow=focus?.closest?.('.purchase-table tbody tr');
-if(sqlRow&&window.sqlArticleOpenFromPurchase){
+const sqlOverride=window.sqlPurchaseArticleOverride;window.sqlPurchaseArticleOverride=null;
+if(sqlOverride&&window.sqlArticleOpenFromPurchase)setTimeout(()=>window.sqlArticleOpenFromPurchase(sqlOverride));
+else if(sqlRow&&window.sqlArticleOpenFromPurchase){
  const code=sqlRow.querySelector('[aria-label="Código"]')?.value.trim()||'';
  const key=sqlRow.dataset.articleKey||sqlRow.dataset.xmlProductId||sqlRow.dataset.productBarcode||'';
  const product=key?findArticleByKey(key):null;
@@ -783,6 +785,22 @@ function sqlMarkPurchaseItem(row,product){
   if(editable&&!input.dataset.sqlNewEdit){input.dataset.sqlNewEdit='1';input.addEventListener('change',()=>sqlEditNewArticle(input,label));}
  }
 }
+// Aviso when the typed barcode belongs to an existing article: Regresar keeps the line as it was; the other button
+// opens that article in Mantenimiento de artículos (Modificación, as F5 does) so the XML or supplier code can be added.
+function sqlBarcodeTakenNotice(input,value,found){
+ const dialog=document.createElement('dialog');dialog.className='cabys-dialog';dialog.setAttribute('aria-labelledby','sql-barcode-title');
+ const title=document.createElement('h3');title.id='sql-barcode-title';title.textContent='Aviso';
+ const text=document.createElement('p');text.textContent='Ya existe un producto con este código de barras ('+value+'): '+[found.code,found.name].filter(Boolean).join(' · ')+'.';
+ const actions=document.createElement('div');actions.style.cssText='display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap';
+ const back=document.createElement('button');back.type='button';back.textContent='Regresar';
+ const open=document.createElement('button');open.type='button';open.className='primary';open.textContent='Ir a Mantenimiento de artículo';
+ actions.append(back,open);dialog.append(title,text,actions);purchasesMain.append(dialog);
+ const close=()=>{dialog.close();dialog.remove();};
+ back.onclick=()=>{close();input.focus();input.select();};
+ dialog.addEventListener('cancel',event=>{event.preventDefault();back.onclick();});
+ open.onclick=()=>{close();input.focus({preventScroll:true});window.sqlPurchaseArticleOverride={id:found.sqlId||found.id,code:value};openArticlesFromPurchases();};
+ dialog.showModal();back.focus();
+}
 // A change goes to the new article (name or units per box) and to every line of the XML that uses it.
 function sqlEditNewArticle(input,label){
  const row=input.closest('tr'),key=row?.dataset.xmlProductId||'',product=key?pendingProduct(key):null;
@@ -794,8 +812,17 @@ function sqlEditNewArticle(input,label){
   const value=input.value.trim().slice(0,100);
   const other=xmlPendingArticles.find(p=>p!==product&&value&&String(p.barcode||'')===value);
   if(other){input.value=product.barcode||'';if(status)status.textContent='El código de barras '+value+' ya está en el artículo nuevo '+other.name+'.';return;}
-  product.barcode=value;set('barras',value);
-  for(const r of rows)r.querySelector('[aria-label="Código de barras"]').value=value;
+  const apply=()=>{product.barcode=value;set('barras',value);for(const r of rows)r.querySelector('[aria-label="Código de barras"]').value=value;};
+  if(!value){apply();return;}
+  // An article already in SQL with this code: the barcode is not taken and the Aviso offers to open that article.
+  input.readOnly=true;
+  fetch('/api/purchases/original/products?code='+encodeURIComponent(value),{cache:'no-store'}).then(r=>r.ok?r.json():Promise.reject(Error('HTTP '+r.status))).then(data=>{
+   const found=(data.items||[]).find(p=>[p.code,p.barcode,...(Array.isArray(p.codes)?p.codes:[])].some(c=>String(c||'').trim()===value));
+   if(!found){apply();return;}
+   input.value=product.barcode||'';
+   sqlBarcodeTakenNotice(input,value,found);
+  }).catch(error=>{apply();if(status)status.textContent='No se pudo revisar el código de barras ('+error.message+'). Se revisará al Procesar.';})
+  .finally(()=>{input.readOnly=false;});
   return;
  }
  if(label==='Nombre'){
