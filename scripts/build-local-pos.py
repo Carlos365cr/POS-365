@@ -839,6 +839,11 @@ replace("input.dataset.purchaseExcelFile='';purchasesMain.append(input);",
  "input.dataset.purchaseExcelFile='';purchasesMain.append(input);"
  "const template=document.createElement('button');template.type='button';template.textContent='Plantilla';template.dataset.purchaseExcelTemplate='';template.setAttribute('data-tooltip','Descargar la plantilla de Excel para cargar una compra');button.after(template);"
  "template.onclick=()=>{const link=document.createElement('a');link.href='/plantillas/Plantilla-compras-POS365.xlsx';link.download='Plantilla compras POS365.xlsx';document.body.append(link);link.click();link.remove();purchasesMain.querySelector('[data-purchase-status]').textContent='Plantilla descargada: Plantilla compras POS365.xlsx. Búsquela en la carpeta de Descargas.';};")
+# Downloads: the page keeps a link handler from its original widget host that swallows every <a href> click when
+# there is no host (IIS), so a.click() downloads (Plantilla, Exportar Excel, Descargar XML…) never reached the browser.
+# A link with download is left to the browser.
+replace('    const href = link?.getAttribute("href");\n    if (href == null) {\n      return;\n    }\n',
+ '    const href = link?.getAttribute("href");\n    if (href == null || link.hasAttribute("download")) {\n      return;\n    }\n')
 # Ítem column of Compras: light orange fill when the line's article is new; existing articles keep the normal look.
 # !important: the general rule '#articulos-cedi input[readonly]' (gray background) would win otherwise.
 # Every cell of the table that cannot be edited gets a very soft green; editable ones stay plain (style added with the first row).
