@@ -379,7 +379,9 @@ for(const [button,type] of [[scannerSwitch,'scanner'],[scaleSwitch,'scale']]){
   '<div style="max-height:min(560px,62vh);overflow:auto;margin-top:8px"><table data-f2-table style="width:100%"><thead><tr><th>Código de barras</th><th>Código proveedor</th><th data-f2-supplier hidden>Proveedor</th><th>Nombre</th><th style="text-align:right">Precio 1</th><th style="text-align:right">Costo con IVA</th><th>Acción</th></tr></thead><tbody></tbody></table></div>'+
   '<footer style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:8px"><small data-f2-page aria-live="polite"></small><div class="actions"><button type="button" data-f2-history aria-keyshortcuts="F6">F6 · Historial de movimientos</button><button type="button" data-f2-prev>Anterior</button><button type="button" data-f2-next>Siguiente</button></div></footer>';
  const f2Style=document.createElement('style');
- f2Style.textContent='[aria-labelledby="sql-f2-title"] tbody tr{cursor:pointer}[aria-labelledby="sql-f2-title"] tbody tr[data-selected="true"]{background:var(--soft,#e8f1ec);outline:2px solid #23633f;outline-offset:-2px}[aria-labelledby="sql-f2-title"] td{padding:6px 8px}';
+ f2Style.textContent='[aria-labelledby="sql-f2-title"] tbody tr{cursor:pointer}[aria-labelledby="sql-f2-title"] tbody tr[data-selected="true"]{background:var(--soft,#e8f1ec);outline:2px solid #23633f;outline-offset:-2px}[aria-labelledby="sql-f2-title"] td{padding:6px 8px}'+
+  // The column titles stay in view while the list scrolls.
+  '[aria-labelledby="sql-f2-title"] thead th{position:sticky;top:0;z-index:2;background:light-dark(#f1f4f0,#26332b);box-shadow:inset 0 -1px light-dark(#d5ddd6,#4d6655)}';
  root.append(f2Style,f2);
  const f2Query=f2.querySelector('[data-f2-query]'),f2Body=f2.querySelector('tbody'),f2Page=f2.querySelector('[data-f2-page]');
  const f2Prev=f2.querySelector('[data-f2-prev]'),f2Next=f2.querySelector('[data-f2-next]');
