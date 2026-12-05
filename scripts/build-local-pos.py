@@ -1262,6 +1262,11 @@ sqlAddForm.onsubmit=async e=>{
  finally{save.disabled=false;}
 };
 sqlWarehouseBar.append(sqlAddWarehouse,sqlAddForm);warehouseScroll.before(sqlWarehouseBar);
+// The rule for removing a warehouse, written on the screen (the server enforces it).
+const sqlWarehouseRule=document.createElement('p');sqlWarehouseRule.dataset.warehouseRule='';
+sqlWarehouseRule.style.cssText='margin:4px 0 10px;padding:8px 10px;border:1px solid var(--line,#d9dee3);border-radius:6px;background:var(--soft,#f6f7f5);font-size:.92em;line-height:1.4';
+sqlWarehouseRule.innerHTML='<strong>Eliminar una bodega:</strong> solo se permite si todos los artículos tienen existencia 0 en ella. Si algún artículo tiene existencia mayor o menor que 0, no se puede eliminar. La bodega eliminada no se borra: queda registrada en SQL para el historial, pero ya no se ve en el sistema y su ID no se vuelve a usar. La bodega principal (BOG01) y la bodega de facturación POS no se pueden eliminar.';
+sqlWarehouseBar.after(sqlWarehouseRule);
 function sqlWarehouseApply(items){
  for(const item of items||[]){let w=warehouseDirectory.find(w=>w.id===item.id);if(!w){w={id:item.id,key:item.key,defaultName:item.defaultName||item.name};warehouseDirectory.push(w);}if(w){w.name=item.name;w.deleted=!!item.deleted;w.active=item.active&&!item.deleted;w.revision=item.revision;w.code=item.code||'';}}
  refreshWarehouseLabels();renderWarehouseDirectory();sqlPosWarehouseShow();
