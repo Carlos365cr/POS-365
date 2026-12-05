@@ -396,3 +396,86 @@ document.addEventListener('pos365:product-changed',async event=>{
  observeNativeSearch.observe(root,{childList:true,subtree:true,attributes:true,attributeFilter:['style','class','open']});
  root.addEventListener('click',()=>setTimeout(attachNativeArticleDialog,0),true);
 }
+
+// Mantenimiento de artículos -> F2 in Buscar artículo (Consulta, Modificación or Exclusión): a medium
+// window that searches SQL by name or any code, 20 articles per page with Anterior/Siguiente.
+{
+ const f2=document.createElement('dialog');
+ f2.className='cabys-dialog';f2.setAttribute('aria-labelledby','sql-f2-title');
+ f2.style.cssText='width:min(920px,94vw);max-width:94vw';
+ f2.innerHTML='<header><h3 id="sql-f2-title">Buscar artículo · F2</h3><button type="button" data-close>Cerrar</button></header>'+
+  '<label>Nombre, código interno, código proveedor o código de barras<input type="search" data-f2-query autocomplete="off"></label>'+
+  '<div style="max-height:min(560px,62vh);overflow:auto;margin-top:8px"><table data-f2-table style="width:100%"><thead><tr><th>Código de barras</th><th>Código proveedor</th><th>Nombre</th><th style="text-align:right">Precio 1</th><th style="text-align:right">Costo con IVA</th></tr></thead><tbody></tbody></table></div>'+
+  '<footer style="display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:8px"><small data-f2-page aria-live="polite"></small><div class="actions"><button type="button" data-f2-prev>Anterior</button><button type="button" data-f2-next>Siguiente</button></div></footer>';
+ const f2Style=document.createElement('style');
+ f2Style.textContent='[aria-labelledby="sql-f2-title"] tbody tr{cursor:pointer}[aria-labelledby="sql-f2-title"] tbody tr[data-selected="true"]{background:var(--soft,#e8f1ec);outline:2px solid #23633f;outline-offset:-2px}[aria-labelledby="sql-f2-title"] td{padding:6px 8px}';
+ root.append(f2Style,f2);
+ const f2Query=f2.querySelector('[data-f2-query]'),f2Body=f2.querySelector('tbody'),f2Page=f2.querySelector('[data-f2-page]');
+ const f2Prev=f2.querySelector('[data-f2-prev]'),f2Next=f2.querySelector('[data-f2-next]');
+ let f2Items=[],f2Index=0,f2PageNumber=1,f2Total=0,f2Generation=0,f2Timer=null,f2Loading=false;
+ const f2Pages=()=>Math.max(1,Math.ceil(f2Total/20));
+ const f2Money=(amount,currency)=>amount==null||!Number.isFinite(Number(amount))?'—':
+  (/d[oó]lar|usd/i.test(currency||'')?'$':'₡')+Number(amount).toLocaleString('es-CR',{minimumFractionDigits:2,maximumFractionDigits:2});
+ function f2TaxedCost(item){
+  let basis='reposicion';try{if(costBasis?.value==='promedio')basis='promedio';}catch{}
+  const raw=item.costs?.[basis];if(raw==null||String(raw).trim()==='')return null;
+  const cost=Number(raw);if(!Number.isFinite(cost))return null;
+  let tax=null;try{tax=cabysCatalog?.get(item.cabys)?.[2];}catch{}
+  const rate=tax==='Exento'?0:typeof tax==='number'?tax:null;
+  return rate===null?null:cost*(1+rate);
+ }
+ function f2Render(){
+  f2Body.replaceChildren();
+  f2Items.forEach((item,index)=>{
+   const row=f2Body.insertRow();row.dataset.selected=String(index===f2Index);
+   for(const [value,right] of [[item.barcode||'—'],[item.supplierCode||'—'],[item.name],[f2Money(item.price,item.currency),true],[f2Money(f2TaxedCost(item),'Colón'),true]]){
+    const cell=row.insertCell();cell.textContent=value;if(right){cell.style.textAlign='right';cell.style.whiteSpace='nowrap';}
+   }
+   row.onclick=()=>{f2Index=index;f2Choose();};
+  });
+  if(!f2Items.length){const cell=f2Body.insertRow().insertCell();cell.colSpan=5;cell.textContent=f2Loading?'Buscando…':'No hay artículos con ese nombre o código.';}
+  f2Page.textContent=f2Total?f2Total+(f2Total===1?' artículo':' artículos')+' · Página '+f2PageNumber+' de '+f2Pages():'';
+  f2Prev.disabled=f2Loading||f2PageNumber<=1;f2Next.disabled=f2Loading||f2PageNumber>=f2Pages();
+  f2Body.querySelector('tr[data-selected="true"]')?.scrollIntoView({block:'nearest'});
+ }
+ async function f2Search(page=1){
+  const generation=++f2Generation;f2Loading=true;f2Render();
+  try{
+   const result=await sqlArticleRequest(sqlCatalogUrl+'products/lookup?'+new URLSearchParams({q:f2Query.value.trim(),page:String(page)}));
+   if(generation!==f2Generation)return;
+   f2Items=result.items||[];f2Total=result.total||0;f2PageNumber=page;f2Index=0;
+  }catch(error){if(generation!==f2Generation)return;f2Items=[];f2Total=0;f2Page.textContent='Error SQL: '+error.message;}
+  finally{if(generation===f2Generation){f2Loading=false;f2Render();}}
+ }
+ async function f2Choose(){
+  const item=f2Items[f2Index];if(!item||sqlNativeBusy)return;
+  const mode=getArticleOperation();f2.close();
+  sqlNativeBusy=true;
+  try{await sqlArticleLoad(item.id);if(mode!=='modificacion')setArticleOperation(mode);root.querySelector('#art-buscar').value=item.barcode||item.code;}
+  catch(error){sqlArticleStatus(error.message,true);}
+  finally{sqlNativeBusy=false;}
+ }
+ function f2Open(){
+  f2Query.value=root.querySelector('#art-buscar').value.trim();
+  if(!f2.open)f2.showModal();
+  f2Query.focus();f2Query.select();f2Search(1);
+ }
+ f2Query.addEventListener('input',()=>{clearTimeout(f2Timer);f2Timer=setTimeout(()=>f2Search(1),250);});
+ f2.addEventListener('keydown',event=>{
+  if(event.key==='ArrowDown'||event.key==='ArrowUp'){event.preventDefault();if(!f2Items.length)return;f2Index=Math.max(0,Math.min(f2Items.length-1,f2Index+(event.key==='ArrowDown'?1:-1)));f2Render();}
+  else if(event.key==='Enter'&&!event.isComposing&&event.target.tagName!=='BUTTON'){event.preventDefault();event.stopPropagation();clearTimeout(f2Timer);if(f2Loading)return;f2Choose();}
+  else if(event.key==='PageDown'){event.preventDefault();if(!f2Next.disabled)f2Search(f2PageNumber+1);}
+  else if(event.key==='PageUp'){event.preventDefault();if(!f2Prev.disabled)f2Search(f2PageNumber-1);}
+  else if(['F5','F6','F8'].includes(event.key)){event.stopPropagation();}
+ });
+ f2Prev.onclick=()=>{if(f2PageNumber>1)f2Search(f2PageNumber-1);};
+ f2Next.onclick=()=>{if(f2PageNumber<f2Pages())f2Search(f2PageNumber+1);};
+ f2.querySelector('[data-close]').onclick=()=>f2.close();
+ f2.addEventListener('close',()=>{clearTimeout(f2Timer);f2Generation++;setTimeout(focusArticleCode);});
+ root.querySelector('#art-buscar').addEventListener('keydown',event=>{
+  if(event.key!=='F2'||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey)return;
+  if(getArticleOperation()==='inclusion')return;
+  event.preventDefault();event.stopImmediatePropagation();
+  if(!event.repeat)f2Open();
+ });
+}
