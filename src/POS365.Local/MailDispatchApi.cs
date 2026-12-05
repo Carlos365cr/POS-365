@@ -26,8 +26,8 @@ internal static partial class MailDispatchApi
         "purchase"=>"purchase","cash-out"=>"cashout","cxc-receipt"=>"cxc","cxp-payment"=>"cxp",DailyClosing=>"closing",
         _ when kind.StartsWith("note-",StringComparison.Ordinal)=>"notes",_=>null};
     [GeneratedRegex(@"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$",RegexOptions.IgnoreCase)] private static partial Regex Address();
-    const string Unconfirmed="Se cortó la conexión cuando Gmail recibía el correo. Revise Enviados en Gmail antes de usar Reintentar.";
-    const string Offline="Sin conexión a internet o Gmail no responde. Se reintentará solo.";
+    const string Unconfirmed="Se cortó la conexión cuando el correo (Gmail o Hotmail) recibía el mensaje. Revise Enviados en la cuenta antes de usar Reintentar.";
+    const string Offline="Sin conexión a internet o el correo (Gmail o Hotmail) no responde. Se reintentará solo.";
 
     enum Outcome{Transient,Auth,Rejected,Uncertain}
     sealed class SendFailure(Outcome outcome,string message):Exception(message){public Outcome Outcome{get;}=outcome;}
@@ -131,12 +131,13 @@ internal static partial class MailDispatchApi
     }
 
     // Gmail over TLS with the app password; each problem says whether trying again later can help.
-    static async Task Send(string email,string password,List<string> to,string subject,string text,(string Name,byte[] Bytes)? pdf,string messageId,CancellationToken ct)
+    static async Task Send(SqlConnection db,IDataProtector protector,MailLogin.MailBox box,List<string> to,string subject,string text,(string Name,byte[] Bytes)? pdf,string messageId,CancellationToken ct)
     {
         var message=new MimeMessage();
-        message.From.Add(MailboxAddress.Parse(email));
+        message.From.Add(MailboxAddress.Parse(box.Email));
         foreach(var address in to)message.To.Add(MailboxAddress.Parse(address));
         message.Subject=subject;message.MessageId=messageId;
+        var n=MailLogin.Name(box.Provider);
         var body=new BodyBuilder{TextBody=text};
         if(pdf is { } file)body.Attachments.Add(file.Name,file.Bytes,new ContentType("application","pdf"));
         message.Body=body.ToMessageBody();
@@ -144,18 +145,17 @@ internal static partial class MailDispatchApi
         var submitted=false;
         try
         {
-            await smtp.ConnectAsync("smtp.gmail.com",465,SecureSocketOptions.SslOnConnect,ct);
-            await smtp.AuthenticateAsync(email,password,ct);
+            await MailLogin.Smtp(smtp,db,protector,box,ct);
             submitted=true;
             await smtp.SendAsync(message,ct);
             try{await smtp.DisconnectAsync(true,ct);}catch(Exception ex) when(ex is not OperationCanceledException){}
         }
-        catch(AuthenticationException){throw new SendFailure(Outcome.Auth,"Gmail rechazó la contraseña de aplicación. Revise la cuenta en Cargas XML → Cuentas.");}
+        catch(AuthenticationException ex){throw new SendFailure(Outcome.Auth,ex is MailLogin.LoginRejected?ex.Message:MailLogin.Rejected(box.Provider));}
         catch(SmtpCommandException ex)
         {
-            if(ex.ErrorCode==SmtpErrorCode.RecipientNotAccepted||(int)ex.StatusCode is 550 or 553)throw new SendFailure(Outcome.Rejected,"Gmail rechazó una dirección de destino. Revise los correos.");
-            if((int)ex.StatusCode is >= 400 and < 500)throw new SendFailure(Outcome.Transient,"Gmail pidió esperar antes de seguir enviando. Se reintentará solo.");
-            throw new SendFailure(Outcome.Rejected,"Gmail rechazó el envío. Revise la cuenta y use Reintentar.");
+            if(ex.ErrorCode==SmtpErrorCode.RecipientNotAccepted||(int)ex.StatusCode is 550 or 553)throw new SendFailure(Outcome.Rejected,n+" rechazó una dirección de destino. Revise los correos.");
+            if((int)ex.StatusCode is >= 400 and < 500)throw new SendFailure(Outcome.Transient,n+" pidió esperar antes de seguir enviando. Se reintentará solo.");
+            throw new SendFailure(Outcome.Rejected,n+" rechazó el envío. Revise la cuenta y use Reintentar.");
         }
         catch(OperationCanceledException){throw new SendFailure(submitted?Outcome.Uncertain:Outcome.Transient,submitted?Unconfirmed:Offline);}
         catch(Exception ex) when(ex is not SendFailure)
@@ -163,14 +163,16 @@ internal static partial class MailDispatchApi
             throw new SendFailure(submitted?Outcome.Uncertain:Outcome.Transient,submitted?Unconfirmed:Offline);
         }
     }
-    static async Task<(string Email,string Password)?> Account(SqlConnection db,IDataProtector protector,Guid? id,CancellationToken ct)
+    static async Task<MailLogin.MailBox?> Account(SqlConnection db,IDataProtector protector,Guid? id,CancellationToken ct)
     {
-        if(id is null){problem="Seleccione la cuenta Gmail que envía.";return null;}
-        await using var read=Cmd(db,null,"SELECT Email,ProtectedPassword FROM dbo.POS365_MailAccount WHERE AccountId=@id",("@id",id));
-        await using var rd=await read.ExecuteReaderAsync(ct);
-        if(!await rd.ReadAsync(ct)){problem="La cuenta Gmail ya no existe en Cargas XML → Cuentas.";return null;}
-        try{return (rd.GetString(0),protector.Unprotect(rd.GetString(1)));}
-        catch(CryptographicException){problem="No se pudo leer la clave de la cuenta Gmail. Quítela y guárdela de nuevo en Cargas XML → Cuentas.";return null;}
+        if(id is null){problem="Seleccione la cuenta de correo que envía.";return null;}
+        try
+        {
+            var box=await MailLogin.Read(db,protector,id.Value,ct);
+            if(box is null)problem="La cuenta de correo ya no existe en Cargas XML → Cuentas.";
+            return box;
+        }
+        catch(CryptographicException){problem="No se pudo leer la clave de la cuenta de correo. Quítela y guárdela de nuevo en Cargas XML → Cuentas.";return null;}
     }
     static TimeSpan Backoff(int attempts)=>TimeSpan.FromMinutes(attempts switch{<=1=>1,2=>5,3=>15,_=>30});
 
@@ -335,7 +337,7 @@ internal static partial class MailDispatchApi
             var text="Adjuntamos "+doc.Title.ToLowerInvariant()+" "+doc.Number+".\n\n"+string.Join("\n",doc.Lines.Where(l=>l.Length>0).Take(12))+"\n\nEnviado automáticamente por POS 365 (Administración → Envío por correo).";
             try
             {
-                await Send(account.Value.Email,account.Value.Password,to,subject,text,(doc.Filename,pdf),"pos365-mail-"+id+"-"+attempts+"@pos365.document",stop);
+                await Send(db,protector,account,to,subject,text,(doc.Filename,pdf),"pos365-mail-"+id+"-"+attempts+"@pos365.document",stop);
                 await Finish("sent",null,subject:subject,to:to);problem=null;
             }
             catch(SendFailure ex)
@@ -406,7 +408,7 @@ internal static partial class MailDispatchApi
                 if(account is not null)
                     await using(var exists=Cmd(db,null,"SELECT COUNT(*) FROM dbo.POS365_MailAccount WHERE AccountId=@id",("@id",account)))
                         if(Convert.ToInt32(await exists.ExecuteScalarAsync(ct))==0)account=null;
-                if(enabled&&account is null)return Results.BadRequest(new{error="Para activar el envío, primero guarde una cuenta Gmail con su clave de aplicación en Cargas XML → Cuentas y selecciónela aquí."});
+                if(enabled&&account is null)return Results.BadRequest(new{error="Para activar el envío, primero guarde una cuenta de correo (Gmail o Hotmail) en Cargas XML → Cuentas y selecciónela aquí."});
                 if(enabled&&!recipients.Any(r=>r.Active&&r.Types.Count>0))return Results.BadRequest(new{error="Para activar el envío, deje al menos un correo activo con un tipo de envío marcado."});
                 await using(var save=Cmd(db,null,"""
                     UPDATE dbo.POS365_MailDispatchSetting SET Enabled=@enabled,AccountId=@account,Recipients=@recipients,Version=Version+1,UpdatedAt=SYSUTCDATETIME(),UpdatedBy=@user
@@ -433,13 +435,13 @@ internal static partial class MailDispatchApi
                 var to=s.Recipients.Where(r=>r.Active).Select(r=>r.Email).ToList();
                 if(to.Count==0)return Results.BadRequest(new{error="Guarde al menos un correo activo antes de enviar la prueba."});
                 var account=await Account(db,protector,s.AccountId,ct);
-                if(account is null)return Results.BadRequest(new{error=problem??"Seleccione la cuenta Gmail que envía."});
+                if(account is null)return Results.BadRequest(new{error=problem??"Seleccione la cuenta de correo que envía."});
                 try
                 {
                     using var limit=CancellationTokenSource.CreateLinkedTokenSource(ct);limit.CancelAfter(TimeSpan.FromSeconds(45));
-                    await Send(account.Value.Email,account.Value.Password,to,"Prueba de Envío por correo · POS 365",
+                    await Send(db,protector,account,to,"Prueba de Envío por correo · POS 365",
                         "Este es un correo de prueba de POS 365 (Administración → Envío por correo).\nSi lo recibió, el envío automático está listo.",null,"pos365-mail-test-"+Guid.NewGuid().ToString("N")+"@pos365.document",limit.Token);
-                    return Results.Ok(new{message="Gmail aceptó la prueba para: "+string.Join(", ",to)+"."});
+                    return Results.Ok(new{message=MailLogin.Name(account.Provider)+" aceptó la prueba para: "+string.Join(", ",to)+"."});
                 }
                 catch(SendFailure ex){return Results.BadRequest(new{error=ex.Message});}
             }

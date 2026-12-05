@@ -35,14 +35,13 @@ internal static class MailSyncApi
         try{return (rd.GetString(emailAt),protector.Unprotect(rd.GetString(emailAt+1)),rd.GetString(emailAt+2));}
         catch(CryptographicException){return null;}
     }
-    static async Task<ImapClient> Open(string email,string password,CancellationToken ct)
+    static async Task<ImapClient> Open(SqlConnection db,IDataProtector protector,MailLogin.MailBox box,CancellationToken ct)
     {
         var client=new ImapClient{Timeout=30000};
         try
         {
-            await client.ConnectAsync("imap.gmail.com",993,SecureSocketOptions.SslOnConnect,ct);
-            try{await client.AuthenticateAsync(email,password,ct);}
-            catch(AuthenticationException){throw new SyncNotice("Gmail rechazó la contraseña de aplicación. Revise la cuenta en Cargas XML.");}
+            try{await MailLogin.Imap(client,db,protector,box,ct);}
+            catch(AuthenticationException ex){throw new SyncNotice(ex.Message);}
             await client.Inbox.OpenAsync(FolderAccess.ReadOnly,ct);
             return client;
         }
@@ -69,14 +68,14 @@ internal static class MailSyncApi
     }
 
     // Starting point of an account: from the next new mail, or from a day when a manual load already ran.
-    static async Task AddProgress(SqlConnection db,IDataProtector protector,Guid id,string email,string protectedPassword,DateOnly? since,CancellationToken ct)
+    static async Task AddProgress(SqlConnection db,IDataProtector protector,Guid id,string email,string protectedPassword,string provider,DateOnly? since,CancellationToken ct)
     {
         string password;
         try{password=protector.Unprotect(protectedPassword);}
         catch(CryptographicException){throw new SyncNotice("No se pudo descifrar la cuenta "+email+". Quítela y guárdela de nuevo.");}
-        using var client=await Open(email,password,ct);
+        using var client=await Open(db,protector,new(id,provider,email,password),ct);
         var inbox=client.Inbox;
-        if(inbox.UidValidity==0||inbox.UidNext is not UniqueId next)throw new SyncNotice("Gmail no confirmó el punto inicial.");
+        if(inbox.UidValidity==0||inbox.UidNext is not UniqueId next)throw new SyncNotice(MailLogin.Name(provider)+" no confirmó el punto inicial.");
         await client.DisconnectAsync(true,ct);
         await using var cmd=Cmd(db,"""
             IF NOT EXISTS(SELECT 1 FROM dbo.POS365_MailSyncProgress WHERE AccountId=@id)
@@ -96,19 +95,20 @@ internal static class MailSyncApi
               AND (SELECT Minutes FROM dbo.POS365_MailSyncPlan WHERE Id=1)=@minutes
             """,("@lease",lease),("@seconds",LeaseSeconds),("@id",id),("@minutes",minutes)))
             if(await claim.ExecuteNonQueryAsync(ct)!=1)return;
-        long validity=0,last=0;DateOnly since=TodayCostaRica();string email="",password="",receiver="";bool readable=true;
-        await using(var read=Cmd(db,"SELECT p.UidValidity,p.LastUid,p.SinceDay,a.Email,a.ProtectedPassword,a.ReceiverId FROM dbo.POS365_MailSyncProgress p JOIN dbo.POS365_MailAccount a ON a.AccountId=p.AccountId WHERE p.AccountId=@id AND p.Lease=@lease",("@id",id),("@lease",lease)))
+        long validity=0,last=0;DateOnly since=TodayCostaRica();string email="",password="",receiver="",provider=MailLogin.Gmail;bool readable=true;
+        await using(var read=Cmd(db,"SELECT p.UidValidity,p.LastUid,p.SinceDay,a.Email,a.ProtectedPassword,a.ReceiverId,a.Provider FROM dbo.POS365_MailSyncProgress p JOIN dbo.POS365_MailAccount a ON a.AccountId=p.AccountId WHERE p.AccountId=@id AND p.Lease=@lease",("@id",id),("@lease",lease)))
         await using(var rd=await read.ExecuteReaderAsync(ct))
         {
             if(!await rd.ReadAsync(ct))return;
             validity=rd.GetInt64(0);last=rd.GetInt64(1);since=DateOnly.FromDateTime(rd.GetDateTime(2));
             var login=Login(protector,rd,3);if(login is null)readable=false;else (email,password,receiver)=login.Value;
+            provider=rd.GetString(6);
         }
         var delay=TimeSpan.FromMinutes(minutes);string notice="";bool complete=false;
         try
         {
             if(!readable)throw new SyncNotice("No se pudo descifrar la cuenta. Quítela y guárdela de nuevo.");
-            using var client=await Open(email,password,ct);
+            using var client=await Open(db,protector,new(id,provider,email,password),ct);
             var inbox=client.Inbox;
             // If Gmail recreated the folder its UIDs start again.
             if(validity!=0&&inbox.UidValidity!=0&&validity!=inbox.UidValidity)last=0;
@@ -126,7 +126,7 @@ internal static class MailSyncApi
                 try
                 {
                     foreach(var bytes in PurchaseInboxApi.XmlParts(message))
-                        if(await PurchaseInboxApi.Store(cs,bytes,receiver,ct)=="inserted")inserted++;
+                        if(await PurchaseInboxApi.Store(cs,bytes,receiver,ct) is "inserted" or "response")inserted++;
                 }
                 catch(Exception ex) when(ex is FormatException or XmlException or InvalidDataException or OverflowException)
                 {throw new SyncNotice("Pendiente de revisar, correo "+uid.Id+": "+(ex is FormatException?ex.Message:"XML o ZIP dañado."));}
@@ -159,7 +159,7 @@ internal static class MailSyncApi
     // autoTick of the original, every minute while the server runs.
     static async Task Tick(string cs,IDataProtector protector,ILogger logger,CancellationToken ct)
     {
-        int minutes;var due=new List<Guid>();var missing=new List<(Guid Id,string Email,string Password)>();
+        int minutes;var due=new List<Guid>();var missing=new List<(Guid Id,string Email,string Password,string Provider)>();
         await using(var db=new SqlConnection(cs))
         {
             await db.OpenAsync(ct);
@@ -168,11 +168,11 @@ internal static class MailSyncApi
             await using(var plan=Cmd(db,"SELECT Minutes FROM dbo.POS365_MailSyncPlan WHERE Id=1 AND Minutes>0"))
                 if(await plan.ExecuteScalarAsync(ct) is int m)minutes=m;else return;
             // An account saved while the plan is on starts from its next new mail.
-            await using(var cmd=Cmd(db,"SELECT a.AccountId,a.Email,a.ProtectedPassword FROM dbo.POS365_MailAccount a WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_MailSyncProgress p WHERE p.AccountId=a.AccountId)"))
+            await using(var cmd=Cmd(db,"SELECT a.AccountId,a.Email,a.ProtectedPassword,a.Provider FROM dbo.POS365_MailAccount a WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_MailSyncProgress p WHERE p.AccountId=a.AccountId)"))
             await using(var rd=await cmd.ExecuteReaderAsync(ct))
-                while(await rd.ReadAsync(ct))missing.Add((rd.GetGuid(0),rd.GetString(1),rd.GetString(2)));
-            foreach(var (id,email,password) in missing)
-                try{await AddProgress(db,protector,id,email,password,null,ct);}
+                while(await rd.ReadAsync(ct))missing.Add((rd.GetGuid(0),rd.GetString(1),rd.GetString(2),rd.GetString(3)));
+            foreach(var (id,email,password,provider) in missing)
+                try{await AddProgress(db,protector,id,email,password,provider,null,ct);}
                 catch(Exception ex) when(ex is not OperationCanceledException){logger.LogWarning("Cuenta Gmail sin punto inicial: {Type}",ex.GetType().Name);}
             await using(var cmd=Cmd(db,"SELECT AccountId FROM dbo.POS365_MailSyncProgress WHERE Due<=SYSUTCDATETIME() AND (LeaseUntil IS NULL OR LeaseUntil<=SYSUTCDATETIME()) ORDER BY Due"))
             await using(var rd=await cmd.ExecuteReaderAsync(ct))
@@ -192,14 +192,16 @@ internal static class MailSyncApi
             try
             {
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-                var accounts=new List<(Guid Id,string Email,string Password)>();
-                await using(var cmd=Cmd(db,"SELECT a.AccountId,a.Email,a.ProtectedPassword FROM dbo.POS365_MailAccount a WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_MailSyncProgress p WHERE p.AccountId=a.AccountId)"))
+                var accounts=new List<(Guid Id,string Email,string Password,string Provider)>();
+                await using(var cmd=Cmd(db,"SELECT a.AccountId,a.Email,a.ProtectedPassword,a.Provider FROM dbo.POS365_MailAccount a WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_MailSyncProgress p WHERE p.AccountId=a.AccountId)"))
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))
-                    while(await rd.ReadAsync(ct))accounts.Add((rd.GetGuid(0),rd.GetString(1),rd.GetString(2)));
+                    while(await rd.ReadAsync(ct))accounts.Add((rd.GetGuid(0),rd.GetString(1),rd.GetString(2),rd.GetString(3)));
                 int saved;
                 await using(var count=Cmd(db,"SELECT COUNT(*) FROM dbo.POS365_MailAccount"))saved=(int)(await count.ExecuteScalarAsync(ct))!;
-                if(input.Minutes>0&&saved==0)return Results.BadRequest(new{error="Guarde primero una cuenta de Gmail."});
-                if(input.Minutes>0)foreach(var (id,email,password) in accounts)await AddProgress(db,protector,id,email,password,since,ct);
+                if(input.Minutes>0&&saved==0)return Results.BadRequest(new{error="Guarde primero una cuenta de correo (Gmail o Hotmail)."});
+                if(input.Minutes>0)foreach(var (id,email,password,provider) in accounts)
+                    try{await AddProgress(db,protector,id,email,password,provider,since,ct);}
+                    catch(SyncNotice ex){return Results.BadRequest(new{error=email+": "+ex.Message});}
                 await using var save=Cmd(db,"""
                     IF EXISTS(SELECT 1 FROM dbo.POS365_MailSyncPlan WHERE Id=1)
                      UPDATE dbo.POS365_MailSyncPlan SET Minutes=@minutes,UpdatedAt=SYSUTCDATETIME(),UpdatedBy=@user WHERE Id=1;
@@ -212,7 +214,7 @@ internal static class MailSyncApi
             catch(Exception ex) when(ex is not OperationCanceledException and not SqlException)
             {
                 app.Logger.LogWarning("Punto inicial de Gmail fallo: {Type}",ex.GetType().Name);
-                return Results.BadRequest(new{error="No se pudo conectar con Gmail para fijar el punto inicial. Revise la cuenta."});
+                return Results.BadRequest(new{error="No se pudo conectar con el correo para fijar el punto inicial. Revise las cuentas."});
             }
             return Results.Ok(await Status(cs,ct));
         });

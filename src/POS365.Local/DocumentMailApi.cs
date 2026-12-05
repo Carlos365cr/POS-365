@@ -22,7 +22,7 @@ internal static partial class DocumentMailApi
     static readonly string[] Kinds=["purchase","internal-invoice","internal-return","cxc-receipt"];
     [GeneratedRegex(@"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$",RegexOptions.IgnoreCase)] private static partial Regex Address();
     [GeneratedRegex(@"^[a-f0-9-]{36}$",RegexOptions.IgnoreCase)] private static partial Regex Uuid();
-    const string Unconfirmed="No se pudo confirmar la entrega. Revise Enviados en Gmail antes de reenviar.";
+    const string Unconfirmed="No se pudo confirmar la entrega. Revise Enviados en la cuenta de correo antes de reenviar.";
 
     sealed class MailFailure(string message,bool uncertain):Exception(message){public bool Uncertain{get;}=uncertain;}
     sealed record Account(Guid Id,string Email);
@@ -101,10 +101,10 @@ internal static partial class DocumentMailApi
 
     // sendGmailDocument: SMTP over TLS with the app password. After the message is handed to Gmail a cut connection
     // has an unknown outcome, so it is reported as uncertain and never sent again automatically.
-    static async Task Send(string email,string password,string key,List<string> to,string subject,string text,string filename,byte[] pdf,CancellationToken ct)
+    static async Task Send(SqlConnection db,IDataProtector protector,MailLogin.MailBox box,string key,List<string> to,string subject,string text,string filename,byte[] pdf,CancellationToken ct)
     {
         var message=new MimeMessage();
-        message.From.Add(MailboxAddress.Parse(email));
+        message.From.Add(MailboxAddress.Parse(box.Email));var n=MailLogin.Name(box.Provider);
         foreach(var address in to)message.To.Add(MailboxAddress.Parse(address));
         message.Subject=subject;message.MessageId=key+"@pos365.document";
         var body=new BodyBuilder{TextBody=text};
@@ -114,22 +114,21 @@ internal static partial class DocumentMailApi
         var submitted=false;
         try
         {
-            await smtp.ConnectAsync("smtp.gmail.com",465,SecureSocketOptions.SslOnConnect,ct);
-            await smtp.AuthenticateAsync(email,password,ct);
+            await MailLogin.Smtp(smtp,db,protector,box,ct);
             submitted=true;
             await smtp.SendAsync(message,ct);
             try{await smtp.DisconnectAsync(true,ct);}catch(Exception ex) when(ex is not OperationCanceledException){}
         }
-        catch(AuthenticationException){throw new MailFailure("Gmail rechazó la contraseña de aplicación. Revise la cuenta en Cargas XML.",false);}
+        catch(AuthenticationException ex){throw new MailFailure(ex is MailLogin.LoginRejected?ex.Message:MailLogin.Rejected(box.Provider),false);}
         catch(SmtpCommandException ex)
         {
             throw new MailFailure(ex.ErrorCode==SmtpErrorCode.RecipientNotAccepted||(int)ex.StatusCode is 550 or 553
-                ?"Gmail rechazó una dirección de destino. Revise el correo."
-                :"Gmail rechazó el envío. Revise la cuenta y vuelva a intentar.",false);
+                ?n+" rechazó una dirección de destino. Revise el correo."
+                :n+" rechazó el envío. Revise la cuenta y vuelva a intentar.",false);
         }
         catch(Exception ex) when(ex is not OperationCanceledException)
         {
-            throw new MailFailure(submitted?Unconfirmed:"No se pudo completar la conexión segura con Gmail.",submitted);
+            throw new MailFailure(submitted?Unconfirmed:"No se pudo completar la conexión segura con "+n+".",submitted);
         }
     }
 
@@ -175,9 +174,9 @@ internal static partial class DocumentMailApi
             if(action=="settings")
             {
                 if(!ctx.User.IsInRole("Admin"))return Results.Json(new{error="Solo un administrador puede cambiar el envío."},statusCode:403);
-                if(body["enabled"] is not JsonValue e||e.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False))return Results.BadRequest(new{error="Seleccione una cuenta Gmail guardada en Cargas XML."});
+                if(body["enabled"] is not JsonValue e||e.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False))return Results.BadRequest(new{error="Seleccione una cuenta de correo guardada en Cargas XML."});
                 var enabled=e.GetValue<bool>();Guid? chosen=Guid.TryParse(body["account"]?.ToString(),out var g)&&config.Accounts.Any(a=>a.Id==g)?g:null;
-                if(enabled&&chosen is null)return Results.BadRequest(new{error="Seleccione una cuenta Gmail guardada en Cargas XML."});
+                if(enabled&&chosen is null)return Results.BadRequest(new{error="Seleccione una cuenta de correo guardada en Cargas XML."});
                 await using(var save=Cmd(db,"""
                     IF EXISTS(SELECT 1 FROM dbo.POS365_DocumentMailSetting WHERE Id=1)
                      UPDATE dbo.POS365_DocumentMailSetting SET AccountId=@account,Enabled=@enabled,UpdatedAt=SYSUTCDATETIME(),UpdatedBy=@user WHERE Id=1;
@@ -220,23 +219,19 @@ internal static partial class DocumentMailApi
                     await using var read=Cmd(db,"SELECT State FROM dbo.POS365_DocumentMailOutbox WHERE Id=@id",("@id",key));
                     var state=(string)(await read.ExecuteScalarAsync(ct))!;
                     return Results.Ok(new{state,message=state switch{
-                        "sent"=>"Gmail ya aceptó este documento para esos destinatarios.",
+                        "sent"=>"El correo ya fue aceptado para esos destinatarios.",
                         "sending"=>"El envío sigue en curso. Consulte el estado sin volver a procesar el documento.",
                         _=>Unconfirmed}});
                 }
             string finalState,message;string? error=null;
             try
             {
-                string password;
-                await using(var read=Cmd(db,"SELECT ProtectedPassword FROM dbo.POS365_MailAccount WHERE AccountId=@id",("@id",account.Id)))
-                {
-                    if(await read.ExecuteScalarAsync(ct) is not string secret)throw new MailFailure("La cuenta de envío ya no existe. Revise Cargas XML.",false);
-                    try{password=protector.Unprotect(secret);}
-                    catch(CryptographicException){throw new MailFailure("No se pudo descifrar la cuenta de envío. Quítela y guárdela de nuevo en Cargas XML.",false);}
-                }
+                MailLogin.MailBox box;
+                try{box=await MailLogin.Read(db,protector,account.Id,ct)??throw new MailFailure("La cuenta de envío ya no existe. Revise Cargas XML.",false);}
+                catch(CryptographicException){throw new MailFailure("No se pudo descifrar la cuenta de envío. Quítela y guárdela de nuevo en Cargas XML.",false);}
                 var text="Adjuntamos "+doc.Title.ToLowerInvariant()+" "+doc.Number+".\n\n"+string.Join("\n",doc.Lines.Where(l=>l.Length>0).Take(12));
-                await Send(account.Email,password,key,to,doc.Title+" "+doc.Number,text,doc.Filename,pdf,ct);
-                finalState="sent";message="Documento guardado. Gmail aceptó el correo para su entrega.";
+                await Send(db,protector,box,key,to,doc.Title+" "+doc.Number,text,doc.Filename,pdf,ct);
+                finalState="sent";message="Documento guardado. "+MailLogin.Name(box.Provider)+" aceptó el correo para su entrega.";
             }
             catch(MailFailure ex)
             {

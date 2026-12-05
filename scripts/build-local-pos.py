@@ -530,15 +530,18 @@ function accountInput(row,label,type,value=''){const l=window.document.createEle
 async function loadAccounts(){
  const selected=picker.value;
  savedAccounts=await api('/api/purchases/inbox/accounts');
- picker.replaceChildren();const empty=window.document.createElement('option');empty.value='';empty.textContent='Seleccione cuenta Gmail';picker.append(empty);
+ picker.replaceChildren();const empty=window.document.createElement('option');empty.value='';empty.textContent='Seleccione cuenta de correo';picker.append(empty);
+ // Schema 45: several accounts, Gmail and Hotmail mixed; "Todas las cuentas" loads the XML of every one.
+ if(savedAccounts.length>1)picker.append(new Option('Todas las cuentas ('+savedAccounts.length+')','*'));
  accountBox.replaceChildren();saveAccount.disabled=true;
  for(const a of savedAccounts){
- const o=window.document.createElement('option');o.value=a.id;o.textContent=a.email;picker.append(o);
+ const kindName=a.provider==='outlook'?'Hotmail':'Gmail';
+ const o=window.document.createElement('option');o.value=a.id;o.textContent=a.email+' ('+kindName+')';picker.append(o);
  const row=window.document.createElement('div');row.className='xml-account-row';
- const title=window.document.createElement('span');title.textContent=a.email+' | Receptor: '+a.receiverId;row.append(title);
+ const title=window.document.createElement('span');title.textContent=a.email+' | '+kindName+' | Receptor: '+(a.receiverId||'todos los XML');row.append(title);
  const remove=accountButton('Quitar',async()=>{if(!secure||!await pos365Confirm('¿Quitar esta cuenta de correo?',{ok:'Quitar'}))return;try{await api('/api/purchases/inbox/accounts/'+encodeURIComponent(a.id),{method:'DELETE'});await loadAccounts();}catch(e){status.textContent=e.message;}});remove.disabled=!secure;row.append(remove);accountBox.append(row);
  }
- if(savedAccounts.some(a=>a.id===selected))picker.value=selected;else if(savedAccounts.length===1)picker.value=savedAccounts[0].id;
+ if(selected==='*'&&savedAccounts.length>1)picker.value='*';else if(savedAccounts.some(a=>a.id===selected))picker.value=selected;else if(savedAccounts.length===1)picker.value=savedAccounts[0].id;else if(savedAccounts.length>1)picker.value='*';
  mail.disabled=busy||!picker.value;
  main.dispatchEvent(new Event('gmail-accounts-updated'));
 }
@@ -546,21 +549,58 @@ picker.onchange=()=>{mail.disabled=busy||!picker.value;};
 addAccount.onclick=()=>{
  if(!secure||accountBox.querySelector('[data-new-mail-account]'))return;
  const row=window.document.createElement('div');row.dataset.newMailAccount='1';row.className='xml-account-row';
- const email=accountInput(row,'Gmail','email'),password=accountInput(row,'Contraseña de aplicación','password'),receiver=accountInput(row,'Cédula receptora','text');
+ // Gmail: app password, as before. Hotmail / Outlook: Microsoft no longer takes passwords from other programs, so
+ // the server asks Microsoft for a code, the user types it at microsoft.com/link, and this screen waits until
+ // Microsoft says yes; the server then opens the inbox once and saves the account.
+ const kindLabel=window.document.createElement('label');kindLabel.textContent='Tipo de correo';
+ const kind=window.document.createElement('select');kind.append(new Option('Gmail','gmail'),new Option('Hotmail / Outlook','outlook'));kindLabel.append(kind);row.append(kindLabel);
+ const email=accountInput(row,'Correo','email'),password=accountInput(row,'Contraseña de aplicación','password'),receiver=accountInput(row,'Cédula receptora (déjela vacía para traer todos los XML)','text'),clientId=accountInput(row,'ID de aplicación Microsoft (lo da el técnico)','text');
+ const passwordLabel=password.parentElement,clientLabel=clientId.parentElement;
+ const help=window.document.createElement('div');help.className='xml-account-row';help.dataset.microsoftHelp='1';help.hidden=true;help.setAttribute('role','status');
+ let polling=0;
  const payload=()=>({email:email.value.trim(),password:password.value,receiverId:receiver.value.trim()});
+ function helpLine(...parts){const line=window.document.createElement('p');line.style.margin='4px 0';line.append(...parts);help.append(line);return line;}
+ async function connectMicrosoft(){
+  if(!secure)return;const token=++polling;row.inert=true;help.hidden=false;help.replaceChildren();helpLine('Pidiendo el código a Microsoft…');
+  try{
+   const d=await api('/api/purchases/inbox/accounts/microsoft/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email:email.value.trim(),receiverId:receiver.value.trim(),clientId:clientId.value.trim()})});
+   help.replaceChildren();
+   const link=window.document.createElement('a');link.href=d.url;link.target='_blank';link.rel='noopener';link.textContent=d.url.replace('https://','');
+   helpLine('1. Abra esta página de Microsoft: ',link);
+   const code=window.document.createElement('strong');code.textContent=d.userCode;code.style.fontSize='1.3em';code.style.letterSpacing='2px';
+   const copy=accountButton('Copiar código',async()=>{try{await navigator.clipboard.writeText(d.userCode);copy.textContent='Copiado';}catch{copy.textContent='Cópielo a mano';}});
+   helpLine('2. Escriba este código: ',code,' ',copy);
+   helpLine('3. Entre con '+email.value.trim()+' y acepte el permiso. Esta pantalla se actualiza sola cuando Microsoft confirme.');
+   const waiting=helpLine('Esperando a Microsoft…');
+   helpLine(accountButton('Cancelar',()=>{polling++;help.remove();row.remove();saveAccount.disabled=true;}));
+   const ends=Date.now()+d.expiresIn*1000;
+   while(token===polling&&Date.now()<ends){
+    await new Promise(r=>window.setTimeout(r,Math.max(2,d.interval)*1000));
+    if(token!==polling)return;
+    const r=await api('/api/purchases/inbox/accounts/microsoft/poll',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:d.id})});
+    if(r.ok){polling++;status.textContent='Cuenta Hotmail '+r.email+' conectada y guardada. Ya puede cargar XML y enviar PDF con ella.';row.remove();help.remove();await loadAccounts();return;}
+    waiting.textContent='Esperando a Microsoft… ('+new Date().toLocaleTimeString('es-CR')+')';
+   }
+   if(token===polling)throw Error('El código venció. Pulse otra vez Conectar con Microsoft.');
+  }catch(e){if(token!==polling)return;help.replaceChildren();helpLine(e.message);row.inert=false;}
+ }
+ const test=accountButton('Probar conexión',()=>sendAccount(true)),connect=accountButton('Conectar con Microsoft',connectMicrosoft);
+ function showKind(){const ms=kind.value==='outlook';passwordLabel.hidden=ms;clientLabel.hidden=!ms;test.hidden=ms;connect.hidden=!ms;saveAccount.disabled=ms;email.placeholder=ms?'nombre@hotmail.com':'nombre@gmail.com';help.hidden=true;}
+ kind.onchange=showKind;
+ api('/api/purchases/inbox/accounts/microsoft').then(d=>{if(!clientId.value)clientId.value=d.clientId||'';}).catch(()=>{});
  async function sendAccount(test){
  if(!secure)return;row.inert=true;saveAccount.disabled=true;
  try{await api('/api/purchases/inbox/accounts'+(test?'/test':''),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload())});status.textContent=test?'Conexión correcta.':'Cuenta guardada.';if(!test){password.value='';await loadAccounts();}}
- catch(e){status.textContent=e.message;}finally{row.inert=false;saveAccount.disabled=!accountBox.querySelector('[data-new-mail-account]');}
+ catch(e){status.textContent=e.message;}finally{row.inert=false;saveAccount.disabled=!accountBox.querySelector('[data-new-mail-account]')||kind.value!=='gmail';}
  }
- row.append(accountButton('Probar conexión',()=>sendAccount(true)),accountButton('Cancelar',()=>{password.value='';row.remove();saveAccount.disabled=true;}));
- accountBox.append(row);saveAccount.disabled=false;saveAccount.onclick=()=>sendAccount(false);email.focus();
+ row.append(test,connect,accountButton('Cancelar',()=>{polling++;password.value='';help.remove();row.remove();saveAccount.disabled=true;}));
+ accountBox.append(row,help);saveAccount.onclick=()=>{if(kind.value==='gmail')sendAccount(false);};showKind();email.focus();
 };
 from.value=cashOutToday().slice(0,8)+'01';to.value=cashOutToday();
 let rows=[],page=0,busy=false;mail.disabled=true;
 const head=main.querySelector('.xml-inbox-table thead'),body=main.querySelector('.xml-inbox-table tbody');
 const prev=main.querySelector('[data-inbox-prev]'),next=main.querySelector('[data-inbox-next]');
-const hr=window.document.createElement('tr');for(const label of ['Detalle','Estado SQL','Tipo','Emisión','Cédula emisor','Emisor','Clave electrónica','Moneda','Total']){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
+const hr=window.document.createElement('tr');for(const label of ['Detalle','Estado SQL','Estado Hacienda','Tipo','Emisión','Cédula emisor','Emisor','Receptor','Clave electrónica','Moneda','Total']){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
 async function showSqlLines(d){
  const lines=await api('/api/purchases/inbox/'+encodeURIComponent(d.key)+'/lines');
  const dialog=main.querySelector('dialog:has([data-inbox-document])');
@@ -601,7 +641,9 @@ function renderSql(){
  await spLoad(d);
  }catch(e){status.textContent=e.message;}finally{purchase.disabled=false;}
  };td.append(purchase);tr.append(td);
- for(const v of [d.status,d.type,d.date,d.supplierId,d.supplier,d.key,d.currency,d.total]){const cell=window.document.createElement('td');cell.textContent=v??'';tr.append(cell);}body.append(tr);
+ // Schema 46: answer of Hacienda (its detail on hover) and the receiver with name and cédula.
+ const receptor=(d.receiverName||'Sin nombre')+' · '+(d.receiverId||'sin cédula');
+ for(const v of [d.status,d.hacienda||'Pendiente',d.type,d.date,d.supplierId,d.supplier,receptor,d.key,d.currency,d.total]){const cell=window.document.createElement('td');cell.textContent=v??'';if(v===d.hacienda&&d.haciendaDetail)cell.title=d.haciendaDetail;tr.append(cell);}body.append(tr);
  }
  main.querySelector('[data-inbox-summary]').textContent=rows.length+' comprobantes SQL (máximo 500)';
  main.querySelector('[data-inbox-page]').textContent=(page+1)+' / '+Math.max(1,Math.ceil(rows.length/15));prev.disabled=page===0;next.disabled=(page+1)*15>=rows.length;
@@ -609,11 +651,18 @@ function renderSql(){
 prev.onclick=()=>{page--;renderSql();};next.onclick=()=>{page++;renderSql();};
 async function api(url,opt){const r=await fetch(url,{cache:'no-store',...opt});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||d.detail||('HTTP '+r.status));return d;}
 async function refreshSql(){try{rows=await api('/api/purchases/inbox/');page=0;renderSql();}catch(e){status.textContent=e.message;}}
-mail.onclick=async()=>{if(busy||!picker.value)return;const accountId=picker.value;busy=true;picker.disabled=true;mail.disabled=true;status.textContent='Consultando correo…';try{
- let offset=0,inserted=0,duplicate=0,ignored=0,errors=0;
- for(let batch=0;batch<100;batch++){const d=await api('/api/purchases/inbox/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({from:from.value,to:to.value,offset,accountId})});inserted+=d.inserted;duplicate+=d.duplicate;ignored+=d.ignored;errors+=d.errors;if(!d.remaining)break;if(d.nextOffset<=offset||batch===99)throw Error('Consulta parcial; reduzca el rango.');offset=d.nextOffset;}
- status.textContent='Nuevos: '+inserted+' | Duplicados: '+duplicate+' | Ignorados: '+ignored+' | Errores: '+errors;
- lastManualTo=[to.value,cashOutToday()].sort()[0];
+mail.onclick=async()=>{if(busy||!picker.value)return;const chosen=picker.value==='*'?savedAccounts.slice():savedAccounts.filter(a=>a.id===picker.value);if(!chosen.length)return;busy=true;picker.disabled=true;mail.disabled=true;try{
+ let inserted=0,duplicate=0,ignored=0,errors=0,responses=0;const failed=[];
+ // One account after another; a failing account does not stop the others.
+ for(const account of chosen){
+  status.textContent='Consultando '+account.email+(chosen.length>1?' ('+(chosen.indexOf(account)+1)+' de '+chosen.length+')':'')+'…';
+  try{
+   let offset=0;
+   for(let batch=0;batch<100;batch++){const d=await api('/api/purchases/inbox/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({from:from.value,to:to.value,offset,accountId:account.id})});inserted+=d.inserted;duplicate+=d.duplicate;ignored+=d.ignored;errors+=d.errors;responses+=d.responses||0;if(!d.remaining)break;if(d.nextOffset<=offset||batch===99)throw Error('Consulta parcial; reduzca el rango.');offset=d.nextOffset;}
+  }catch(e){failed.push(account.email+': '+e.message);}
+ }
+ status.textContent=(chosen.length>1?'Cuentas revisadas: '+(chosen.length-failed.length)+' de '+chosen.length+' | ':'')+'Nuevos: '+inserted+' | Respuestas Hacienda: '+responses+' | Duplicados: '+duplicate+' | Ignorados: '+ignored+' | Errores: '+errors+(failed.length?' | Sin revisar: '+failed.join(' · '):'');
+ if(failed.length<chosen.length)lastManualTo=[to.value,cashOutToday()].sort()[0];
  }catch(e){status.textContent=e.message;}finally{await refreshSql();busy=false;picker.disabled=false;mail.disabled=!picker.value;}};
 refreshXmlInbox=()=>{if(!main.hidden)refreshSql();};
 '''+(root/'scripts/native-purchases.js').read_text(encoding='utf-8')+r'''
@@ -865,7 +914,7 @@ MAIL_DISPATCH_JS=r"""function installMailDispatch(){
  main.insertAdjacentHTML('beforeend','<style>#articulos-cedi .mail-dispatch-view{padding:18px;min-width:0}#articulos-cedi .mail-dispatch-view section{border:1px solid var(--line);border-radius:8px;padding:14px;margin:14px 0;background:var(--paper)}#articulos-cedi .mail-dispatch-view h3{margin:0 0 10px}#articulos-cedi .md-row{display:flex;gap:12px;flex-wrap:wrap;align-items:center;margin:8px 0}#articulos-cedi .md-table-wrap{overflow:auto;max-width:100%}#articulos-cedi .mail-dispatch-view table{border-collapse:collapse;width:100%;min-width:760px}#articulos-cedi .mail-dispatch-view th,#articulos-cedi .mail-dispatch-view td{border-bottom:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:middle}#articulos-cedi .mail-dispatch-view th{font-size:12px}#articulos-cedi .md-recipients td:not(:first-child),#articulos-cedi .md-recipients th:not(:first-child){text-align:center}#articulos-cedi .md-recipients input[type=email]{width:100%;min-width:220px}#articulos-cedi .md-badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;border:1px solid var(--line)}#articulos-cedi .md-on{background:#e3f4ea;color:#1f5d3c;border-color:#9fd1b3}#articulos-cedi .md-off{background:#f3f3f3;color:#555}#articulos-cedi .md-bad{background:#fdeaea;color:#8a1f1f;border-color:#efb5b5}#articulos-cedi .md-message{min-height:1.4em;margin:6px 0}#articulos-cedi .md-message.md-error{color:#a32020}#articulos-cedi .mail-dispatch-view .md-switch{display:inline-flex;flex-direction:row;gap:8px;align-items:center;font-weight:600}#articulos-cedi .mail-dispatch-view input[type=checkbox]{width:auto;min-width:0;margin:0}#articulos-cedi .md-muted{color:#5b6472;font-size:13px}</style>'
   +'<p class="md-muted">Los correos de esta lista reciben una copia en PDF de cada documento confirmado de los tipos que tengan marcados, aunque no estén registrados en el proveedor, el cliente ni en ningún otro lado. El cierre de caja diario sale a las 11:00 p. m. con el resumen de los cierres del día. Sin internet, los correos esperan guardados y salen solos cuando vuelve la conexión.</p>'
   +'<div class="md-row"><strong>Estado:</strong> <span class="md-badge md-off" data-md-badge>Desactivado</span><span data-md-problem class="md-muted"></span></div>'
-  +'<section><h3>Configuración</h3><div class="md-row"><label>Cuenta Gmail que envía <select data-md-account></select></label><span class="md-muted" data-md-account-hint></span></div>'
+  +'<section><h3>Configuración</h3><div class="md-row"><label>Cuenta de correo que envía (Gmail o Hotmail) <select data-md-account></select></label><span class="md-muted" data-md-account-hint></span></div>'
   +'<div class="md-row"><label class="md-switch"><input type="checkbox" data-md-enabled> Envío automático activado</label></div>'
   +'<div class="md-table-wrap"><table class="md-recipients"><thead><tr><th>Correo</th><th>Activo</th>'+types.map(([k,l])=>'<th>'+l+'</th>').join('')+'<th></th></tr></thead><tbody data-md-rows></tbody></table></div>'
   +'<div class="md-row"><button type="button" data-md-add>+ Agregar correo</button><button type="button" class="primary" data-md-save>Guardar</button><button type="button" data-md-test>Enviar prueba</button></div><p class="md-message" data-md-message role="status"></p></section>'
@@ -882,7 +931,7 @@ MAIL_DISPATCH_JS=r"""function installMailDispatch(){
   q('[data-md-rows]').append(tr);return tr;}
  function readRows(){return [...q('[data-md-rows]').children].map(tr=>({email:tr.querySelector('input[type=email]').value.trim(),active:tr.querySelector('[data-md-active]').checked,types:Object.fromEntries(types.map(([k])=>[k,tr.querySelector('[data-md-type="'+k+'"]').checked]))})).filter(r=>r.email);}
  function paintSettings(c){const select=q('[data-md-account]');select.replaceChildren(new Option('— Seleccione —',''),...c.accounts.map(a=>new Option(a.email,a.id)));select.value=c.account||(c.accounts.length===1?c.accounts[0].id:'');
-  q('[data-md-account-hint]').textContent=c.accounts.length?'':'Aún no hay cuenta. Guárdela en Cargas XML → Cuentas con su clave de aplicación de Gmail.';
+  q('[data-md-account-hint]').textContent=c.accounts.length?'':'Aún no hay cuenta. Guárdela en Cargas XML → Cuentas (Gmail con su clave de aplicación, o Hotmail con Conectar con Microsoft).';
   q('[data-md-enabled]').checked=c.enabled;q('[data-md-rows]').replaceChildren();for(const r of c.recipients)addRow(r);if(!c.recipients.length)addRow();dirty=false;}
  function paintStatus(c){const badge=q('[data-md-badge]');badge.textContent=c.enabled?(c.problem?'Activado · con problema':'Activado'):'Desactivado';badge.className='md-badge '+(c.enabled?(c.problem?'md-bad':'md-on'):'md-off');q('[data-md-problem]').textContent=c.problem||'';
   const n=c.counts||{};q('[data-md-counts]').textContent='En espera: '+((n.waiting||0)+(n.sending||0))+' · Con problema: '+(n.failed||0)+' · Por confirmar: '+(n.uncertain||0)+' · Enviados: '+(n.sent||0);
@@ -1823,6 +1872,18 @@ if args.verify_main:
  out=root/'src/POS365.Local/wwwroot/pos-original.html'
  print('Validacion de anclajes SQL contra origin/main completada; no se modifico',out)
 else:
+ # Schema 45: the mail accounts are Gmail or Hotmail / Outlook.
+ for old,new in [('Para Gmail, ingrese la contraseña de aplicación y pruebe la conexión. Guardar configuración conserva la conexión hasta que seleccione Quitar.','Gmail: escriba la contraseña de aplicación y pruebe la conexión. Hotmail / Outlook: pulse Conectar con Microsoft y escriba el código en la página de Microsoft. Puede guardar varias cuentas, Gmail y Hotmail juntas; cada una queda guardada hasta que seleccione Quitar.'),
+                 ('Envío de documentos por Gmail','Envío de documentos por correo (Gmail o Hotmail)'),
+                 ('Guarde una cuenta Gmail en Cuentas y selecciónela aquí.','Guarde una cuenta de correo (Gmail o Hotmail) en Cuentas y selecciónela aquí.'),
+                 ('Enviar documento por Gmail','Enviar documento por correo'),
+                 ('El envío por Gmail no respondió','El envío por correo no respondió'),
+                 ('revise primero Enviados en Gmail','revise primero Enviados en su correo'),
+                 ('Aceptado por Gmail no confirma lectura','Aceptado por el correo no confirma lectura'),
+                 ("sent:'Aceptado por Gmail'","sent:'Aceptado por el correo'"),
+                 ('Enviar por Gmail al procesar','Enviar por correo al procesar')]:
+  assert old in s,old
+  s=s.replace(old,new)
  out=root/'src/POS365.Local/wwwroot/pos-original.html';out.write_text(s,encoding='utf-8')
  write_purchase_excel_template(root/'src/POS365.Local/wwwroot/plantillas/Plantilla-compras-POS365.xlsx')
 print('POS original conectado a consulta SQL:',out)

@@ -30,13 +30,16 @@ public static class PurchaseInboxApi
         var doc=XDocument.Load(reader);
         var root=doc.Root ?? throw new FormatException("XML vacio.");
         var type=root.Name.LocalName;
-        if(type is not ("FacturaElectronica" or "TiqueteElectronico" or "NotaCreditoElectronica" or "NotaDebitoElectronica")) return "ignored";
+        // Schema 46: the Hacienda answers are kept too, and an account without cédula keeps every XML.
+        if(type=="MensajeHacienda") return await StoreResponse(cs,root,bytes,receiver,ct);
+        if(type is not ("FacturaElectronica" or "TiqueteElectronico" or "NotaCreditoElectronica" or "NotaDebitoElectronica" or "FacturaElectronicaCompra" or "FacturaElectronicaExportacion")) return "ignored";
         var key=Value(root,"Clave");
         if(!Regex.IsMatch(key,@"^[0-9]{50}$")) throw new FormatException("Clave invalida.");
         var em=Child(root,"Emisor"); var rec=Child(root,"Receptor");
         var supplier=Required(Value(Child(em,"Identificacion"),"Numero"),50);
         var target=Value(Child(rec,"Identificacion"),"Numero");
-        if(target!=receiver) return "ignored";
+        if(receiver.Length>0 && target!=receiver) return "ignored";
+        var receiverName=Value(rec,"Nombre");if(receiverName.Length>250)receiverName=receiverName[..250];
         var name=Required(Value(em,"Nombre"),250);
         var date=DateTimeOffset.Parse(Value(root,"FechaEmision"),CultureInfo.InvariantCulture);
         var summary=Child(root,"ResumenFactura");
@@ -50,21 +53,51 @@ public static class PurchaseInboxApi
         var hash=SHA256.HashData(bytes);
         await using var db=new SqlConnection(cs); await db.OpenAsync(ct);
         await using var cmd=new SqlCommand("""
-          INSERT dbo.POS365_PurchaseInbox(DocumentKey,DocumentType,SupplierId,SupplierName,ReceiverId,IssuedAt,Currency,Total,XmlContent,ContentHash)
-          SELECT @key,@type,@supplier,@name,@receiver,@date,@currency,@total,@xml,@hash
+          INSERT dbo.POS365_PurchaseInbox(DocumentKey,DocumentType,SupplierId,SupplierName,ReceiverId,ReceiverName,IssuedAt,Currency,Total,XmlContent,ContentHash)
+          SELECT @key,@type,@supplier,@name,@receiver,@receiverName,@date,@currency,@total,@xml,@hash
           WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_PurchaseInbox WITH(UPDLOCK,HOLDLOCK) WHERE DocumentKey=@key);
           """,db);
         cmd.Parameters.Add("@key",SqlDbType.Char,50).Value=key;
         cmd.Parameters.Add("@type",SqlDbType.NVarChar,40).Value=type;
         cmd.Parameters.Add("@supplier",SqlDbType.NVarChar,50).Value=supplier;
         cmd.Parameters.Add("@name",SqlDbType.NVarChar,250).Value=name;
-        cmd.Parameters.Add("@receiver",SqlDbType.NVarChar,50).Value=target;
+        cmd.Parameters.Add("@receiver",SqlDbType.NVarChar,50).Value=target.Length>50?target[..50]:target;
+        cmd.Parameters.Add("@receiverName",SqlDbType.NVarChar,250).Value=receiverName;
         cmd.Parameters.Add("@date",SqlDbType.DateTimeOffset).Value=date;
         cmd.Parameters.Add("@currency",SqlDbType.Char,3).Value=currency;
         var p=cmd.Parameters.Add("@total",SqlDbType.Decimal);p.Precision=19;p.Scale=5;p.Value=total;
         cmd.Parameters.Add("@xml",SqlDbType.NVarChar,-1).Value=xml;
         cmd.Parameters.Add("@hash",SqlDbType.Binary,32).Value=hash;
         return await cmd.ExecuteNonQueryAsync(ct)==1?"inserted":"duplicate";
+    }
+    // MensajeHacienda: the answer of Hacienda to an invoice (by its key). A newer answer replaces the older one.
+    static async Task<string> StoreResponse(string cs,XElement root,byte[] bytes,string receiver,CancellationToken ct)
+    {
+        var key=Value(root,"Clave");
+        if(!Regex.IsMatch(key,@"^[0-9]{50}$")) throw new FormatException("Clave invalida.");
+        var target=Value(root,"NumeroCedulaReceptor");
+        if(receiver.Length>0 && target!=receiver) return "ignored";
+        var status=Value(root,"Mensaje") switch{"1"=>"ACEPTADA","2"=>"ACEPTADA PARCIALMENTE","3"=>"RECHAZADA",_=>"SIN RESPUESTA"};
+        var detail=Value(root,"DetalleMensaje");if(detail.Length>2000)detail=detail[..2000];
+        var hash=SHA256.HashData(bytes);
+        await using var db=new SqlConnection(cs); await db.OpenAsync(ct);
+        await using var cmd=new SqlCommand("""
+          IF EXISTS(SELECT 1 FROM dbo.POS365_PurchaseInboxResponse WITH(UPDLOCK,HOLDLOCK) WHERE DocumentKey=@key AND ContentHash=@hash) SELECT 0;
+          ELSE IF EXISTS(SELECT 1 FROM dbo.POS365_PurchaseInboxResponse WHERE DocumentKey=@key)
+           BEGIN UPDATE dbo.POS365_PurchaseInboxResponse SET Status=@status,Detail=@detail,ReceiverId=@receiver,XmlContent=@xml,ContentHash=@hash,ReceivedAt=SYSUTCDATETIME() WHERE DocumentKey=@key; SELECT 1; END
+          ELSE BEGIN INSERT dbo.POS365_PurchaseInboxResponse(DocumentKey,Status,Detail,ReceiverId,XmlContent,ContentHash) VALUES(@key,@status,@detail,@receiver,@xml,@hash); SELECT 1; END
+          """,db);
+        cmd.Parameters.Add("@key",SqlDbType.Char,50).Value=key;
+        cmd.Parameters.Add("@status",SqlDbType.NVarChar,30).Value=status;
+        cmd.Parameters.Add("@detail",SqlDbType.NVarChar,2000).Value=detail;
+        cmd.Parameters.Add("@receiver",SqlDbType.NVarChar,50).Value=target.Length>50?target[..50]:target;
+        cmd.Parameters.Add("@xml",SqlDbType.NVarChar,-1).Value=root.Document!.ToString(SaveOptions.DisableFormatting);
+        cmd.Parameters.Add("@hash",SqlDbType.Binary,32).Value=hash;
+        await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
+        cmd.Transaction=tx;
+        var changed=Convert.ToInt32(await cmd.ExecuteScalarAsync(ct))==1;
+        await tx.CommitAsync(ct);
+        return changed?"response":"duplicate";
     }
     internal static IEnumerable<byte[]> XmlParts(MimeMessage message)
     {
@@ -94,7 +127,7 @@ public static class PurchaseInboxApi
         a.Email is {Length: > 0 and <= 254} && Regex.IsMatch(a.Email,@"^[^\s@]+@[^\s@]+\.[^\s@]+$") &&
         a.Password is {Length: > 0 and <= 128} &&
         Regex.IsMatch(a.Password.Replace(" ",""),@"^[a-zA-Z0-9]{16}$") &&
-        a.ReceiverId is {Length: > 0 and <= 50} && Regex.IsMatch(a.ReceiverId,@"^[0-9]+$");
+        (a.ReceiverId??"").Trim() is {Length: <= 50} r && Regex.IsMatch(r,@"^[0-9]*$");
     static async Task CheckMail(MailAccountInput a,CancellationToken ct)
     {
         using var client=new ImapClient();client.Timeout=15000;
@@ -113,14 +146,15 @@ public static class PurchaseInboxApi
         var protector=app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("POS365.PurchaseMail.v1");
         group.MapGet("/accounts",async(CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-            await using var cmd=new SqlCommand("SELECT AccountId,Email,ReceiverId FROM dbo.POS365_MailAccount ORDER BY Email",db);
+            await using var cmd=new SqlCommand("SELECT AccountId,Email,ReceiverId,Provider FROM dbo.POS365_MailAccount ORDER BY Email",db);
             await using var rd=await cmd.ExecuteReaderAsync(ct);var rows=new List<object>();
-            while(await rd.ReadAsync(ct))rows.Add(new {id=rd.GetGuid(0),email=rd.GetString(1),receiverId=rd.GetString(2)});
+            while(await rd.ReadAsync(ct))rows.Add(new {id=rd.GetGuid(0),email=rd.GetString(1),receiverId=rd.GetString(2),provider=rd.GetString(3)});
             return Results.Ok(rows);
         });
+        MapMicrosoft(group,app,cs,protector);
         group.MapPost("/accounts/test",async(HttpContext ctx,MailAccountInput input,CancellationToken ct)=>{
             if(!MailTransportAllowed(app,ctx))return Results.StatusCode(426);
-            if(!ValidAccount(input))return Results.BadRequest(new{error="Revise correo, contraseña de aplicación de 16 caracteres y cédula."});
+            if(!ValidAccount(input))return Results.BadRequest(new{error="Revise correo, contraseña de aplicación de 16 caracteres y cédula (solo números, o vacía para traer todos los XML)."});
             try{await CheckMail(input,ct);return Results.Ok(new{ok=true});}
             catch(Exception e) when(e is not OperationCanceledException){return Results.BadRequest(new{error="No se pudo autenticar en Gmail o abrir el buzón."});}
         });
@@ -137,7 +171,7 @@ public static class PurchaseInboxApi
                 """,db);
             cmd.Parameters.Add("@e",SqlDbType.NVarChar,254).Value=input.Email.Trim().ToLowerInvariant();
             cmd.Parameters.Add("@p",SqlDbType.NVarChar,-1).Value=protector.Protect(input.Password.Replace(" ",""));
-            cmd.Parameters.Add("@r",SqlDbType.NVarChar,50).Value=input.ReceiverId;
+            cmd.Parameters.Add("@r",SqlDbType.NVarChar,50).Value=(input.ReceiverId??"").Trim();
             try{await cmd.ExecuteNonQueryAsync(ct);return Results.Ok(new{ok=true});}
             catch(SqlException e) when(e.Number is 2601 or 2627){return Results.Conflict(new{error="La cuenta ya existe. Quite la anterior para cambiar la clave."});}
         });
@@ -146,7 +180,80 @@ public static class PurchaseInboxApi
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
             await using var cmd=new SqlCommand("DELETE dbo.POS365_MailAccount WHERE AccountId=@id",db);
             cmd.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=id;
+            MailLogin.Forget(id);
             return await cmd.ExecuteNonQueryAsync(ct)==1?Results.Ok(new{ok=true}):Results.NotFound();
+        });
+    }
+    // Hotmail / Outlook: connected with a code typed at microsoft.com/link (see MailLogin).
+    public sealed record MicrosoftStart(string Email,string ReceiverId,string ClientId);
+    public sealed record MicrosoftPoll(Guid Id);
+    static void MapMicrosoft(RouteGroupBuilder group,WebApplication app,string cs,IDataProtector protector)
+    {
+        group.MapGet("/accounts/microsoft",async(CancellationToken ct)=>{
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            return Results.Ok(new{clientId=await MailLogin.ClientId(db,ct)??""});
+        });
+        group.MapPost("/accounts/microsoft/start",async(HttpContext ctx,MicrosoftStart input,CancellationToken ct)=>{
+            var email=(input.Email??"").Trim().ToLowerInvariant();var receiver=(input.ReceiverId??"").Trim();var clientId=(input.ClientId??"").Trim();
+            if(email.Length is 0 or >254||!Regex.IsMatch(email,@"^[^\s@]+@[^\s@]+\.[^\s@]+$"))return Results.BadRequest(new{error="Escriba el correo Hotmail completo."});
+            if(receiver.Length>50||!Regex.IsMatch(receiver,@"^[0-9]*$"))return Results.BadRequest(new{error="La cédula receptora va solo con números, o vacía para traer todos los XML."});
+            if(!MailLogin.ClientIdFormat.IsMatch(clientId))return Results.BadRequest(new{error="Falta el ID de aplicación de Microsoft (lo da el técnico; tiene la forma xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx)."});
+            if(string.IsNullOrWhiteSpace(app.Configuration["DataProtection:KeyPath"]))return Results.Problem("Configure la carpeta permanente de claves antes de guardar cuentas.",statusCode:503);
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            await using(var exists=new SqlCommand("SELECT COUNT(*) FROM dbo.POS365_MailAccount WHERE Email=@e",db))
+            {
+                exists.Parameters.Add("@e",SqlDbType.NVarChar,254).Value=email;
+                if((int)(await exists.ExecuteScalarAsync(ct))!>0)return Results.Conflict(new{error="La cuenta ya existe. Quite la anterior para conectarla de nuevo."});
+            }
+            try
+            {
+                var started=await MailLogin.Start(email,receiver,clientId,ct);
+                await MailLogin.SaveClientId(db,clientId,ctx.User.Identity?.Name??"",ct);
+                return Results.Ok(new{id=started.Id,userCode=started.UserCode,url=started.Url,interval=started.Interval,expiresIn=started.ExpiresIn});
+            }
+            catch(InvalidOperationException e){return Results.BadRequest(new{error=e.Message});}
+            catch(Exception e) when(e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+            {return Results.BadRequest(new{error="No se pudo hablar con Microsoft. Revise el internet del servidor e intente de nuevo."});}
+        });
+        group.MapPost("/accounts/microsoft/poll",async(MicrosoftPoll input,CancellationToken ct)=>{
+            if(!MailLogin.Waiting.TryGetValue(input.Id,out var pending))return Results.BadRequest(new{error="Esta conexión ya no está activa. Pulse otra vez Conectar con Microsoft."});
+            if(pending.Until<DateTime.UtcNow){MailLogin.Waiting.TryRemove(input.Id,out _);return Results.BadRequest(new{error="El código venció. Pulse otra vez Conectar con Microsoft."});}
+            if(pending.Next>DateTime.UtcNow)return Results.Ok(new{pending=true});
+            MailLogin.Waiting[input.Id]=pending with{Next=DateTime.UtcNow.AddSeconds(pending.Interval)};
+            MailLogin.TokenAnswer answer;
+            try{answer=await MailLogin.Token("token",new(){["grant_type"]="urn:ietf:params:oauth:grant-type:device_code",["client_id"]=pending.ClientId,["device_code"]=pending.DeviceCode},ct);}
+            catch(Exception e) when(e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException){return Results.Ok(new{pending=true});}
+            if(answer.Error is "authorization_pending")return Results.Ok(new{pending=true});
+            if(answer.Error is "slow_down"){MailLogin.Waiting[input.Id]=pending with{Interval=pending.Interval+5,Next=DateTime.UtcNow.AddSeconds(pending.Interval+5)};return Results.Ok(new{pending=true});}
+            MailLogin.Waiting.TryRemove(input.Id,out _);
+            if(answer.Access is null||answer.Refresh is null)
+                return Results.BadRequest(new{error=answer.Error switch{
+                    "authorization_declined"=>"Se canceló en la página de Microsoft. Pulse otra vez Conectar con Microsoft.",
+                    "expired_token"=>"El código venció. Pulse otra vez Conectar con Microsoft.",
+                    _=>"Microsoft no dio el permiso. Pulse otra vez Conectar con Microsoft."}});
+            try
+            {
+                using var client=new ImapClient{Timeout=20000};
+                await MailLogin.ConnectImap(client,MailLogin.Outlook,pending.Email,answer.Access,ct);
+                await client.Inbox.OpenAsync(FolderAccess.ReadOnly,ct);
+                await client.DisconnectAsync(true,ct);
+            }
+            catch(Exception e) when(e is not OperationCanceledException)
+            {
+                app.Logger.LogWarning("Buzon Hotmail no abrio: {Type}",e.GetType().Name);
+                return Results.BadRequest(new{error="Microsoft aceptó, pero no se pudo abrir el buzón de "+pending.Email+". Revise que entró en Microsoft con ese mismo correo."});
+            }
+            var id=Guid.NewGuid();
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            await using var cmd=new SqlCommand("INSERT dbo.POS365_MailAccount(AccountId,Email,ProtectedPassword,ReceiverId,Provider) VALUES(@id,@e,@p,@r,'outlook')",db);
+            cmd.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=id;
+            cmd.Parameters.Add("@e",SqlDbType.NVarChar,254).Value=pending.Email;
+            cmd.Parameters.Add("@p",SqlDbType.NVarChar,-1).Value=protector.Protect(answer.Refresh);
+            cmd.Parameters.Add("@r",SqlDbType.NVarChar,50).Value=pending.Receiver;
+            try{await cmd.ExecuteNonQueryAsync(ct);}
+            catch(SqlException e) when(e.Number is 2601 or 2627){return Results.Conflict(new{error="La cuenta ya existe. Quite la anterior para conectarla de nuevo."});}
+            MailLogin.Remember(id,answer.Access,answer.ExpiresIn);
+            return Results.Ok(new{ok=true,email=pending.Email});
         });
     }
     public static void Map(WebApplication app,string cs)
@@ -161,9 +268,14 @@ public static class PurchaseInboxApi
         MailSyncApi.Map(app,group,cs);
         group.MapGet("/",async(CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-            await using var cmd=new SqlCommand("SELECT TOP(500) DocumentKey,DocumentType,SupplierId,SupplierName,IssuedAt,Currency,Total,Status FROM dbo.POS365_PurchaseInbox ORDER BY ReceivedAt DESC",db);
+            await using var cmd=new SqlCommand("""
+                SELECT TOP(500) i.DocumentKey,i.DocumentType,i.SupplierId,i.SupplierName,i.IssuedAt,i.Currency,i.Total,i.Status,i.ReceiverId,ISNULL(i.ReceiverName,N''),r.Status,r.Detail
+                FROM dbo.POS365_PurchaseInbox i LEFT JOIN dbo.POS365_PurchaseInboxResponse r ON r.DocumentKey=i.DocumentKey
+                ORDER BY i.ReceivedAt DESC
+                """,db);
             await using var rd=await cmd.ExecuteReaderAsync(ct);var rows=new List<object>();
-            while(await rd.ReadAsync(ct)) rows.Add(new {key=rd.GetString(0),type=rd.GetString(1),supplierId=rd.GetString(2),supplier=rd.GetString(3),date=rd.GetDateTimeOffset(4),currency=rd.GetString(5),total=rd.GetDecimal(6),status=rd.GetString(7)});
+            while(await rd.ReadAsync(ct)) rows.Add(new {key=rd.GetString(0),type=rd.GetString(1),supplierId=rd.GetString(2),supplier=rd.GetString(3),date=rd.GetDateTimeOffset(4),currency=rd.GetString(5),total=rd.GetDecimal(6),status=rd.GetString(7),
+                receiverId=rd.GetString(8),receiverName=rd.GetString(9),hacienda=rd.IsDBNull(10)?"Pendiente":rd.GetString(10),haciendaDetail=rd.IsDBNull(11)?"":rd.GetString(11)});
             return Results.Ok(rows);
         });
         group.MapGet("/{key}/xml",async(string key,CancellationToken ct)=>{
@@ -198,16 +310,17 @@ public static class PurchaseInboxApi
                 return Results.BadRequest(new {error="Rango maximo de 32 dias y offset no negativo."});
             var cfg=app.Configuration.GetSection("PurchaseMail");
             var host=cfg["Host"];var user=cfg["Username"];var secret=cfg["Password"];var receiver=cfg["ReceiverId"];
+            MailLogin.MailBox? box=null;
+            await using var accountDb=new SqlConnection(cs);
             if(input.AccountId is Guid accountId)
             {
-                await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-                await using var cmd=new SqlCommand("SELECT Email,ProtectedPassword,ReceiverId FROM dbo.POS365_MailAccount WHERE AccountId=@id",db);
-                cmd.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=accountId;
-                await using var rd=await cmd.ExecuteReaderAsync(ct);
-                if(!await rd.ReadAsync(ct))return Results.NotFound(new{error="Cuenta no encontrada."});
-                host="imap.gmail.com";user=rd.GetString(0);receiver=rd.GetString(2);
-                try{secret=app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("POS365.PurchaseMail.v1").Unprotect(rd.GetString(1));}
+                await accountDb.OpenAsync(ct);
+                try{box=await MailLogin.Read(accountDb,app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("POS365.PurchaseMail.v1"),accountId,ct);}
                 catch(CryptographicException){return Results.Problem("No se pudo descifrar la cuenta. Revise las claves de protección del servidor.",statusCode:503);}
+                if(box is null)return Results.NotFound(new{error="Cuenta no encontrada."});
+                await using var rcmd=new SqlCommand("SELECT ReceiverId FROM dbo.POS365_MailAccount WHERE AccountId=@id",accountDb);
+                rcmd.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=accountId;
+                host="account";user=box.Email;secret="account";receiver=(string?)await rcmd.ExecuteScalarAsync(ct);
             }
             if(new[]{host,user,secret,receiver}.Any(string.IsNullOrWhiteSpace))
                 return Results.BadRequest(new {error="Configure PurchaseMail en el archivo privado del servidor."});
@@ -215,11 +328,15 @@ public static class PurchaseInboxApi
             try
             {
                 using var client=new ImapClient();client.Timeout=30000;
-                await client.ConnectAsync(host!,993,SecureSocketOptions.SslOnConnect,ct);
-                await client.AuthenticateAsync(user!,secret!,ct);
+                if(box is not null)await MailLogin.Imap(client,accountDb,app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("POS365.PurchaseMail.v1"),box,ct);
+                else
+                {
+                    await client.ConnectAsync(host!,993,SecureSocketOptions.SslOnConnect,ct);
+                    await client.AuthenticateAsync(user!,secret!,ct);
+                }
                 var folder=client.Inbox;await folder.OpenAsync(FolderAccess.ReadOnly,ct);
                 var ids=await folder.SearchAsync(SearchQuery.DeliveredAfter(input.From.ToDateTime(TimeOnly.MinValue)).And(SearchQuery.DeliveredBefore(input.To.AddDays(1).ToDateTime(TimeOnly.MinValue))),ct);
-                int inserted=0,duplicate=0,ignored=0,errors=0,processed=0;
+                int inserted=0,duplicate=0,ignored=0,errors=0,processed=0,responses=0;
                 foreach(var uid in ids.Skip(input.Offset).Take(20))
                 {
                     try
@@ -229,7 +346,7 @@ public static class PurchaseInboxApi
                         var message=await folder.GetMessageAsync(uid,ct);
                         foreach(var bytes in XmlParts(message))
                         {
-                            try{switch(await Store(cs,bytes,receiver!,ct)){case "inserted":inserted++;break;case "duplicate":duplicate++;break;default:ignored++;break;}}
+                            try{switch(await Store(cs,bytes,receiver!,ct)){case "inserted":inserted++;break;case "duplicate":duplicate++;break;case "response":responses++;break;default:ignored++;break;}}
                             catch(Exception ex) when(ex is FormatException or XmlException or InvalidDataException or OverflowException){errors++;}
                         }
                     }
@@ -237,8 +354,9 @@ public static class PurchaseInboxApi
                     processed++;
                 }
                 await client.DisconnectAsync(true,ct);
-                return Results.Ok(new {inserted,duplicate,ignored,errors,processed,nextOffset=input.Offset+processed,remaining=Math.Max(0,ids.Count-input.Offset-processed)});
+                return Results.Ok(new {inserted,duplicate,ignored,errors,processed,responses,nextOffset=input.Offset+processed,remaining=Math.Max(0,ids.Count-input.Offset-processed)});
             }
+            catch(MailLogin.LoginRejected ex){return Results.BadRequest(new{error=(box is null?"":box.Email+": ")+ex.Message});}
             catch(Exception ex) when(ex is not OperationCanceledException)
             {
                 app.Logger.LogWarning("Recepcion IMAP/SQL fallo: {Type}",ex.GetType().Name);
