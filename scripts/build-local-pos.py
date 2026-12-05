@@ -725,8 +725,28 @@ replace("const rows=await book.rows(sheet),staged=[],skippedCodes=new Set();","c
 replace("async function resolveCatalog(){\nconst data=currentPurchaseXml;if(!data){return;}",
  "async function resolveCatalog(){\nconst data=currentPurchaseXml;if(!data){return;}await window.sqlPurchaseCodesPrefetch(data.rows.flatMap(line=>[line.providerCode,...(line.commercial||[]).map(c=>c.code)]));")
 replace("' líneas sin artículo vinculado. '","' líneas sin artículo vinculado'+(missing?' (presione Resolver pendientes XML para elegirlo o crearlo)':'')+'. '")
-replace("'Los artículos nuevos quedan en Propiedad artículo → Pendientes por XML.';refreshXmlImportStatus();}","'Los artículos nuevos se guardan en SQL (con código, proveedor y código de proveedor) al Procesar la compra.';refreshXmlImportStatus();}")
+replace("'Los artículos nuevos quedan en Propiedad artículo → Pendientes por XML.';refreshXmlImportStatus();}","'Los artículos nuevos se guardan en SQL (con código, proveedor y código de proveedor) al Procesar la compra. Ítem en verde: artículo que ya existe; en naranja: artículo nuevo.';refreshXmlImportStatus();}")
 replace("||savedTrialProducts.get(id)||null;}\nfunction articleRecordKey","||savedTrialProducts.get(id)||Array.from(savedTrialProducts.values()).find(p=>p.id===id)||null;}\nfunction articleRecordKey")
+# XML lines: articles imported from the CSV carry the supplier of the old list (CSV-… key, e.g. "DISAL S.A."), not a
+# Contactos id. The supplier of the XML ("DISAL") matches them by name, ignoring accents, punctuation and S.A./S.R.L./Ltda.,
+# so an article that already exists is used instead of being created again.
+replace("function resolveXmlProviderCode(products,code,supplier,contacts=[]){",
+ "function sqlSupplierNameKey(value){let t=' '+String(value||'').normalize('NFD').replace(/\\p{M}/gu,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim()+' ';let prev;do{prev=t;t=t.replace(/ (s a|sa|s r l|srl|ltda|limitada|sociedad anonima|de r l|inc) $/,' ');}while(t!==prev);return t.trim();}\nfunction resolveXmlProviderCode(products,code,supplier,contacts=[]){")
+replace("if(assigned===supplier.name){const sameName=contacts.filter(contact=>contact.name===supplier.name);return sameName.length===1&&sameName[0].id===supplier.id;}return false;});",
+ "if(assigned===supplier.name){const sameName=contacts.filter(contact=>contact.name===supplier.name);return sameName.length===1&&sameName[0].id===supplier.id;}const imported=sqlSupplierNameKey(product.sqlSupplierName);if(imported&&/^CSV-/.test(assigned)){const fantasy=supplier.fields?.find(field=>field[0]==='nombre2')?.[1];return [supplier.name,fantasy].some(name=>sqlSupplierNameKey(name)===imported);}return false;});")
+# Ítem column of Compras: green (the system color) when the line's article already exists, orange when it is new.
+replace("function showPurchaseCurrentGain(row,product){\n",
+ """let sqlItemStyle=null;
+function sqlMarkPurchaseItem(row,product){
+ if(!sqlItemStyle){sqlItemStyle=document.createElement('style');sqlItemStyle.textContent='.purchase-table tr[data-article-state] input[aria-label="Ítem"]{font-weight:700;border-color:transparent}.purchase-table tr[data-article-state=existing] input[aria-label="Ítem"]{background:light-dark(#1e6243,#90c9a5);color:light-dark(#fff,#102d20)}.purchase-table tr[data-article-state=new] input[aria-label="Ítem"]{background:light-dark(#c2410c,#f4b860);color:light-dark(#fff,#3a1d05)}';purchasesMain.append(sqlItemStyle);}
+ const state=product?(product.sqlId||!String(product.id||'').startsWith('xml-')?'existing':'new'):(row.dataset.xmlIndex!==undefined&&currentPurchaseXml?'new':'');
+ const item=row.querySelector('[aria-label="Ítem"]');
+ if(state){row.dataset.articleState=state;if(item)item.title=state==='new'?'Artículo nuevo':'Artículo que ya existe';}
+ else{delete row.dataset.articleState;if(item)item.removeAttribute('title');}
+}
+function showPurchaseCurrentGain(row,product){
+sqlMarkPurchaseItem(row,product);
+""")
 # Schema 37: Proceso → Orden de compra saves OC-00001 in SQL and Buscar órdenes loads its articles from SQL.
 replace("try{trialHasEdits=true;await persistPurchaseConfirmed();}\n catch(error){purchaseOrders.pop();",
  "try{Object.assign(order,await window.sqlPurchaseOrderSave(order));}\n catch(error){purchaseOrders.pop();")

@@ -42,7 +42,8 @@ internal static partial class PurchaseOriginalApi
         await using var cmd=Cmd(db,null,"SELECT TOP("+top+") "+"""
             p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys,p.IncludesVAT,p.SourceJson,e.GeneralJson,e.CostsJson,e.PricesJson,r.Amount,r.Currency,
               CAST((SELECT i.Identifier AS c FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId ORDER BY i.Identifier FOR XML PATH(''),TYPE) AS nvarchar(max)),
-              CAST((SELECT s.Warehouse AS w,s.Quantity AS q FROM dbo.POS365_ProductStock s WHERE s.ProductId=p.ProductId FOR XML PATH('s'),TYPE) AS nvarchar(max))
+              CAST((SELECT s.Warehouse AS w,s.Quantity AS q FROM dbo.POS365_ProductStock s WHERE s.ProductId=p.ProductId FOR XML PATH('s'),TYPE) AS nvarchar(max)),
+              (SELECT TOP(1) ps.SupplierName FROM dbo.POS365_ProductField f JOIN dbo.POS365_PurchaseSupplier ps ON ps.SupplierId=f.FieldValue WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'proveedor')
             FROM dbo.POS365_Product p
             LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId
             LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
@@ -68,6 +69,8 @@ internal static partial class PurchaseOriginalApi
                 }
                 o["stockByWarehouse"]=stock;o["availableStock"]=sum;
             }
+            // Name of the supplier of the old list (CSV-… key), so an XML from that supplier finds its articles.
+            if(!rd.IsDBNull(14))o["sqlSupplierName"]=rd.GetString(14);
             list.Add(o);
         }
         return list;
