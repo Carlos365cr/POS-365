@@ -179,6 +179,8 @@ async function sqlArticleLoad(id){
      photo:data.other?.photo||null,photoSuspended:data.other?.photoSuspended===true};
  // Existing native renderer populates all three tabs and their dependent controls.
  loadTrialProduct(oldStyle);
+ sqlArticleStock=null;sqlArticleStockPaint();
+ sqlArticleRequest(sqlCatalogUrl+'stock/'+id).then(d=>{if(sqlNativeCurrent===data){sqlArticleStock=d.stock||{};sqlArticleStockPaint();}}).catch(()=>{});
  sqlShowExtraCodes(p.codes||[]);
  applyCategoryDefaults(Object.fromEntries((data.general||[]).filter(f=>sqlCategoryNames.includes(f[0])).map(f=>[f[0],f[1]])));
  // The saved Proveedor may not be an option yet when the article is drawn (it shows "Sin asignar"): select it again.
@@ -569,3 +571,21 @@ for(const [button,type] of [[scannerSwitch,'scanner'],[scaleSwitch,'scale']]){
  // Code that sets a value directly (loading an article, category defaults) fires no event: keep the text in step.
  setInterval(()=>{if(!form.offsetParent)return;enhanceAll();combos.forEach(sync=>sync());},400);
 }
+// Existencias: one box per active warehouse (its name and its units in SQL) and Total, the sum of those
+// boxes. A warehouse switched on or added later gets its own box; one switched off or removed leaves.
+// Apartados is not used.
+let sqlArticleStock=null;
+function sqlArticleStockPaint(){
+ const grid=form.querySelector('.article-existence>.grid');if(!grid)return;
+ const qty=key=>{if(!sqlArticleStock)return 0;const k=Object.keys(sqlArticleStock).find(k=>k.localeCompare(key,'es',{sensitivity:'accent'})===0);return Number(k?sqlArticleStock[k]:0)||0;};
+ const fmt=n=>n.toLocaleString('es-CR',{maximumFractionDigits:3});
+ const box=(text,value,attr)=>{const l=document.createElement('label');l.setAttribute(attr[0],attr[1]);const i=document.createElement('input');i.readOnly=true;i.tabIndex=-1;i.value=fmt(value);l.append(text,i);return l;};
+ let total=0;
+ const boxes=warehouseDirectory.filter(w=>w.active).sort((a,b)=>(a.code||'~').localeCompare(b.code||'~')).map(w=>{const n=qty(w.key);total+=n;return box(w.name,n,['data-stock-warehouse',w.key]);});
+ for(const l of [...grid.children])if(!l.querySelector('[name]'))l.remove();
+ grid.prepend(...boxes,box('Total',total,['data-stock-total','']));
+ grid.style.gridTemplateColumns='repeat('+Math.min(boxes.length+1,4)+',minmax(0,1fr))';
+}
+window.sqlArticleStockPaint=sqlArticleStockPaint;
+form.addEventListener('reset',()=>{sqlArticleStock=null;setTimeout(sqlArticleStockPaint);});
+sqlArticleStockPaint();

@@ -955,7 +955,7 @@ function sqlWarehouseSyncBoxes(){
   if(box){box.disabled=!w.active;box.closest('label')?.toggleAttribute('hidden',!w.active);}
  }
 }
-function sqlWarehouseSyncAll(){for(const s of document.querySelectorAll(sqlWarehouseSelects))sqlWarehouseSyncSelect(s);sqlWarehouseSyncBoxes();}
+function sqlWarehouseSyncAll(){for(const s of document.querySelectorAll(sqlWarehouseSelects))sqlWarehouseSyncSelect(s);sqlWarehouseSyncBoxes();window.sqlArticleStockPaint?.();}
 for(const type of ['focusin','mousedown','touchstart'])document.addEventListener(type,e=>{const select=e.target instanceof HTMLSelectElement?e.target:null;if(select?.matches(sqlWarehouseSelects))sqlWarehouseSyncSelect(select);},{capture:true,passive:true});
 {let queued=new Set();new MutationObserver(records=>{
   for(const r of records)for(const n of r.addedNodes){
