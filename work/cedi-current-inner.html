@@ -4185,6 +4185,16 @@ if(cabysCode.value){cabysCode.setCustomValidity('Catálogo CABYS no disponible.'
 }
 loadCabysCatalog();
 const lastPriceValues=new Map();
+// Precio anterior is the price the article had when it was loaded, not a value typed on the way: typing
+// 10002 that rounds to 10000 must leave the saved 10500, not 10002. savedPriceAudit keeps the Última
+// actualización fields as loaded, to put them back if the prices return to what was saved.
+const savedPriceValues=new Map();
+let savedPriceAudit=null;
+function rememberSavedPrices(){
+savedPriceValues.clear();
+for(const [index,value] of lastPriceValues)savedPriceValues.set(index,value);
+savedPriceAudit=['fechaActualizacion','precioAnterior','usuarioActualizacion'].map(name=>[name,priceForm.elements[name].value]);
+}
 const pendingGainEdits=new Set();
 let deferPriceAudit=false;
 function recordPriceUpdates(now=new Date(),actorName=null){
@@ -4196,11 +4206,15 @@ const input=priceForm.elements['lista'+index+'_precio'];
 if(input.value==='' || !input.checkValidity()){return;}
 const value=Number(input.value);
 if(lastPriceValues.get(index)!==value){
-previousPrice=lastPriceValues.get(index);
+previousPrice=savedPriceValues.get(index);
 lastPriceValues.set(index,value);
 changed=true;
 }
 });
+if(changed&&savedPriceAudit&&lastPriceValues.size===savedPriceValues.size&&[...savedPriceValues].every(([index,value])=>lastPriceValues.get(index)===value)){
+for(const [name,value] of savedPriceAudit)priceForm.elements[name].value=value;
+return;
+}
 if(changed){
 priceForm.elements.fechaActualizacion.value=new Intl.DateTimeFormat('es-CR',{
 timeZone:'America/Costa_Rica',day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false
@@ -4309,7 +4323,7 @@ recalculatePrices();
 priceForm.addEventListener('change',event=>{
 if(event.target.name?.endsWith('_moneda')){recalculatePrices();}
 });
-priceForm.addEventListener('reset',()=>{lastPriceValues.clear();pendingGainEdits.clear();deferPriceAudit=false;setTimeout(recalculatePrices,0);});
+priceForm.addEventListener('reset',()=>{lastPriceValues.clear();savedPriceValues.clear();savedPriceAudit=null;pendingGainEdits.clear();deferPriceAudit=false;setTimeout(recalculatePrices,0);});
 costBasis.onchange=()=>{recalculatePrices();refreshPurchaseProducts();};
 costsForm.addEventListener('input',event=>{delete event.target.dataset.purchaseRaw;delete event.target.dataset.purchaseDisplay;});costsForm.addEventListener('input',recalculatePrices);
 costsForm.addEventListener('reset',()=>setTimeout(recalculatePrices,0));
@@ -4760,6 +4774,7 @@ lists.forEach((name,index)=>{
 const input=priceForm.elements['lista'+index+'_precio'];
 if(input.value!=='' && Number.isFinite(Number(input.value))){lastPriceValues.set(index,Number(input.value));}
 });
+rememberSavedPrices();
 deferPriceAudit=false;
 selectedTrialBarcode=product.barcode||null;selectedPendingArticleId=product.barcode?null:product.id;
 resetArticlePhoto(product.photo||null,product.photoSuspended===true);
@@ -11725,6 +11740,7 @@ lists.forEach((name,index)=>{
 const input=priceForm.elements['lista'+index+'_precio'];
 if(input.value!=='' && Number.isFinite(Number(input.value))){lastPriceValues.set(index,Number(input.value));}
 });
+rememberSavedPrices();
 updateStatus();
 costsForm.elements.noNegativos.onchange();
 updateScanner();
