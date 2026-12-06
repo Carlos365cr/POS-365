@@ -2065,6 +2065,10 @@ replace("function margin(product,cost){const stored=product.details?.prices?.fin
 # Dashboard POS · Resumen tab (scripts/native-dashboard-summary.js): sales, purchases and inventory at a glance.
 replace("function installInventoryDashboard(){",(root/'scripts/native-dashboard-summary.js').read_text(encoding='utf-8')+"\nfunction installInventoryDashboard(){")
 replace(" installWeeklySales(main,tabs);\n"," installWeeklySales(main,tabs);\n installDashboardSummary(main,tabs,panel);\n")
+# Inicio · shortcuts to Compras and Cargas XML next to Artículos (admin only, like their menu items). The
+# menu item is looked up again on click, in case it is added after the home screen.
+replace("['Artículos','package','Artículos'],","['Artículos','package','Artículos'],['Compras','shopping-cart','Compras'],['Cargas XML','file-code','Cargas XML'],")
+replace("if(target){button.onclick=()=>target.click();}else{","if(target||['Compras','Cargas XML'].includes(targetName)){button.onclick=()=>(target||Array.from(menu.querySelectorAll('button.menu-item')).find(b=>b.textContent.trim()===targetName))?.click();}else{")
 # Dashboard POS · Análisis de ventas (scripts/native-sales-analysis.js): Tipo de facturación (POS, interna o
 # ambas), filters from the whole catalog, profit and comparison, and Sugerir compras with stock, trend,
 # delivery days and safety stock. It replaces the original tab.
@@ -2320,7 +2324,7 @@ document.addEventListener('DOMContentLoaded',()=>{
  const btn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Cargas XML');
  if(btn){btn.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{btn.disabled=!u?.admin;}).catch(()=>{btn.disabled=true;});}
  const sqlModuleButtons=[...menu.querySelectorAll('button')].filter(b=>['Código proveedor','Dinámicas','Diseños','Control de salidas','CXP'].includes(name(b)));
- const sqlModuleShortcuts=[...shell.querySelectorAll('[data-home-target]')].filter(b=>['Código proveedor','Dinámicas','Diseños','Control de salidas','CXP'].includes(b.dataset.homeTarget));
+ const sqlModuleShortcuts=[...shell.querySelectorAll('[data-home-target]')].filter(b=>['Código proveedor','Dinámicas','Diseños','Control de salidas','CXP','Compras','Cargas XML'].includes(b.dataset.homeTarget));
  for(const b of [...sqlModuleButtons,...sqlModuleShortcuts])b.disabled=true;
  fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{for(const b of [...sqlModuleButtons,...sqlModuleShortcuts]){b.disabled=!u?.admin;if(u?.admin)b.removeAttribute('title');}}).catch(()=>{});
  const purchaseBtn=[...menu.querySelectorAll('button')].find(b=>name(b)==='Compras');
