@@ -1,0 +1,240 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using static CxcApi;
+
+// The PDF of a purchase or a purchase return (WhatsApp copy, Envío por correo and the PDF button of Compras):
+// landscape letter page with the company band, supplier and invoice boxes, the lines in a table and the totals.
+// The other documents keep the text PDF of Pdf(lines).
+internal static partial class WhatsappApi
+{
+    internal static byte[] DocumentPdf(string kind,JsonObject payload,Presentation doc)
+    {
+        if(kind is "purchase" or "purchase-return")
+            try{return PurchasePdf(payload);}catch(Exception ex) when(ex is InvalidOperationException or FormatException or JsonException or ArgumentException){}
+        return Pdf(doc.Lines);
+    }
+
+    // Helvetica widths (1/1000 em) of the characters 32 to 126.
+    static readonly int[] HelveticaWidths=[278,278,355,556,556,889,667,191,333,333,389,584,278,333,278,278,556,556,556,556,556,556,556,556,556,556,278,278,584,584,584,556,
+        1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,
+        333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
+
+    static byte[] PurchasePdf(JsonObject p)
+    {
+        var d=p["document"] as JsonObject??new JsonObject();var company=p["companyHeader"] as JsonObject??new JsonObject();
+        const double W=792,H=612,M=28,Right=W-M;
+        var returning=Str(d["documentKind"])=="return";
+        var currency=Currency(d["currency"]);
+        var number=JsText(First(d["sequence"],d["number"],d["id"]));
+        string Clean(string v)=>new string(v.Replace('\r',' ').Replace('\n',' ').Replace('\t',' ').Select(c=>c is '–' or '—' or '‐' or '‑' or '‒'?'-':c is '‘' or '’'?'\'':c is '“' or '”'?'"':c=='₡'?'C':c>255?'?':c).ToArray());
+        double Width(string v,double size,bool bold)
+        {
+            double n=0;
+            foreach(var c in Clean(v))
+            {
+                var b=c;
+                if(c>126){var plain=c.ToString().Normalize(NormalizationForm.FormD);b=plain.Length>0&&plain[0]<127?plain[0]:'o';}
+                n+=b>=32&&b<=126?HelveticaWidths[b-32]:556;
+            }
+            return n/1000*size*(bold?1.07:1);
+        }
+        string Fit(string v,double size,double max,bool bold)
+        {
+            v=Clean(v);if(Width(v,size,bold)<=max)return v;
+            while(v.Length>1&&Width(v+"...",size,bold)>max)v=v[..^1];
+            return v.TrimEnd()+"...";
+        }
+        List<string> Wrap(string v,double size,double max,bool bold,int maxLines=3)
+        {
+            var output=new List<string>();var line="";
+            foreach(var word in Clean(v).Split(' ',StringSplitOptions.RemoveEmptyEntries))
+            {
+                var next=line.Length>0?line+" "+word:word;
+                if(Width(next,size,bold)<=max){line=next;continue;}
+                if(line.Length>0)output.Add(line);
+                line=Width(word,size,bold)<=max?word:Fit(word,size,max,bold);
+            }
+            if(line.Length>0)output.Add(line);
+            if(output.Count>maxLines){output=output.Take(maxLines).ToList();output[^1]=Fit(output[^1]+" ...",size,max,bold);}
+            return output.Count>0?output:[""];
+        }
+        static string Hex(string value)
+        {
+            var sb=new StringBuilder();
+            foreach(var c in value)sb.Append(((int)(c>255?'?':c)).ToString("x2",CultureInfo.InvariantCulture));
+            return sb.ToString();
+        }
+        static string F(double v)=>v.ToString("0.##",CultureInfo.InvariantCulture);
+        static string Amount(double cents)=>(cents/100).ToString("#,##0.00",CultureInfo.InvariantCulture);
+        static string Qty(double v)=>v==Math.Floor(v)?v.ToString("#,##0",CultureInfo.InvariantCulture):v.ToString("#,##0.00###",CultureInfo.InvariantCulture);
+        static string Day(string v)=>DateTime.TryParse(v,CultureInfo.InvariantCulture,DateTimeStyles.None,out var t)?t.ToString("dd/MM/yyyy",CultureInfo.InvariantCulture):v;
+
+        // Colors: the green of POS 365, a soft green for boxes and stripes, dark text.
+        const string Green="0.118 0.384 0.263",Soft="0.925 0.957 0.937",Stripe="0.965 0.980 0.969",Ink="0.13 0.17 0.15",Muted="0.38 0.45 0.41",Line="0.80 0.86 0.82";
+        var pages=new List<string>();var ops=new StringBuilder();double y=0;int page=0;
+        string TextOp(string v,double x,double top,double size,bool bold,bool right,string color)
+        {
+            var s=Clean(v);if(s.Length==0)return "";
+            var at=right?x-Width(s,size,bold):x;
+            return "BT /"+(bold?"F2":"F1")+" "+F(size)+" Tf "+color+" rg 1 0 0 1 "+F(at)+" "+F(H-top-size*0.82)+" Tm <"+Hex(s)+"> Tj ET\n";
+        }
+        void Text(string v,double x,double top,double size,bool bold=false,bool right=false,string color=Ink)=>ops.Append(TextOp(v,x,top,size,bold,right,color));
+        void Box(double x,double top,double w,double h,string? fill,string? stroke=null,double lineWidth=0.6)
+        {
+            if(fill is not null)ops.Append(fill).Append(" rg ");
+            if(stroke is not null)ops.Append(stroke).Append(" RG ").Append(F(lineWidth)).Append(" w ");
+            ops.Append(F(x)).Append(' ').Append(F(H-top-h)).Append(' ').Append(F(w)).Append(' ').Append(F(h)).Append(" re ").Append(fill is not null&&stroke is not null?"B":fill is not null?"f":"S").Append('\n');
+        }
+        void Rule(double top,double x1=M,double x2=Right,string color=Line)=>ops.Append(color).Append(" RG 0.5 w ").Append(F(x1)).Append(' ').Append(F(H-top)).Append(" m ").Append(F(x2)).Append(' ').Append(F(H-top)).Append(" l S\n");
+
+        var companyName=JsText(First(company["tradeName"],company["legalName"])) is {Length:>0} cn?cn:"POS 365";
+        var title=returning?"DEVOLUCIÓN DE COMPRA":"COMPRA";
+        var supplier=d["supplier"] as JsonObject??new JsonObject();
+        var state=JsText(First(d["state"],d["status"]));
+        state=state switch{"active"=>"Procesado","annulled"=>"Anulado",""=>"Procesado",_=>state};
+
+        // Columns of the lines (736 pt): label, width, right aligned.
+        var cols=new (string Title,double Width,bool Right)[]{("#",22,true),("Código",80,false),("Descripción",188,false),("Cantidad",48,true),("Cajas",36,true),("Costo unit.",60,true),("Desc. %",38,true),("Descuento",56,true),("Subtotal neto",64,true),("IVA %",30,true),("IVA",52,true),("Total",62,true)};
+        void TableHead()
+        {
+            Box(M,y,Right-M,18,Green);
+            var x=M;foreach(var c in cols){Text(c.Title,c.Right?x+c.Width-4:x+4,y+5,7.5,true,c.Right,"1 1 1");x+=c.Width;}
+            y+=18;
+        }
+        void Begin()
+        {
+            page++;y=M;
+            if(page>1)
+            {
+                Box(M,y,Right-M,26,Green);
+                Text(companyName,M+10,y+8,10,true,false,"1 1 1");
+                Text(title.ToLowerInvariant() is var t&&t.Length>0?char.ToUpperInvariant(t[0])+t[1..]+" "+number+" (continuación)":number,Right-10,y+8,10,true,true,"1 1 1");
+                y+=34;TableHead();return;
+            }
+            // Company band.
+            Box(M,y,Right-M,58,Green);
+            Text(companyName,M+12,y+10,17,true,false,"1 1 1");
+            var details=string.Join("   |   ",new[]{("Cédula",company["legalId"]),("Tel.",company["phone"]),("Correo",company["email"])}.Where(x=>JsText(x.Item2).Length>0).Select(x=>x.Item1+" "+JsText(x.Item2)));
+            var legal=JsText(company["legalName"]);
+            if(legal.Length>0&&legal!=companyName)details=details.Length>0?legal+"   |   "+details:legal;
+            Text(Fit(details,8,430,false),M+12,y+32,8,false,false,"0.88 0.95 0.91");
+            if(JsText(company["address"]) is {Length:>0} address)Text(Fit(address,7.5,430,false),M+12,y+44,7.5,false,false,"0.88 0.95 0.91");
+            Text(title,Right-12,y+9,18,true,true,"1 1 1");
+            Text("N.º "+number,Right-12,y+31,11,true,true,"1 1 1");
+            Text("Estado: "+state,Right-12,y+45,8,false,true,"0.88 0.95 0.91");
+            y+=68;
+            // Supplier, invoice and conditions.
+            var boxes=new (string Title,double Width,(string Label,string Value)[] Rows)[]{
+                ("PROVEEDOR",272,[("Nombre",JsText(supplier["name"])),("Cédula",JsText(supplier["cedula"]))]),
+                ("FACTURA",224,[("Número",JsText(d["invoice"])),("Fecha de factura",Day(JsText(d["invoiceDate"]))),("Fecha de registro",Day(JsText(First(d["systemDate"],d["date"]))))]),
+                ("CONDICIONES",224,[("Condición",JsText(d["credit"])),("Bodega",JsText(d["warehouse"])),("Moneda",currency=="USD"?"Dólares (USD)":"Colones (CRC)"),("Orden de compra",JsText(d["orderSequence"]))])};
+            var x=M;double tallest=0;
+            foreach(var b in boxes)
+            {
+                var rows=b.Rows.Where(r=>r.Value.Length>0).ToList();
+                var lines=new List<(string Label,string Value)>();
+                foreach(var r in rows)foreach(var (part,i) in Wrap(r.Value,8.5,b.Width-102,false,2).Select((s,i)=>(s,i)))lines.Add((i==0?r.Label:"",part));
+                tallest=Math.Max(tallest,20+Math.Max(1,lines.Count)*12+6);
+            }
+            foreach(var b in boxes)
+            {
+                Box(x,y,b.Width,tallest,null,Line);
+                Box(x,y,b.Width,16,Soft);
+                Text(b.Title,x+8,y+4.5,7.5,true,false,Green);
+                var yy=y+22;
+                foreach(var r in b.Rows.Where(r=>r.Value.Length>0))
+                {
+                    var parts=Wrap(r.Value,8.5,b.Width-102,false,2);
+                    Text(r.Label,x+8,yy,8,false,false,Muted);
+                    foreach(var part in parts){Text(part,x+94,yy,8.5,r.Label=="Nombre"||r.Label=="Número");yy+=12;}
+                }
+                x+=b.Width+8;
+            }
+            y+=tallest+12;
+            TableHead();
+        }
+        void Finish()
+        {
+            Rule(580);
+            Text("Generado por POS 365"+(JsText(First(d["user"],d["userName"])) is {Length:>0} u?" · Usuario: "+u:"")+" · Documento interno, no es comprobante electrónico.",M,586,7,false,false,Muted);
+            ops.Append("%%FOOTER\n");
+            pages.Add(ops.ToString());ops.Clear();
+        }
+
+        Begin();
+        var items=(d["lines"] as JsonArray??new JsonArray()).OfType<JsonObject>().ToList();
+        for(var i=0;i<items.Count;i++)
+        {
+            var l=items[i];
+            var net=Num(l["netSubtotalCents"]??l["netCents"]??l["subtotalCents"]);var vat=Num(l["vatCents"]);
+            var rate=l["vatRate"] is not null?Num(l["vatRate"])*100:net>0?Math.Round(vat/net*100):0;
+            var d1=Num(l["discount1"]);var d2=Num(l["discount2"]);
+            var description=JsText(l["name"]);
+            if(JsText(l["lot"]) is {Length:>0} lot)description+=" · Lote "+lot;
+            var code=JsText(First(l["code"],l["barcode"]));
+            var cells=new[]{(i+1).ToString(CultureInfo.InvariantCulture),code,description,Qty(Num(l["quantity"])),Num(l["boxes"]) is var bx&&bx>0?Qty(bx):"",
+                Num(l["cost"]).ToString("#,##0.00",CultureInfo.InvariantCulture),d1>0||d2>0?F(d1)+(d2>0?"+"+F(d2):""):"",Num(l["discountCents"])!=0?Amount(Num(l["discountCents"])):"",
+                Amount(net),F(rate),Amount(vat),Amount(Num(l["totalCents"]))};
+            var described=Wrap(cells[2],7.5,cols[2].Width-8,false,3);
+            var codeLines=Wrap(cells[1],7.5,cols[1].Width-8,false,2);
+            var height=Math.Max(described.Count,codeLines.Count)*9.5+7;
+            if(y+height>566){Finish();Begin();}
+            if(i%2==1)Box(M,y,Right-M,height,Stripe);
+            var x=M;
+            for(var c=0;c<cols.Length;c++)
+            {
+                var col=cols[c];
+                var lines=c==2?described:c==1?codeLines:[Fit(cells[c],7.5,col.Width-6,c==11)];
+                for(var k=0;k<lines.Count;k++)Text(lines[k],col.Right?x+col.Width-4:x+4,y+4+k*9.5,7.5,c==11,col.Right);
+                x+=col.Width;
+            }
+            y+=height;Rule(y);
+        }
+        if(items.Count==0){Text("Sin líneas.",M+4,y+5,8,false,false,Muted);y+=18;}
+
+        // Totals on the right; comment and line count on the left.
+        var totals=new List<(string Label,double Cents)>{("Subtotal",Num(d["subtotalCents"])),("Descuento",Num(d["discountCents"]))};
+        var charges=Num(First(d["otherChargesCents"],d["chargesCents"]));
+        totals.Add(("Impuesto (IVA)",Num(d["vatCents"])));
+        if(charges!=0)totals.Add(("Otros cargos",charges));
+        var totalHeight=totals.Count*15+30;
+        var comment=JsText(d["comment"]);
+        var commentLines=comment.Length>0?Wrap(comment,8,330,false,6):new List<string>();
+        if(y+12+Math.Max(totalHeight,commentLines.Count*11+24)>566){Finish();Begin();}
+        y+=12;
+        const double tw=250;var tx=Right-tw;var ty=y;
+        Box(tx,ty,tw,totalHeight,null,Line);
+        foreach(var (label,cents) in totals){Text(label,tx+10,ty+6,8.5,false,false,Muted);Text(Amount(cents),Right-10,ty+6,8.5,false,true);ty+=15;}
+        Box(tx,ty+6,tw,24,Green);
+        Text("TOTAL "+currency,tx+10,ty+13,10,true,false,"1 1 1");
+        Text(Amount(Num(d["totalCents"])),Right-10,ty+13,11,true,true,"1 1 1");
+        Text(items.Count+(items.Count==1?" línea":" líneas"),M,y,8,true,false,Muted);
+        if(commentLines.Count>0)
+        {
+            Text("Comentario",M,y+16,8,true,false,Green);
+            var cy=y+28;foreach(var c in commentLines){Text(c,M,cy,8);cy+=11;}
+        }
+        Finish();
+
+        var objects=new List<string>{"","<< /Type /Catalog /Pages 2 0 R >>","","<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>","<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"};
+        var kids=new List<string>();
+        foreach(var (content,index) in pages.Select((c,i)=>(c,i)))
+        {
+            // "Página n de N" is written once the number of pages is known.
+            var body=content.Replace("%%FOOTER\n",TextOp("Página "+(index+1)+" de "+pages.Count,Right,586,7,false,true,Muted));
+            int id=objects.Count;kids.Add(id+" 0 R");
+            objects.Add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 "+F(W)+" "+F(H)+"] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents "+(id+1)+" 0 R >>");
+            objects.Add("<< /Length "+body.Length+" >>\nstream\n"+body+"\nendstream");
+        }
+        objects[2]="<< /Type /Pages /Count "+pages.Count+" /Kids ["+string.Join(" ",kids)+"] >>";
+        var pdf=new StringBuilder("%PDF-1.4\n");var offsets=new List<int>{0};
+        for(int i=1;i<objects.Count;i++){offsets.Add(pdf.Length);pdf.Append(i).Append(" 0 obj\n").Append(objects[i]).Append("\nendobj\n");}
+        var start=pdf.Length;
+        pdf.Append("xref\n0 ").Append(objects.Count).Append("\n0000000000 65535 f \n");
+        foreach(var o in offsets.Skip(1))pdf.Append(o.ToString("D10",CultureInfo.InvariantCulture)).Append(" 00000 n \n");
+        pdf.Append("trailer\n<< /Size ").Append(objects.Count).Append(" /Root 1 0 R >>\nstartxref\n").Append(start).Append("\n%%EOF");
+        return Encoding.ASCII.GetBytes(pdf.ToString());
+    }
+}

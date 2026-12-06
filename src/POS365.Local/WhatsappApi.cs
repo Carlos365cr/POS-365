@@ -649,8 +649,8 @@ internal static partial class WhatsappApi
                 if(action=="pdf")
                 {
                     if(kind=="test")return Error("La prueba es un mensaje de texto.",400);
-                    var doc=Present(kind,JsonNode.Parse(payloadText) as JsonObject??new JsonObject());
-                    return await Done(new {filename=doc.Filename,pdf=Convert.ToBase64String(Pdf(doc.Lines))});
+                    var docPayload=JsonNode.Parse(payloadText) as JsonObject??new JsonObject();var doc=Present(kind,docPayload);
+                    return await Done(new {filename=doc.Filename,pdf=Convert.ToBase64String(DocumentPdf(kind,docPayload,doc))});
                 }
                 if(!admin)return Error("Solo un administrador puede administrar la cola.",403);
                 var (from,to)=action switch{"pause"=>(new[]{"pending","leased"},"paused"),"resume"=>(new[]{"paused"},"pending"),"retry"=>(new[]{"failed","blocked"},"pending"),_=>(Waiting,"cancelled")};
@@ -739,8 +739,9 @@ internal static partial class WhatsappApi
                     foreach(var j in rows)
                     {
                         if(j.Kind!="test"&&!TypeEnabled(setting,j.Kind))continue;
-                        var doc=j.Kind=="test"?null:Present(j.Kind,JsonNode.Parse(j.Payload) as JsonObject??new JsonObject());
-                        var pdf=doc is null?null:Convert.ToBase64String(Pdf(doc.Lines));
+                        var jobPayload=JsonNode.Parse(j.Payload) as JsonObject??new JsonObject();
+                        var doc=j.Kind=="test"?null:Present(j.Kind,jobPayload);
+                        var pdf=doc is null?null:Convert.ToBase64String(DocumentPdf(j.Kind,jobPayload,doc));
                         if(pdf is not null&&pdf.Length>10000000)
                         {
                             await using var fail=Cmd(db,tx,"UPDATE dbo.POS365_WhatsappJob SET State='failed',Error=N'El PDF excede el tamaño permitido.',UpdatedAt=SYSUTCDATETIME() WHERE JobId=@id AND State='pending'",("@id",j.Id));
