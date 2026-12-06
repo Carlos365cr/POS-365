@@ -586,6 +586,8 @@ for(const [button,type] of [[scannerSwitch,'scanner'],[scaleSwitch,'scale']]){
   show();sync();
   combos.set(select,sync);
  }
+ // Propiedad artículo uses the same typed filter for its Proveedor, Fabricante and Nuevo valor lists.
+ window.sqlEnhanceCombo=select=>{if(select instanceof HTMLSelectElement&&!combos.has(select))enhance(select);};
  function enhanceAll(){
   for(const name of comboNames){
    const select=form.elements[name];

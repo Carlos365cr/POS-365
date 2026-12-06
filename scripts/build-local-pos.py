@@ -1801,9 +1801,9 @@ replace("let pumping=false;const pump=async()=>{if(pumping||!navigator.onLine||w
 replace('<legend>Especificaciones</legend><div class="grid"><label>Volumen<input type="number" name="volumen" min="0" step="any" placeholder="Cantidad"></label><label>Unidad<select name="unidadVolumen"><option value="">Seleccionar</option><optgroup label="Peso"><option value="kg">kg</option><option value="g">g</option><option value="mg">mg</option></optgroup>',
  '<legend>Especificaciones</legend><div class="grid"><label>Peso<input type="number" name="volumen" min="0" step="any" placeholder="Cantidad"></label><label>Unidad<select name="unidadVolumen"><option value="">Seleccionar</option><optgroup label="Peso"><option value="kg">KG</option><option value="g">GR</option><option value="mg">MG</option></optgroup>')
 # Artículos -> Clasificación: no "Buscar" button beside Categoría 1-4 (the list already shows every category);
-# Propiedad artículo keeps its button for the batch value.
+# Propiedad artículo neither: its Nuevo valor list takes typed text, which covers every batch value.
 replace("for(const select of [...categoryLevels.map(l=>form.elements['categoria'+l]),root.querySelector('[data-prop-batch-value]')]){",
- "for(const select of [root.querySelector('[data-prop-batch-value]')]){")
+ "for(const select of []){")
 # Propiedad artículo: one search box (codes, name or supplier) instead of Código interno, Nombre, Código proveedor and
 # Código de barras; the dropdown filters stay as they are. It takes the whole first row of the filters.
 replace('<label>Código interno<input data-prop-filter="code" type="search"></label><label>Nombre<input data-prop-filter="name" type="search"></label><label>Código proveedor<input data-prop-filter="providerCode" type="search"></label><label>Código de barras<input data-prop-filter="barcode" type="search"></label>',
