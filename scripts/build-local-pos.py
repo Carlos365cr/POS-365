@@ -1329,6 +1329,15 @@ replace("root.querySelector('[data-annul-yes]').onclick=()=>{const record=record
  "root.querySelector('[data-annul-yes]').onclick=async()=>{const current=records.find(record=>record.id===selectedId);if(!current){annul.close();return;}const record=structuredClone(current);record.status='annulled';record.active=false;record.updatedAt=new Date().toISOString();const flag=record.fields.find(field=>field[0]==='activo');if(flag){flag[2]=false;}annul.close();try{const saved=await sqlContactSave(record);records=records.map(item=>item.id===saved.id?saved:item);clear();persist();showResult('Contacto anulado',saved.code+' · '+saved.name);}catch(e){showErrors([e.message]);}};")
 # The Compras XML supplier editor checks the records right after the save; wait for the SQL save first.
 replace("processButton.onclick=event=>{original.call(processButton,event);const contact=records.find(","processButton.onclick=async event=>{await original.call(processButton,event);const contact=records.find(")
+# Compras › Proveedor del XML: the way out is always at hand. "ESC · Cancelar y volver a Compras", the Esc key
+# (caught before any other screen's Esc handler, unless a list inside Contactos is open) and "No procesar"
+# all close the window without creating the supplier.
+replace("cancel.textContent='Cancelar y volver a Compras';","cancel.textContent='ESC · Cancelar y volver a Compras';cancel.setAttribute('aria-keyshortcuts','Escape');")
+replace("const processButton=root.querySelector('[data-process]'),original=processButton.onclick;let finished=false;const finish=contact=>{if(finished){return;}finished=true;processButton.onclick=original;",
+ "const processButton=root.querySelector('[data-process]'),original=processButton.onclick,noProcess=root.querySelector('[data-clear]'),originalNoProcess=noProcess.onclick;let finished=false;"
+ "const escape=event=>{if(event.key!=='Escape'||!editor.open||root.querySelector('dialog[open]'))return;event.preventDefault();event.stopImmediatePropagation();finish(null);};window.addEventListener('keydown',escape,true);"
+ "const finish=contact=>{if(finished){return;}finished=true;window.removeEventListener('keydown',escape,true);processButton.onclick=original;noProcess.onclick=originalNoProcess;")
+replace("cancel.onclick=()=>finish(null);editor.oncancel=","cancel.onclick=()=>finish(null);noProcess.onclick=()=>finish(null);editor.oncancel=")
 replace("restoreState(contactsHost.widgetState);\n})();","""restoreState(contactsHost.widgetState);
 const sqlContactSynced=new Map();
 async function sqlContactSave(record){
