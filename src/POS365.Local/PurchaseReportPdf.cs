@@ -119,7 +119,7 @@ internal static partial class WhatsappApi
         state=state switch{"active"=>"Procesado","annulled"=>"Anulado",""=>"Procesado",_=>state};
 
         // Columns of the lines (736 pt): label, width, right aligned.
-        var cols=new (string Title,double Width,bool Right)[]{("#",22,true),("Código",80,false),("Descripción",188,false),("Cantidad",48,true),("Cajas",36,true),("Costo unit.",60,true),("Desc. %",38,true),("Descuento",56,true),("Subtotal neto",64,true),("IVA %",30,true),("IVA",52,true),("Total",62,true)};
+        var cols=new (string Title,double Width,bool Right)[]{("#",20,true),("Código",76,false),("Descripción",152,false),("Cantidad",44,true),("Cajas",32,true),("Costo unit.",56,true),("Costo C/IVA",58,true),("Desc. %",40,true),("Descuento",54,true),("Subtotal neto",62,true),("IVA %",28,true),("IVA",52,true),("Total",62,true)};
         void TableHead()
         {
             Box(M,y,Right-M,18,Green);
@@ -198,7 +198,9 @@ internal static partial class WhatsappApi
             if(JsText(l["lot"]) is {Length:>0} lot)description+=" · Lote "+lot;
             var code=JsText(First(l["code"],l["barcode"]));
             var cells=new[]{(i+1).ToString(CultureInfo.InvariantCulture),code,description,Qty(Num(l["quantity"])),Num(l["boxes"]) is var bx&&bx>0?Qty(bx):"",
-                Num(l["cost"]).ToString("#,##0.00",CultureInfo.InvariantCulture),d1>0||d2>0?F(d1)+(d2>0?"+"+F(d2):""):"",Num(l["discountCents"])!=0?Amount(Num(l["discountCents"])):"",
+                Num(l["cost"]).ToString("#,##0.00",CultureInfo.InvariantCulture),
+                // Costo C/IVA as in the Compras screen: line total with VAT divided by the quantity.
+                Num(l["quantity"]) is var qn&&qn!=0?(Num(l["totalCents"])/100/qn).ToString("#,##0.00",CultureInfo.InvariantCulture):"",d1>0||d2>0?F(d1)+(d2>0?"+"+F(d2):""):"",Num(l["discountCents"])!=0?Amount(Num(l["discountCents"])):"",
                 Amount(net),F(rate),Amount(vat),Amount(Num(l["totalCents"]))};
             var described=Wrap(cells[2],7.5,cols[2].Width-8,false,3);
             var codeLines=Wrap(cells[1],7.5,cols[1].Width-8,false,2);
@@ -209,8 +211,8 @@ internal static partial class WhatsappApi
             for(var c=0;c<cols.Length;c++)
             {
                 var col=cols[c];
-                var lines=c==2?described:c==1?codeLines:[Fit(cells[c],7.5,col.Width-6,c==11)];
-                for(var k=0;k<lines.Count;k++)Text(lines[k],col.Right?x+col.Width-4:x+4,y+4+k*9.5,7.5,c==11,col.Right);
+                var lines=c==2?described:c==1?codeLines:[Fit(cells[c],7.5,col.Width-6,c==12)];
+                for(var k=0;k<lines.Count;k++)Text(lines[k],col.Right?x+col.Width-4:x+4,y+4+k*9.5,7.5,c==12,col.Right);
                 x+=col.Width;
             }
             y+=height;Rule(y);
@@ -228,13 +230,15 @@ internal static partial class WhatsappApi
         // Left box: Vía, Pedido, FOB and the comment, always shown (empty when not filled).
         const double tw=250;var lw=Right-M-tw-12;
         var comment=JsText(d["comment"]) is {Length:>0} cm?cm:Header("compraComentario");
-        var commentLines=comment.Length>0?Wrap(comment,8,lw-20,false,8):new List<string>();
-        var leftHeight=Math.Max(totalHeight,58+Math.Max(2,commentLines.Count)*11+8);
+        var commentLines=comment.Length>0?Wrap(comment,8,lw-20,false,4):new List<string>();
         // Sum of the line totals of the fund and credit articles, usually negative (shown in red).
         string[] specialCodes=["FMG","FMV","FMB","NC","D","UTC","TABLA","CE"];
         var specials=specialCodes.Select(code=>(Code:code,Cents:items.Where(l=>new[]{JsText(l["code"]),JsText(l["barcode"])}.Any(c=>string.Equals(c.Trim(),code,StringComparison.OrdinalIgnoreCase))).Sum(l=>Num(l["totalCents"])))).ToList();
         const double specialHeight=48;
-        if(y+12+Math.Max(totalHeight,leftHeight)+8+specialHeight>566){Finish();Begin();}
+        // Detalles + Sumatoria on the left and the totals on the right share the same top and bottom.
+        var leftHeight=Math.Max(totalHeight-8-specialHeight,58+Math.Max(1,commentLines.Count)*11+4);
+        var blockHeight=leftHeight+8+specialHeight;
+        if(y+12+blockHeight>566){Finish();Begin();}
         y+=12;
         var tx=Right-tw;var ty=y;
         Box(M,y,lw,leftHeight,null,Line);
@@ -253,7 +257,7 @@ internal static partial class WhatsappApi
         Rule(y+38,M+8,M+lw-8);
         Text("Comentario",M+8,y+44,8,false,false,Muted);
         var cy=y+57;foreach(var c in commentLines){Text(c,M+8,cy,8.5);cy+=11;}
-        var sy=y+Math.Max(totalHeight,leftHeight)+8;
+        var sy=y+leftHeight+8;
         Box(M,sy,lw,specialHeight,null,Line);
         Box(M,sy,lw,16,Soft);
         Text("SUMATORIA "+string.Join(" · ",specialCodes),M+8,sy+4.5,7.5,true,false,Green);
@@ -268,8 +272,10 @@ internal static partial class WhatsappApi
             var size=Width(amount,8.5,true)<=sw-6?8.5:7.5;
             Text(amount,sx+(sw-Width(amount,size,true))/2,sy+32,size,true,false,specials[k].Cents<0?"0.78 0.11 0.11":Ink);
         }
-        Box(tx,ty,tw,totalHeight,null,Line);
+        Box(tx,ty,tw,blockHeight,null,Line);
+        var bandY=ty+blockHeight-30-(xmlTotal is null?0:20);
         foreach(var (label,cents) in totals){Text(label,tx+10,ty+6,8.5,false,false,Muted);Text(Amount(cents),Right-10,ty+6,8.5,false,true);ty+=15;}
+        ty=Math.Max(ty,bandY);
         Box(tx,ty+6,tw,24,Green);
         Text("TOTAL "+currency,tx+10,ty+13,10,true,false,"1 1 1");
         Text(Amount(Num(d["totalCents"])),Right-10,ty+13,11,true,true,"1 1 1");
