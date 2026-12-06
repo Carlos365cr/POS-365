@@ -187,7 +187,7 @@ internal static partial class PurchaseOriginalApi
                 // The supplier keeps one article per Código proveedor (the same rule as Artículos).
                 string? owner=null;
                 await using(var other=Cmd(db,tx,"""
-                    SELECT TOP(1) p.Code+N' · '+p.Name FROM dbo.POS365_ProductField r WITH(UPDLOCK,HOLDLOCK)
+                    SELECT TOP(1) p.Code COLLATE DATABASE_DEFAULT+N' · '+p.Name COLLATE DATABASE_DEFAULT FROM dbo.POS365_ProductField r WITH(UPDLOCK,HOLDLOCK)
                     JOIN dbo.POS365_ProductField s ON s.ProductId=r.ProductId AND s.Section=N'General' AND s.FieldName=N'proveedor' AND LTRIM(RTRIM(s.FieldValue))=@supplier
                     JOIN dbo.POS365_Product p ON p.ProductId=r.ProductId AND p.DeletedAt IS NULL
                     WHERE r.Section=N'General' AND r.FieldName=N'referencia' AND LTRIM(RTRIM(r.FieldValue))=@code AND r.ProductId<>@id
@@ -214,7 +214,7 @@ internal static partial class PurchaseOriginalApi
             if(holder is not null)
             {
                 string other="";
-                await using(var name=Cmd(db,tx,"SELECT Code+N' · '+Name FROM dbo.POS365_Product WHERE ProductId=@id",("@id",holder.Value)))other=await name.ExecuteScalarAsync(ct) as string??"";
+                await using(var name=Cmd(db,tx,"SELECT Code COLLATE DATABASE_DEFAULT+N' · '+Name COLLATE DATABASE_DEFAULT FROM dbo.POS365_Product WHERE ProductId=@id",("@id",holder.Value)))other=await name.ExecuteScalarAsync(ct) as string??"";
                 Note("skipped","no se guardó: ya es del artículo "+other);
                 continue;
             }
