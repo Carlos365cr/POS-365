@@ -41,25 +41,26 @@ internal static partial class WhatsappApi
         333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
 
     // Código proveedor of each line: the code this supplier uses for the article (Artículos → Código proveedor);
-    // when the article has it only for another supplier, that one. Keyed by the internal code of the article.
+    // when the article has it only for another supplier, that one. Keyed by the article (lotProductKey), so an article
+    // still without Código interno also shows it.
     static async Task<IReadOnlyDictionary<string,string>?> SupplierCodes(SqlConnection db,SqlTransaction? tx,JsonObject payload,CancellationToken ct)
     {
         var data=payload["document"] as JsonObject??new JsonObject();
-        var codes=(data["lines"] as JsonArray??[]).OfType<JsonObject>().Select(l=>JsText(l["code"]).Trim()).Where(c=>c.Length is >0 and <=100).Distinct(StringComparer.OrdinalIgnoreCase).Take(2000).ToList();
+        var codes=(data["lines"] as JsonArray??[]).OfType<JsonObject>().Select(l=>Guid.TryParse(JsText(l["lotProductKey"]),out var g)?g:Guid.Empty).Where(g=>g!=Guid.Empty).Distinct().Take(2000).ToList();
         if(codes.Count==0)return null;
         var supplier=JsText((data["supplier"] as JsonObject)?["id"]).Trim();
         var found=new Dictionary<string,(string Code,bool Own)>(StringComparer.OrdinalIgnoreCase);
         try
         {
             await using var cmd=new SqlCommand("""
-                SELECT p.Code,LTRIM(RTRIM(r.FieldValue)),CASE WHEN LTRIM(RTRIM(ISNULL(s.FieldValue,N'')))=@s THEN 1 ELSE 0 END
+                SELECT CONVERT(nvarchar(36),p.ProductId),LTRIM(RTRIM(r.FieldValue)),CASE WHEN LTRIM(RTRIM(ISNULL(s.FieldValue,N'')))=@s THEN 1 ELSE 0 END
                 FROM dbo.POS365_Product p
                 JOIN dbo.POS365_ProductField r ON r.ProductId=p.ProductId AND r.Section=N'General' AND r.FieldName=N'referencia' AND LTRIM(RTRIM(r.FieldValue))<>N''
                 LEFT JOIN dbo.POS365_ProductField s ON s.ProductId=p.ProductId AND s.Section=N'General' AND s.FieldName=N'proveedor'
-                WHERE p.Code IN ({IN})
+                WHERE p.ProductId IN ({IN})
                 """.Replace("{IN}",string.Join(",",codes.Select((_,i)=>"@c"+i))),db,tx);
             cmd.Parameters.Add("@s",System.Data.SqlDbType.NVarChar,200).Value=supplier;
-            for(var i=0;i<codes.Count;i++)cmd.Parameters.Add("@c"+i,System.Data.SqlDbType.NVarChar,100).Value=codes[i];
+            for(var i=0;i<codes.Count;i++)cmd.Parameters.Add("@c"+i,System.Data.SqlDbType.UniqueIdentifier).Value=codes[i];
             await using var rd=await cmd.ExecuteReaderAsync(ct);
             while(await rd.ReadAsync(ct))
             {
@@ -231,7 +232,7 @@ internal static partial class WhatsappApi
             var description=JsText(l["name"]);
             if(JsText(l["lot"]) is {Length:>0} lot)description+=" · Lote "+lot;
             var internalCode=JsText(l["code"]).Trim();var barcode=JsText(l["barcode"]).Trim();
-            var providerCode=supplierCodes is not null&&internalCode.Length>0&&supplierCodes.TryGetValue(internalCode,out var pc)?pc:"";
+            var providerCode=supplierCodes is not null&&Guid.TryParse(JsText(l["lotProductKey"]),out var article)&&supplierCodes.TryGetValue(article.ToString(),out var pc)?pc:"";
             static string Dash(string v)=>v.Length>0?v:"—";
             var cells=new[]{(i+1).ToString(CultureInfo.InvariantCulture),Dash(internalCode),Dash(barcode),Dash(providerCode),description,Qty(Num(l["quantity"])),Num(l["boxes"]) is var bx&&bx>0?Qty(bx):"",
                 Num(l["cost"]).ToString("#,##0.00",CultureInfo.InvariantCulture),

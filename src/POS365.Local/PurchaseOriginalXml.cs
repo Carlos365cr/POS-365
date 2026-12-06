@@ -78,10 +78,7 @@ internal static partial class PurchaseOriginalApi
             ORDER BY p.Code
             """,("@supplier",articleSupplier)))
         await using(var rd=await read.ExecuteReaderAsync(ct))
-            while(await rd.ReadAsync(ct))supplierCodes.TryAdd(rd.GetString(0),rd.GetString(1)+" · "+rd.GetString(2));
-        long next;
-        await using(var max=Cmd(db,tx,"SELECT ISNULL(MAX(CONVERT(bigint,Code)),0) FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE Code NOT LIKE N'%[^0-9]%' AND LEN(Code) BETWEEN 1 AND 15"))
-            next=Convert.ToInt64(await max.ExecuteScalarAsync(ct));
+            while(await rd.ReadAsync(ct))supplierCodes.TryAdd(rd.GetString(0),rd.GetString(1).Length>0?rd.GetString(1)+" · "+rd.GetString(2):rd.GetString(2));
         foreach(var node in list)
         {
             if(node is not JsonObject a||Str(a["id"]) is not {Length:>4 and <=200} key||!key.StartsWith("xml-")||created.ContainsKey(key)
@@ -102,11 +99,12 @@ internal static partial class PurchaseOriginalApi
             if(barcode.Length>0&&(usedBarcodes.Contains(barcode)||await CodeUsed(db,tx,barcode,ct)))
                 throw new ArgumentException("El código de barras "+barcode+" de "+name+" ya está en otro artículo.");
             if(barcode.Length>0)usedBarcodes.Add(barcode);
-            string code;
-            do{next++;code=next.ToString(CultureInfo.InvariantCulture).PadLeft(5,'0');}while(await CodeUsed(db,tx,code,ct)||code==barcode);
+            // Schema 56: the system never invents a Código interno. The article is saved without it, with the code of
+            // the XML as its Código proveedor; the person assigns the internal code later in Artículos.
+            const string code="";
             SetGeneral(general,"codigo",code);SetGeneral(general,"barras",barcode);SetGeneral(general,"nombre",name);SetGeneral(general,"cabys",cabys);SetGeneral(general,"proveedor",articleSupplier);
             // The other commercial codes of the XML line go as extra codes, unless another article already has them.
-            var codes=new List<string>{code};
+            var codes=new List<string>();
             if(barcode.Length>0)codes.Add(barcode);
             foreach(var c in (a["codes"] as JsonArray)?.Select(Str)??[])
                 if(c.Trim() is {Length:>0 and <=100} extra&&extra!=browserCode&&!codes.Contains(extra,StringComparer.OrdinalIgnoreCase)&&!await CodeUsed(db,tx,extra,ct))codes.Add(extra);
@@ -115,7 +113,7 @@ internal static partial class PurchaseOriginalApi
             var other=new JsonObject{["promotions"]=a["promotions"]?.DeepClone()??new JsonObject{["scannerEnabled"]=false,["scaleEnabled"]=false},["origin"]="xml"};
             await CatalogApi.SaveNative(db,tx,new(new CatalogProduct(id,code,barcode,name,cabys,true,codes.ToArray(),[new CatalogPrice(0,null,"Colón")],null,null),
                 El(general),El(costs),El(prices),El(other),row.Rate),checkSupplierCode:false);
-            supplierCodes.TryAdd(Field("referencia"),code+" · "+name);
+            supplierCodes.TryAdd(Field("referencia"),name);
             created[key]=(id,code);
         }
         return created;

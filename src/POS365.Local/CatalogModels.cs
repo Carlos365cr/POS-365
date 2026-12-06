@@ -18,7 +18,8 @@ public static class CatalogValidation
                 throw new ArgumentException($"{field}: valor vacio, demasiado largo o con caracteres de control.");
             return s;
         }
-        var code=Text(p.Code,100,"Codigo",true);
+        // Schema 56: an article may have no Código interno yet (created from a purchase XML); the name is still required.
+        var code=Text(p.Code,100,"Codigo");
         var barcode=Text(p.Barcode,100,"Barras");
         var name=Text(p.Name,250,"Nombre",true);
         var cabys=Text(p.Cabys,13,"CABYS");

@@ -2444,6 +2444,14 @@ else:
                   '<div class="actions mail-settings-row"><label><input type="checkbox" data-mail-enabled>Habilitar envío</label><label>Cuenta<select data-mail-account></select></label>')]:
   assert old in s,old
   s=s.replace(old,new)
+ # Schema 56: a new article from a purchase XML gets no invented Código interno (the server saves it empty too);
+ # the code of the XML stays as its Código proveedor and the person assigns the internal code in Artículos.
+ for old,new in [("let next=Math.max(0,...xmlCatalogProducts().map(p=>/^\d+$/.test(p.code)?Number(p.code):0))+1;const code=String(next).padStart(5,'0'),id=",
+                  "const code='',id="),
+                 ("codes:[code,...(line.commercial||[]).filter(c=>c.code!==line.providerCode).map(c=>c.code)]",
+                  "codes:(line.commercial||[]).filter(c=>c.code!==line.providerCode).map(c=>c.code)")]:
+  assert s.count(old)==1,(s.count(old),old)
+  s=s.replace(old,new)
  # Some suppliers (MOLINOS DE COSTA RICA) write amounts without the zero before the point (.165, .00), which the XML
  # decimal type of Hacienda allows; read them as 0.165 instead of refusing the XML as "Importe XML inválido".
  for old,new in [("function xmlFixed(value){if(/^-\d/.test(String(value)))return -xmlFixed(String(value).slice(1));const text=String(value??'0').trim();if(text.length>40||!/^\d+(?:\.\d+)?$/.test(text)){throw new Error('Importe XML inválido.');}",
