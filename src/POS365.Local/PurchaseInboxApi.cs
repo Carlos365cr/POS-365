@@ -333,14 +333,33 @@ public static class PurchaseInboxApi
         });
         MapAccounts(group,app,cs);
         MailSyncApi.Map(app,group,cs);
-        group.MapGet("/",async(CancellationToken ct)=>{
+        // Buscar (Cargas XML): q matches emisor, receptor (name or cédula, with or without dashes), consecutivo or clave;
+        // from/to (yyyy-MM-dd) keep the documents whose Fecha falls in those days of Costa Rica. Without them, the 500
+        // most recent, as before.
+        group.MapGet("/",async(string? q,string? from,string? to,CancellationToken ct)=>{
+            var text=(q??"").Trim();if(text.Length>100)text=text[..100];
+            static DateTime? Day(string? v)=>DateTime.TryParseExact(v,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out var d)?d:null;
+            var fromDay=Day(from);var toDay=Day(to);
+            if(fromDay is not null&&toDay is not null&&fromDay>toDay)return Results.BadRequest(new{error="La fecha inicial no puede ser posterior a la final."});
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
             await using var cmd=new SqlCommand("""
                 SELECT TOP(500) i.DocumentKey,i.DocumentType,i.SupplierId,i.SupplierName,i.IssuedAt,i.Currency,i.Total,i.Status,i.ReceiverId,ISNULL(i.ReceiverName,N''),r.Status,r.Detail,i.XmlContent,ISNULL(i.SourceEmail,N''),ISNULL(p.Status,''),i.IsActive
                 FROM dbo.POS365_PurchaseInbox i LEFT JOIN dbo.POS365_PurchaseInboxResponse r ON r.DocumentKey=i.DocumentKey
                 LEFT JOIN dbo.POS365_Purchase p ON p.DocumentKey=i.DocumentKey
+                WHERE (@q=N'' OR i.SupplierName LIKE @like ESCAPE N'!' OR ISNULL(i.ReceiverName,N'') LIKE @like ESCAPE N'!' OR i.DocumentKey LIKE @like ESCAPE N'!'
+                       OR (@digits<>N'' AND (REPLACE(i.SupplierId,N'-',N'') LIKE @digitsLike OR REPLACE(i.ReceiverId,N'-',N'') LIKE @digitsLike OR i.DocumentKey LIKE @digitsLike)))
+                  AND (@from IS NULL OR CAST(SWITCHOFFSET(i.IssuedAt,'-06:00') AS date)>=@from)
+                  AND (@to IS NULL OR CAST(SWITCHOFFSET(i.IssuedAt,'-06:00') AS date)<=@to)
                 ORDER BY i.ReceivedAt DESC
                 """,db);
+            var digits=Regex.Replace(text,@"\D","");
+            static string Escape(string v)=>v.Replace("!","!!").Replace("%","!%").Replace("_","!_").Replace("[","![");
+            cmd.Parameters.Add("@q",SqlDbType.NVarChar,100).Value=text;
+            cmd.Parameters.Add("@like",SqlDbType.NVarChar,320).Value="%"+Escape(text)+"%";
+            cmd.Parameters.Add("@digits",SqlDbType.NVarChar,100).Value=digits.Length>=3?digits:"";
+            cmd.Parameters.Add("@digitsLike",SqlDbType.NVarChar,110).Value="%"+digits+"%";
+            cmd.Parameters.Add("@from",SqlDbType.Date).Value=(object?)fromDay??DBNull.Value;
+            cmd.Parameters.Add("@to",SqlDbType.Date).Value=(object?)toDay??DBNull.Value;
             var list=new List<(string Key,string Type,string SupplierId,string Supplier,DateTimeOffset Date,string Currency,decimal Total,string Status,string ReceiverId,string ReceiverName,string? Hacienda,string? Detail,InboxAmounts? Amounts,string Source,string Purchase,bool Active)>();
             await using(var rd=await cmd.ExecuteReaderAsync(ct))
                 while(await rd.ReadAsync(ct))

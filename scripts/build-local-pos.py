@@ -2444,6 +2444,25 @@ else:
                   '<div class="actions mail-settings-row"><label><input type="checkbox" data-mail-enabled>Habilitar envío</label><label>Cuenta<select data-mail-account></select></label>')]:
   assert old in s,old
   s=s.replace(old,new)
+ # Cargas XML · Buscar: emisor, receptor (name or cédula), consecutivo or clave; Enter or the Buscar button filters
+ # the SQL list, and "Con fechas" also keeps only the documents whose Fecha is between the two dates. Limpiar
+ # shows the most recent ones again.
+ for old,new in [('<input type="file" accept=".xml,application/xml,text/xml" multiple hidden data-inbox-file></div>',
+                  '<input type="file" accept=".xml,application/xml,text/xml" multiple hidden data-inbox-file></div>'
+                  '<form class="xml-inbox-search" data-inbox-search style="display:flex;align-items:end;gap:10px;flex-wrap:wrap;margin-top:10px">'
+                  '<label style="flex:1 1 320px;min-width:220px">Buscar<input type="search" data-inbox-q maxlength="100" placeholder="Emisor, receptor, cédula, consecutivo o clave" style="width:100%;box-sizing:border-box"></label>'
+                  '<label style="display:inline-flex;align-items:center;gap:6px;white-space:nowrap"><input type="checkbox" data-inbox-use-dates checked>Con fechas</label>'
+                  '<button type="submit">Buscar</button><button type="button" data-inbox-clear>Limpiar</button></form>'),
+                  ("main.querySelector('[data-inbox-summary]').textContent=rows.length+' comprobantes SQL (máximo 500)';",
+   "main.querySelector('[data-inbox-summary]').textContent=searching?(rows.length===0?'Sin comprobantes con esa búsqueda.':rows.length+(rows.length===1?' comprobante encontrado':' comprobantes encontrados')+(rows.length>=500?' (se muestran 500; afine la búsqueda).':'.')):rows.length+' comprobantes SQL (máximo 500)';"),
+                 ("async function refreshSql(){try{rows=await api('/api/purchases/inbox/');page=0;renderSql();}catch(e){status.textContent=e.message;}}",
+                  "const searchForm=main.querySelector('[data-inbox-search]'),searchText=main.querySelector('[data-inbox-q]'),searchDates=main.querySelector('[data-inbox-use-dates]');let searching=false;\n"
+                  "function inboxQuery(){if(!searching)return '';const q=new URLSearchParams();const t=searchText.value.trim();if(t)q.set('q',t);if(searchDates.checked){if(from.value)q.set('from',from.value);if(to.value)q.set('to',to.value);}const text=q.toString();return text?'?'+text:'';}\n"
+                  "async function refreshSql(){try{rows=await api('/api/purchases/inbox/'+inboxQuery());page=0;renderSql();}catch(e){status.textContent=e.message;}}\n"
+                  "searchForm.onsubmit=e=>{e.preventDefault();if(searchDates.checked&&from.value&&to.value&&from.value>to.value){status.textContent='La fecha inicial no puede ser posterior a la final.';return;}searching=Boolean(searchText.value.trim())||searchDates.checked;refreshSql();};\n"
+                  "main.querySelector('[data-inbox-clear]').onclick=()=>{searchText.value='';searching=false;refreshSql();searchText.focus();};")]:
+  assert s.count(old)==1,(s.count(old),old[:80])
+  s=s.replace(old,new)
  # Schema 56: a new article from a purchase XML gets no invented Código interno (the server saves it empty too);
  # the code of the XML stays as its Código proveedor and the person assigns the internal code in Artículos.
  for old,new in [("let next=Math.max(0,...xmlCatalogProducts().map(p=>/^\d+$/.test(p.code)?Number(p.code):0))+1;const code=String(next).padStart(5,'0'),id=",
