@@ -7,9 +7,22 @@ const propNormalize=s=>String(s??'').normalize('NFD').replace(/[\u0300-\u036f]/g
 const propQuery=s=>main.querySelector(s);
 async function propApi(path,opt){const r=await fetch('/api/catalog/'+path,{cache:'no-store',...opt});const d=await r.json().catch(()=>({}));if(!r.ok)throw Error(d.error||'HTTP '+r.status);return d;}
 function propMessage(msg){propStatus.textContent=msg;}
+// Proveedor and Fabricante are contacts (Contactos): the article keeps the contact's id and every list,
+// column, filter and batch change shows and uses the contact's name, the same as Artículos.
+let propContacts=new Map();
+const propNone=v=>!v||v==='Sin asignar';
+const propPartyName=id=>propNone(id)?'':propContacts.get(id)?.name||Array.from(form.elements.proveedor?.options||[]).concat(Array.from(form.elements.fabricante?.options||[])).find(o=>o.value===id)?.textContent||id;
+const propPartyLabel=id=>{const c=propContacts.get(id);return c?(c.code?c.code+' · ':'')+c.name:propPartyName(id);};
+function propPartyOptions(name,first,assign){
+ const flag=name==='proveedor'?'supplier':'manufacturer',ids=new Set();
+ for(const [id,c] of propContacts)if(c[flag]&&(!assign||c.active))ids.add(id);
+ if(!assign)for(const p of propRows){const v=propGeneral(p,name);if(!propNone(v))ids.add(v);}
+ return [new Option(first,''),new Option('Sin asignar','__none__'),...[...ids].map(id=>[id,propPartyLabel(id)]).sort((a,b)=>a[1].localeCompare(b[1],'es',{sensitivity:'base'})).map(([id,label])=>new Option(label,id))];
+}
 function propOptions(){
  for(const el of main.querySelectorAll('select[data-prop-filter]')){
   const old=el.value,key=el.dataset.propFilter,name=key==='supplier'?'proveedor':key;
+  if(name==='proveedor'||name==='fabricante'){el.replaceChildren(...propPartyOptions(name,'Todos',false));if([...el.options].some(o=>o.value===old))el.value=old;continue;}
   const values=new Set(propRows.map(p=>propGeneral(p,name)).filter(Boolean));
   for(const o of form.elements[name]?.options||[])if(o.value)values.add(o.value);
   el.replaceChildren(new Option('Todos',''),...[...values].sort().map(v=>new Option(v,v)));
@@ -19,6 +32,7 @@ function propOptions(){
 }
 function propBatchOptions(){
  const name=propQuery('[data-prop-batch-field]').value,target=propQuery('[data-prop-batch-value]'),old=target.value;
+ if(name==='proveedor'||name==='fabricante'){target.replaceChildren(...propPartyOptions(name,'Seleccione',true));if([...target.options].some(o=>o.value===old))target.value=old;return;}
  const values=new Set(propRows.map(p=>propGeneral(p,name)).filter(Boolean));
  for(const o of form.elements[name]?.options||[])if(o.value)values.add(o.value);
  target.replaceChildren(new Option('Seleccione',''),...[...values].sort().map(v=>new Option(v,v)));
@@ -98,7 +112,7 @@ function propPricing(p,driver,value){
  return {price,gain:cost!=null&&cost>0&&tax!=null?gainFromPrice(cost,p.includesVAT?tax:0,price):null};
 }
 const propCore=[
- ['Código interno',p=>p.code],['Nombre',p=>p.name],['Código proveedor',p=>propGeneral(p,'referencia')],['Código de barras',p=>p.barcode],['SKU',p=>propGeneral(p,'sku')],['Nombre adicional',p=>propGeneral(p,'nombre2')],['Proveedor',p=>propGeneral(p,'proveedor')],['CABYS',p=>p.cabys],
+ ['Código interno',p=>p.code],['Nombre',p=>p.name],['Código proveedor',p=>propGeneral(p,'referencia')],['Código de barras',p=>p.barcode],['SKU',p=>propGeneral(p,'sku')],['Nombre adicional',p=>propGeneral(p,'nombre2')],['Proveedor',p=>propPartyName(propGeneral(p,'proveedor'))],['Fabricante',p=>propPartyName(propGeneral(p,'fabricante'))],['CABYS',p=>p.cabys],
  ...[1,2,3,4].map(i=>['Categoría '+i,p=>propGeneral(p,'categoria'+i)]),
  ['Existencia',propStock],['Cantidad por caja',p=>{try{return getProductUnitsPerBox({details:{general:p.general,costs:p.costs,prices:p.prices}});}catch{return '';}}],
  ['% Gan.',p=>{try{return p.price==null?null:propPricing(p,'price',p.price).gain;}catch{return null;}}],['Precio 1',p=>p.price],['Costo sin IVA',propCost],['Costo con IVA',p=>{const c=propCost(p);return c==null||p.tax==null?null:c*(1+p.tax/100);}],
@@ -117,13 +131,13 @@ function propExtra(){
  return out;
 }
 // Buscar artículo: every typed word must appear in the codes, the name or the supplier (accents and case ignored).
-let propSupplierNames=new Map(),propSearchCache=new WeakMap();
-propApi('suppliers').then(d=>{propSupplierNames=new Map((d.items||[]).map(s=>[s.id,s.name||'']));propSearchCache=new WeakMap();if(propQuery('[data-prop-filter=q]').value.trim())propRender();}).catch(()=>{});
+let propSearchCache=new WeakMap();
+propApi('suppliers').then(d=>{propContacts=new Map((d.items||[]).map(s=>[s.id,s]));propSearchCache=new WeakMap();if(propRows.length){propOptions();propRender();}}).catch(()=>{});
+{const batchField=propQuery('[data-prop-batch-field]');if(![...batchField.options].some(o=>o.value==='proveedor'))batchField.prepend(new Option('Asignar proveedor','proveedor'));batchField.value='proveedor';}
 function propSearchText(p){
  let text=propSearchCache.get(p);
  if(text===undefined){
-  const supplier=propGeneral(p,'proveedor');
-  text=propNormalize([p.code,p.barcode,...(Array.isArray(p.codes)?p.codes:[]),propGeneral(p,'sku'),propGeneral(p,'referencia'),p.name,propGeneral(p,'nombre2'),supplier,propSupplierNames.get(supplier)||''].join(' '));
+  text=propNormalize([p.code,p.barcode,...(Array.isArray(p.codes)?p.codes:[]),propGeneral(p,'sku'),propGeneral(p,'referencia'),p.name,propGeneral(p,'nombre2'),propPartyLabel(propGeneral(p,'proveedor')),propPartyLabel(propGeneral(p,'fabricante'))].join(' '));
   propSearchCache.set(p,text);
  }
  return text;
@@ -131,7 +145,7 @@ function propSearchText(p){
 function propRender(){
  const filters=Object.fromEntries([...main.querySelectorAll('[data-prop-filter]')].map(i=>[i.dataset.propFilter,i.value]));
  const words=propNormalize(filters.q).split(/\s+/).filter(Boolean);
- propFiltered=propRows.filter(p=>(!propCodeList||propCodeKeys(p).some(k=>propCodeList.has(k)))&&(!propQuery('[data-prop-missing]').checked||!p.barcode)&&(!words.length||(text=>words.every(word=>text.includes(word)))(propSearchText(p)))&&(!filters.supplier||propGeneral(p,'proveedor')===filters.supplier)&&[1,2,3,4].every(i=>!filters['categoria'+i]||propGeneral(p,'categoria'+i)===filters['categoria'+i]));
+ propFiltered=propRows.filter(p=>(!propCodeList||propCodeKeys(p).some(k=>propCodeList.has(k)))&&(!propQuery('[data-prop-missing]').checked||!p.barcode)&&(!words.length||(text=>words.every(word=>text.includes(word)))(propSearchText(p)))&&[['supplier','proveedor'],['fabricante','fabricante']].every(([f,n])=>{const v=propGeneral(p,n);return !filters[f]||(filters[f]==='__none__'?propNone(v):v===filters[f]);})&&[1,2,3,4].every(i=>!filters['categoria'+i]||propGeneral(p,'categoria'+i)===filters['categoria'+i]));
  const cols=[...propCore,...propExtra()],head=propQuery('thead'),body=propQuery('tbody');head.replaceChildren();body.replaceChildren();
  const hr=document.createElement('tr');for(const label of ['Elegir',...cols.map(c=>c[0]),'Acción']){const th=document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
  const pages=Math.ceil(propFiltered.length/50);propPage=Math.max(0,Math.min(propPage,pages-1));
@@ -191,13 +205,14 @@ async function propLoad(){
 }
 async function propBatch(field,value,rows){
  if(propBusy||!rows.length)return;if(rows.length>5000){propMessage('Seleccione máximo 5000 artículos por operación.');return;}
- if(!await pos365Confirm('¿Aplicar '+field+' a '+rows.length+' artículos?',{ok:'Aplicar'}))return;
+ const party={proveedor:'el proveedor',fabricante:'el fabricante'}[field],what=party?(party+' «'+(value==='__none__'?'Sin asignar':propPartyName(value))+'»'):/^categoria\d$/.test(field)?'la '+field.replace('categoria','categoría ')+' «'+value+'»':field==='deletePhoto'?'eliminar imagen':field==='suspendPhoto'?'suspender imagen':field==='reactivatePhoto'?'reactivar imagen':field;
+ if(!await pos365Confirm('¿Aplicar '+what+' a '+rows.length+' artículos?',{ok:'Aplicar'}))return;
  propBusy=true;main.inert=true;
  try{const result=await propApi('properties/batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({field,value,items:rows.map(p=>({id:p.id,version:p.version}))})});propSelected.clear();await propLoad();propMessage(result.updated+' artículos actualizados en SQL.');}
  catch(e){propMessage('No se completó: '+e.message);}finally{propBusy=false;main.inert=false;propControls();}
 }
 propQuery('[data-prop-batch-field]').onchange=propBatchOptions;
-propQuery('[data-prop-batch-process]').onclick=()=>{const v=propQuery('[data-prop-batch-value]').value;if(!v){propMessage('Seleccione la nueva clasificación.');return;}propBatch(propQuery('[data-prop-batch-field]').value,v,propRows.filter(p=>propSelected.has(p.id)));};
+propQuery('[data-prop-batch-process]').onclick=()=>{const v=propQuery('[data-prop-batch-value]').value;if(!v){propMessage('Seleccione el nuevo valor.');return;}propBatch(propQuery('[data-prop-batch-field]').value,v,propRows.filter(p=>propSelected.has(p.id)));};
 propQuery('[data-prop-images-delete]').onclick=()=>propBatch('deletePhoto',null,propPhotos());
 propQuery('[data-prop-images-suspend]').onclick=()=>{const rows=propPhotos();propBatch(rows.every(p=>p.photoSuspended)?'reactivatePhoto':'suspendPhoto',null,rows);};
 propQuery('[data-prop-select-filtered]').onchange=e=>{for(const p of propFiltered)e.target.checked?propSelected.add(p.id):propSelected.delete(p.id);propRender();};

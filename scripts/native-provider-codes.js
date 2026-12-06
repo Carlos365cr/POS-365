@@ -8,11 +8,13 @@ async function refreshTwin(){
  if(sqlTwinLoading)return;sqlTwinLoading=true;main.querySelector('[data-twin-count]').textContent='Consultando SQL…';
  try{
   // Only the products with a Código proveedor come from SQL, not the whole catalog.
-  const products=await sqlModulesRead('&scope=providerCodes');
-  const contacts=products.filter(p=>p.supplierId&&p.supplierName).map(p=>({id:p.supplierId,code:p.supplierId,name:p.supplierName,supplier:true}));
+  // Proveedor and Fabricante are contacts of Contactos: their names come from the same list as Artículos.
+  const [products,parties]=await Promise.all([sqlModulesRead('&scope=providerCodes'),
+   fetch('/api/catalog/suppliers',{cache:'no-store'}).then(r=>r.ok?r.json():{items:[]}).then(d=>d.items||[]).catch(()=>[])]);
+  const contacts=parties.map(c=>({...c,code:c.code||c.id}));
   sqlTwinRows=getTwinCodeRows(products,contacts);
-  const byCode=new Map(products.map(p=>[p.code,p]));
-  for(const row of sqlTwinRows)row.manufacturer=byCode.get(row.code)?.general?.find(f=>f[0]==='fabricante')?.[1]||'';
+  const byCode=new Map(products.map(p=>[p.code,p])),byId=new Map(contacts.map(c=>[c.id,c]));
+  for(const row of sqlTwinRows){const id=String(byCode.get(row.code)?.general?.find(f=>f[0]==='fabricante')?.[1]||'').trim(),c=byId.get(id);row.manufacturer=c?c.code+' · '+c.name:id;}
   render();
  }catch(e){sqlTwinRows=[];render();main.querySelector('[data-twin-count]').textContent=e.message;}
  finally{sqlTwinLoading=false;}

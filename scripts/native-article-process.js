@@ -127,6 +127,8 @@ function sqlFillSuppliers(preferred){
  const select=form.elements.proveedor;if(!select)return;
  const current=preferred||select.value;
  for(const s of sqlSuppliers){
+  // Suppliers of Contactos (the same list as Propiedad artículo); an inactive one only when the article has it.
+  if(s.supplier===false||(s.active===false&&s.id!==current))continue;
   // Only the supplier's name is shown; its internal key stays as the option value.
   const text=s.name||s.id;
   const existing=Array.from(select.options).find(o=>o.value===s.id);

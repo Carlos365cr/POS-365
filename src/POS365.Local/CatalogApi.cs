@@ -229,7 +229,7 @@ public static class CatalogApi
                 SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Version,e.GeneralJson,e.PricesJson,
                        CASE WHEN CHARINDEX(N'"promotions"',e.OtherJson)>0 THEN e.OtherJson END,r.Amount,r.Currency,
                        CAST((SELECT i.Identifier AS c FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId ORDER BY i.Identifier FOR XML PATH(''),TYPE) AS nvarchar(max)),
-                       COALESCE(supplier.SupplierId,contact.Code),COALESCE(supplier.SupplierName,contact.Name),p.Weight,p.WeightUnit
+                       COALESCE(contact.Code,supplier.SupplierId),COALESCE(contact.Name,supplier.SupplierName),p.Weight,p.WeightUnit
                 FROM dbo.POS365_Product p
                 LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId
                 LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
@@ -413,11 +413,19 @@ public static class CatalogApi
         app.MapPost("/api/catalog/properties/batch",(PropertyBatch input)=>Guard(async()=>{
             if(input.Items is null || input.Items.Length is <1 or >5000 || input.Items.Select(x=>x.Id).Distinct().Count()!=input.Items.Length)
                 throw new ArgumentException("Seleccione entre 1 y 5000 artículos distintos.");
-            bool category=input.Field is "categoria1" or "categoria2" or "categoria3" or "categoria4";
+            bool party=input.Field is "proveedor" or "fabricante";
+            bool category=party || input.Field is "categoria1" or "categoria2" or "categoria3" or "categoria4";
             if(!category && input.Field is not ("deletePhoto" or "suspendPhoto" or "reactivatePhoto"))throw new ArgumentException("Operación inválida.");
             if(category && (string.IsNullOrWhiteSpace(input.Value)||input.Value.Length>250))throw new ArgumentException("Clasificación inválida.");
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
             await using var tx=(SqlTransaction)await db.BeginTransactionAsync();
+            // Proveedor and Fabricante hold a contact's id, as Artículos saves them; "__none__" leaves them unassigned.
+            var value=input.Value;
+            if(party && value=="__none__")value=input.Field=="proveedor"?"Sin asignar":"";
+            else if(party){
+                await using var check=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_Contact WHERE ContactId=@id AND Status='saved' AND IsActive=1 AND "+(input.Field=="proveedor"?"IsSupplier":"IsManufacturer")+"=1",("@id",value));
+                if((int)(await check.ExecuteScalarAsync())! == 0)throw new ArgumentException(input.Field=="proveedor"?"El proveedor no existe o está inactivo en Contactos.":"El fabricante no existe o está inactivo en Contactos.");
+            }
             foreach(var item in input.Items.OrderBy(x=>x.Id)){
                 var version=Convert.FromBase64String(item.Version);
                 await using(var lockCmd=Cmd(db,tx,"UPDATE dbo.POS365_Product SET UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id AND Version=@v",("@id",item.Id),("@v",version)))
@@ -428,13 +436,13 @@ public static class CatalogApi
                     await using(var read=Cmd(db,tx,"SELECT GeneralJson FROM dbo.POS365_ProductExtended WHERE ProductId=@id",("@id",item.Id)))raw=(string)(await read.ExecuteScalarAsync())!;
                     var array=System.Text.Json.Nodes.JsonNode.Parse(raw)!.AsArray();
                     var index=-1;for(int i=0;i<array.Count;i++)if(array[i] is System.Text.Json.Nodes.JsonArray a && a.Count>=3 && a[0]?.GetValue<string>()==input.Field){index=i;break;}
-                    if(index<0){index=array.Count;array.Add(new System.Text.Json.Nodes.JsonArray(System.Text.Json.Nodes.JsonValue.Create(input.Field),System.Text.Json.Nodes.JsonValue.Create(input.Value),null));}
-                    else array[index]!.AsArray()[1]=System.Text.Json.Nodes.JsonValue.Create(input.Value);
+                    if(index<0){index=array.Count;array.Add(new System.Text.Json.Nodes.JsonArray(System.Text.Json.Nodes.JsonValue.Create(input.Field),System.Text.Json.Nodes.JsonValue.Create(value),null));}
+                    else array[index]!.AsArray()[1]=System.Text.Json.Nodes.JsonValue.Create(value);
                     await using var update=Cmd(db,tx,"""
                         UPDATE dbo.POS365_ProductExtended SET GeneralJson=@json,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;
                         UPDATE dbo.POS365_ProductField SET FieldValue=@value,FieldName=@field,IsChecked=NULL WHERE ProductId=@id AND Section=N'General' AND FieldIndex=@index;
                         IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES(@id,N'General',@index,@field,@value,NULL);
-                        """,("@json",array.ToJsonString()),("@id",item.Id),("@value",input.Value),("@field",input.Field),("@index",index));
+                        """,("@json",array.ToJsonString()),("@id",item.Id),("@value",value),("@field",input.Field),("@index",index));
                     await update.ExecuteNonQueryAsync();
                 }else{
                     string raw;
@@ -449,14 +457,21 @@ public static class CatalogApi
             await tx.CommitAsync();return Results.Ok(new {updated=input.Items.Length});
         })).RequireAuthorization(p=>p.RequireRole("Admin"));
 
-        // Suppliers for the Proveedor list of Artículos (contacts are not in SQL yet; purchases
-        // posted from Compras register them here). Value = SupplierId, the same as the original.
+        // Suppliers and manufacturers: the contacts of Contactos (id = the value articles keep), plus any
+        // purchase-only supplier that is not a contact yet, so every saved value still shows a name.
         app.MapGet("/api/catalog/suppliers",()=>Guard(async()=>
         {
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
-            await using var cmd=Cmd(db,null,"SELECT SupplierId,SupplierName FROM dbo.POS365_PurchaseSupplier ORDER BY SupplierName,SupplierId");
+            await using var cmd=Cmd(db,null,"""
+                SELECT ContactId,ISNULL(Code,N''),ISNULL(Name,N''),IsSupplier,IsManufacturer,IsActive FROM dbo.POS365_Contact
+                WHERE Status='saved' AND (IsSupplier=1 OR IsManufacturer=1)
+                UNION ALL
+                SELECT s.SupplierId,N'',ISNULL(s.SupplierName,N''),CAST(1 AS bit),CAST(0 AS bit),CAST(1 AS bit) FROM dbo.POS365_PurchaseSupplier s
+                WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_Contact c WHERE c.ContactId=s.SupplierId)
+                ORDER BY 3,1
+                """);
             await using var rd=await cmd.ExecuteReaderAsync();var items=new List<object>();
-            while(await rd.ReadAsync())items.Add(new {id=rd.GetString(0),name=rd.GetString(1)});
+            while(await rd.ReadAsync())items.Add(new {id=rd.GetString(0),code=rd.GetString(1),name=rd.GetString(2),supplier=rd.GetBoolean(3),manufacturer=rd.GetBoolean(4),active=rd.GetBoolean(5)});
             return Results.Ok(new {items});
         }));
         app.MapGet("/api/catalog/native/{id:guid}",(Guid id)=>Guard(async()=>
@@ -577,13 +592,14 @@ public static class CatalogApi
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
             await using var cmd=Cmd(db,null,$"""
                 SELECT p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys,r.Amount,r.Currency,
-                    ISNULL(ref.FieldValue,N''),rep.FieldValue,pro.FieldValue,x.Exact,COUNT(*) OVER(),ISNULL(sup.FieldValue,N''),ISNULL(fab.FieldValue,N''),ISNULL(ps.SupplierName,N'')
+                    ISNULL(ref.FieldValue,N''),rep.FieldValue,pro.FieldValue,x.Exact,COUNT(*) OVER(),ISNULL(sup.FieldValue,N''),ISNULL(fab.FieldValue,N''),COALESCE(sc.Name,ps.SupplierName,N'')
                 FROM dbo.POS365_Product p
                 LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'referencia' ORDER BY f.FieldIndex) ref
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'Costos' AND f.FieldName=N'crc_reposicion' ORDER BY f.FieldIndex) rep
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'Costos' AND f.FieldName=N'crc_promedio' ORDER BY f.FieldIndex) pro
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'proveedor' ORDER BY f.FieldIndex) sup
+                LEFT JOIN dbo.POS365_Contact sc ON sc.ContactId=sup.FieldValue
                 LEFT JOIN dbo.POS365_PurchaseSupplier ps ON ps.SupplierId=sup.FieldValue
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'fabricante' ORDER BY f.FieldIndex) fab
                 CROSS APPLY (SELECT CASE WHEN @q<>N'' AND (p.Code=@q OR p.Barcode=@q OR ref.FieldValue=@q
