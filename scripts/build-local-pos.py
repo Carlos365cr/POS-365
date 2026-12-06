@@ -1336,11 +1336,12 @@ let sqlMatchStyle=null;
 function sqlEnsureMatchStyle(){
  if(sqlMatchStyle)return;
  sqlMatchStyle=document.createElement('style');
- sqlMatchStyle.textContent='#articulos-cedi .purchase-table tr[data-xml-match] input[aria-label="Ítem"]{background:light-dark(#ede9fe,#3b2a63)!important;color:light-dark(#5b21b6,#ddd6fe)!important;border-color:light-dark(#c4b5fd,#6d28d9)!important;font-weight:700}'
+ sqlMatchStyle.textContent='#articulos-cedi .purchase-table tr[data-xml-match] input[aria-label="Ítem"]{background:light-dark(#d8b4fe,#581c87)!important;color:light-dark(#3b0764,#f3e8ff)!important;border-color:light-dark(#9333ea,#c084fc)!important;font-weight:700}'
   +'#articulos-cedi .purchase-table td.sql-eye-cell{position:relative}#articulos-cedi .purchase-table td.sql-eye-cell>input{padding-right:22px}'
   +'#articulos-cedi .sql-xml-eye{position:absolute;right:3px;top:50%;transform:translateY(-50%);width:19px;height:19px;min-width:0;min-height:0;padding:0;margin:0;border:0;border-radius:4px;background:transparent;color:light-dark(#6d28d9,#c4b5fd);cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:none}'
+  +'#articulos-cedi .sql-xml-eye svg{display:block;flex:none;width:15px!important;height:15px!important;min-width:15px;max-width:none!important;max-height:none!important}'
   +'#articulos-cedi .sql-xml-eye:hover,#articulos-cedi .sql-xml-eye:focus-visible{background:light-dark(#ede9fe,#3b2a63)}'
-  +'#articulos-cedi .sql-match-dialog{width:min(1150px,96vw);max-width:96vw}#articulos-cedi .sql-match-dialog table{width:100%;border-collapse:collapse;font-size:13px}'
+  +'#articulos-cedi .sql-match-dialog{width:min(1150px,96vw);max-width:96vw}#articulos-cedi .sql-match-dialog table{table-layout:auto!important;width:max-content!important;min-width:100%;border-collapse:collapse;font-size:13px}'
   +'#articulos-cedi .sql-match-dialog th,#articulos-cedi .sql-match-dialog td{padding:5px 6px;border-bottom:1px solid light-dark(#e5e7eb,#374151);text-align:left;white-space:nowrap;vertical-align:middle}'
   +'#articulos-cedi .sql-match-dialog th{position:sticky;top:0;background:light-dark(#f9fafb,#1f2937)}#articulos-cedi .sql-match-dialog .num{text-align:right}#articulos-cedi .sql-match-dialog td.name{white-space:normal;min-width:220px}'
   +'#articulos-cedi .sql-match-dialog tbody tr{cursor:pointer}#articulos-cedi .sql-match-dialog tbody tr:hover,#articulos-cedi .sql-match-dialog tbody tr.current{background:light-dark(#f5f3ff,#2e2450)}';
