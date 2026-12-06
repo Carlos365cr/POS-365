@@ -50,7 +50,20 @@ internal static class CategoriesApi
         group.MapGet("",async Task<IResult> (CancellationToken ct)=>{
             try{
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-                return Results.Ok(new {items=await All(db,null,ct)});
+                var items=await All(db,null,ct);
+                // Articles that use each Artículos category: "level|name" -> count, with the exact name, the
+                // same comparison the exclusion check uses. Excluded articles have no fields left.
+                var usage=new Dictionary<string,int>(StringComparer.Ordinal);
+                await using(var cmd=Cmd(db,null,"""
+                    SELECT RIGHT(FieldName,1),FieldValue COLLATE Latin1_General_BIN2,COUNT(DISTINCT ProductId)
+                    FROM dbo.POS365_ProductField
+                    WHERE Section=N'General' AND FieldName IN(N'categoria1',N'categoria2',N'categoria3',N'categoria4')
+                      AND FieldValue NOT IN(N'',N'Sin asignar')
+                    GROUP BY RIGHT(FieldName,1),FieldValue COLLATE Latin1_General_BIN2
+                    """))
+                await using(var rd=await cmd.ExecuteReaderAsync(ct))
+                    while(await rd.ReadAsync(ct))usage[rd.GetString(0)+"|"+rd.GetString(1)]=rd.GetInt32(2);
+                return Results.Ok(new {items,usage});
             }catch(SqlException ex){app.Logger.LogWarning("Categories GET SQL {Number}",ex.Number);return Results.Json(new {error="No se pudieron consultar las categorías. Inicialice el esquema 14."},statusCode:503);}
         });
         group.MapPost("/save",async Task<IResult> (SaveRequest req,HttpContext context,CancellationToken ct)=>{
@@ -96,7 +109,7 @@ internal static class CategoriesApi
                         """,("@field","categoria"+old.Level),("@name",old.Name)))
                         products=(int)(await mark.ExecuteScalarAsync(ct))!;
                     if(products>0&&next is null)
-                        return Results.Conflict(new {error="Hay "+products+" productos aún clasificados con esta categoría. Cambie su clasificación para poder eliminarla."});
+                        return Results.Conflict(new {error="No se puede excluir: "+(products==1?"1 artículo usa":products.ToString("N0",CultureInfo.GetCultureInfo("es-CR"))+" artículos usan")+" esta categoría. Cámbieles la categoría (por ejemplo en Propiedad artículo) y vuelva a intentarlo."});
                     if(products>0&&next!.Level!=old.Level)
                     {
                         await using var busy=Cmd(db,tx,"""

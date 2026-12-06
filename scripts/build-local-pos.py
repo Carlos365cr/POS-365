@@ -1358,12 +1358,15 @@ window.sqlContactsSync=async()=>{
 # Categorías in SQL Server (schema 14): the directory loads from /api/categories, and saving waits
 # for the server, which also renames or reclassifies the products that use the category.
 replace("let categoryViewRefresh=()=>{};","""let categoryViewRefresh=()=>{};
+// Articles that use each Artículos category ("level|name" -> count), shown and checked by Categorías.
+let categoryUsage=new Map(),categoryLoadError='';
 async function sqlCategoryLoad(){
  try{
   const r=await fetch('/api/categories',{cache:'no-store'});const data=await r.json().catch(()=>({}));
   if(!r.ok)throw Error(data.error||'HTTP '+r.status);
+  categoryUsage=new Map(Object.entries(data.usage||{}));categoryLoadError='';
   categoryDirectory=data.items;refreshCategoryChoices();
- }catch(e){console.warn('Categorías SQL',e);}
+ }catch(e){console.warn('Categorías SQL',e);categoryLoadError=e.message;categoryViewRefresh();}
 }
 async function sqlCategorySave(operation,origin,next){
  const r=await fetch('/api/categories/save',{method:'POST',headers:{'Content-Type':'application/json'},
@@ -1373,12 +1376,12 @@ async function sqlCategorySave(operation,origin,next){
  const values=categoryLevels.map(level=>form.elements['categoria'+level].value);
  categoryDirectory=data.items;refreshCategoryChoices();
  categoryLevels.forEach((level,i)=>{const select=form.elements['categoria'+level];if([...select.options].some(o=>o.value===values[i]))select.value=values[i];});
- return data.category;
+ return data;
 }""")
-replace("""   await persistPurchaseConfirmed();
-   fill(next);notice.textContent=next?'Categoría guardada.':'Categoría eliminada.';""","""   const sqlSaved=await sqlCategorySave(op,origin,next);
-   fill(sqlSaved);notice.textContent=sqlSaved?'Categoría guardada en SQL Server.':'Categoría eliminada en SQL Server.';""")
-replace("if(op==='Exclusion'&&!applied){refusal","if(op==='Exclusion'){refusal")
+# Mantenimiento de categorías: the original screen is replaced by scripts/native-categories.js, which lists the
+# SQL categories with how many articles use each one and saves through sqlCategorySave.
+_a=s.index('function installCatalog(main){');_b=s.index('\nfunction surveySummary(',_a)
+s=s[:_a]+(root/'scripts/native-categories.js').read_text(encoding='utf-8')+s[_b:]
 replace("""installCatalog(root.querySelector('.categories-view'));
 installCategorySearch();""","""installCatalog(root.querySelector('.categories-view'));
 installCategorySearch();
