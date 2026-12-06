@@ -61,7 +61,16 @@ if '<head>' not in s: raise RuntimeError('No se encontro head')
 # The page is large and its markup is the old screen (title "Vista de prueba", the old Menú); the new menu is built
 # near the end. Until then only "Cargando POS 365…" shows, so the old menu never flashes after signing in. The
 # page shows once every script of the page has run (DOMContentLoaded), or at the latest after 20 seconds.
-boot_css="""<style id="pos365-boot">html:not(.pos365-ready) body>*{visibility:hidden!important}html:not(.pos365-ready) body::before{content:'Cargando POS 365…';position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;font:600 18px system-ui,sans-serif;color:#23633f;background:#f6f8f5;visibility:visible}</style><script>(()=>{const ready=()=>document.documentElement.classList.add('pos365-ready');addEventListener('DOMContentLoaded',()=>setTimeout(ready),{once:true});addEventListener('load',ready,{once:true});setTimeout(ready,20000);})();</script>"""
+boot_css="""<style id="pos365-boot">html:not(.pos365-ready) body>*{visibility:hidden!important}html:not(.pos365-ready) body::before{content:'Cargando POS 365…';position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;font:600 18px system-ui,sans-serif;color:#23633f;background:#f6f8f5;visibility:visible}</style><script>(()=>{const ready=()=>document.documentElement.classList.add('pos365-ready');
+// A closed session (for example after an update is published) made every screen show "HTTP 401". Any /api answer
+// 401 now shows one notice with a button to sign in again; the screens keep their own messages.
+const nativeFetch=window.fetch.bind(window);let notice=null;
+window.fetch=async(...args)=>{const response=await nativeFetch(...args);try{const url=new URL(typeof args[0]==='string'?args[0]:args[0]?.url||'',location.href);
+ if(response.status===401&&url.origin===location.origin&&url.pathname.startsWith('/api/')&&!url.pathname.startsWith('/api/auth/')&&!notice&&document.body){
+  notice=document.createElement('div');notice.setAttribute('role','alert');notice.style.cssText='position:fixed;top:12px;left:50%;transform:translateX(-50%);z-index:2147483646;display:flex;gap:12px;align-items:center;padding:10px 14px;border-radius:8px;background:#7a1f1f;color:#fff;font:600 15px system-ui,sans-serif;box-shadow:0 6px 18px #0004';
+  const text=document.createElement('span');text.textContent='Su sesión se cerró. Entre de nuevo para seguir trabajando; lo guardado no se pierde.';
+  const go=document.createElement('button');go.type='button';go.textContent='Entrar de nuevo';go.style.cssText='background:#fff;color:#7a1f1f;border:0;border-radius:6px;padding:6px 12px;font-weight:700;cursor:pointer';go.onclick=()=>{location.href='/login.html';};
+  notice.append(text,go);document.body.append(notice);}}catch{}return response;};addEventListener('DOMContentLoaded',()=>setTimeout(ready),{once:true});addEventListener('load',ready,{once:true});setTimeout(ready,20000);})();</script>"""
 s=s.replace('<head>','<head>'+boot_css+compat+handheld_compact_css,1)
 s=s.replace('__CODEX_VISUALIZATION_WIDGET_STATE__','{}')
 def replace(old,new):
@@ -539,7 +548,7 @@ const secure=location.protocol==='https:' || location.protocol==='http:';
 let savedAccounts=[];
 const picker=window.document.createElement('select');picker.setAttribute('aria-label','Correo para cargar XML');
 // The mail to load by hand sits with the dates and "Cargar XML desde correos"; Cuentas de correo only lists the accounts.
-{const label=window.document.createElement('label');label.className='xml-mail-picker';label.append('Correo',picker);const dates=from.closest('label');if(dates)dates.before(label);else accountBox.before(picker);}
+{const label=window.document.createElement('label');label.className='xml-mail-picker';label.append('Correo',picker);picker.style.cssText='width:auto;min-width:320px;max-width:100%';const dates=from.closest('label');if(dates)dates.before(label);else accountBox.before(picker);}
 const note=window.document.createElement('p');note.textContent='Agregue o quite cuentas aquí; el correo para cargar a mano se elige abajo, junto a las fechas. La sincronización automática corre en el servidor aunque esta pantalla esté cerrada.';if(location.protocol==='http:'){note.textContent+=' HTTP de pruebas: use datos y credenciales desechables.';}
 accountBox.after(note);
 addAccount.disabled=!secure;saveAccount.disabled=true;
@@ -646,7 +655,7 @@ from.value=cashOutToday().slice(0,8)+'01';to.value=cashOutToday();
 let rows=[],page=0,busy=false;mail.disabled=true;
 const head=main.querySelector('.xml-inbox-table thead'),body=main.querySelector('.xml-inbox-table tbody');
 const prev=main.querySelector('[data-inbox-prev]'),next=main.querySelector('[data-inbox-next]');
-const hr=window.document.createElement('tr');for(const label of ['Detalle','Estado SQL','Estado Hacienda','Tipo','Correo','Emisión','Cédula emisor','Emisor','Tipo de proveedor','Receptor','Clave electrónica','Moneda','Subtotal bruto','Descuento','Subtotal neto','IVA','Otros cargos','Total']){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
+const hr=window.document.createElement('tr');for(const label of ['Detalle','Estado SQL','Estado Hacienda','Tipo','Correo','Fecha','Cédula emisor','Emisor','Tipo de proveedor','Receptor','Clave electrónica','Moneda','Subtotal bruto','Descuento','Subtotal neto','IVA','Otros cargos','Total']){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
 async function showSqlLines(d){
  const lines=await api('/api/purchases/inbox/'+encodeURIComponent(d.key)+'/lines');
  // The SQL screen replaced the original module, which built this window; build it here the first time.
@@ -659,11 +668,21 @@ async function showSqlLines(d){
  dialog.querySelector('[data-inbox-document]').textContent=d.supplier+' · '+d.key+' · '+d.currency;
  const response=dialog.querySelector('[data-inbox-response]');if(response)response.hidden=true;
  const head=dialog.querySelector('thead'),body=dialog.querySelector('tbody');head.replaceChildren();body.replaceChildren();
- const max=Math.max(1,...lines.map(l=>l.codes.length));
- const headers=['Línea',...Array.from({length:max},(_,i)=>'Código '+(i+1)+' (tipo)'),'Nombre del producto','Cantidad','Unidad','Costo unitario','CABYS','IVA / impuestos (%)','Subtotal bruto','Descuento','Descuento efectivo (%)','Subtotal neto','Impuesto neto','Total línea'];
- const hr=window.document.createElement('tr');for(const label of headers){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
- for(const l of lines){const tr=window.document.createElement('tr');const discount=l.discount.reduce((a,v)=>a+Number(v||0),0);const rate=Number(l.gross)>0?(discount/Number(l.gross)*100).toFixed(2):'—';
- for(const v of [l.number,...Array.from({length:max},(_,i)=>l.codes[i]?l.codes[i].code+' ('+l.codes[i].type+')':'—'),l.name,l.quantity,l.unit,l.cost,l.cabys,l.taxes.map(t=>t.rate+' % [código '+t.code+']'+(t.exoneration?' · exoneración '+t.exoneration+' %':'')).join('; ')||'Sin impuesto',l.gross,discount,rate,l.net,l.netTax,l.total]){const td=window.document.createElement('td');td.textContent=v??'';tr.append(td);}body.append(tr);}
+ // Same table as the Excel and the PDF (scripts/native-xml-lines.js): IVA % only, 2 decimals, codes as text.
+ const table=xmlLinesTable(lines);
+ const hr=window.document.createElement('tr');for(const label of table.header){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
+ for(const row of table.rows){const tr=window.document.createElement('tr');
+ row.forEach((v,c)=>{const td=window.document.createElement('td');td.textContent=table.text.has(c)?(v||(c>0&&c<=table.max?'—':'')):xmlFixed(v);if(!table.text.has(c))td.style.textAlign='right';tr.append(td);});body.append(tr);}
+ // Descargar Excel / PDF of this XML, next to Regresar.
+ if(!dialog.querySelector('[data-inbox-export]')){
+  const close=dialog.querySelector('[data-inbox-close]');const tools=window.document.createElement('span');tools.style.cssText='display:inline-flex;gap:8px;align-items:center;flex-wrap:wrap;margin-left:auto;margin-right:8px';
+  tools.innerHTML='<span data-inbox-export-status role="status" style="font-size:12px"></span><button type="button" data-inbox-export="xlsx">Descargar Excel</button><button type="button" data-inbox-export="pdf">Descargar PDF</button>';
+  close.before(tools);
+  for(const button of tools.querySelectorAll('[data-inbox-export]'))button.onclick=async()=>{const current=dialog.xmlCurrent,note=tools.querySelector('[data-inbox-export-status]');if(!current)return;button.disabled=true;note.textContent='Preparando…';
+   try{if(button.dataset.inboxExport==='pdf')await xmlLinesPdfDownload(current.d,current.lines);else await xmlLinesExcel(current.d,current.lines);note.textContent='Descargado. Búsquelo en Descargas.';}
+   catch(e){note.textContent=e.message;}finally{button.disabled=false;}};
+ }
+ dialog.xmlCurrent={d,lines};const exportNote=dialog.querySelector('[data-inbox-export-status]');if(exportNote)exportNote.textContent='';
  const prior=dialog.querySelector('[data-sql-reconciliation]');if(prior)prior.remove();
  if(d.type==='FacturaElectronica'&&d.status==='Pending'){
   const panel=window.document.createElement('section');panel.dataset.sqlReconciliation='1';
@@ -694,15 +713,27 @@ function renderSql(){
  const bytes=new TextEncoder().encode(raw.xml);
  await openInboxDocumentInPurchases({type:d.type,originalXml:{filename:d.key+'.xml',byteLength:bytes.byteLength,base64:encodeXmlBytes(bytes)}});
  }catch(e){status.textContent=e.message;}finally{purchase.disabled=false;}
- };td.append(purchase);tr.append(td);
+ };td.append(purchase);
+ // Schema 51: Desactivar keeps the XML in the list (grey, Inactivo), out of Productos de los XML and of Compras; Activar undoes it.
+ if(d.active===false){purchase.disabled=true;tr.style.opacity='.55';}
+ const toggle=window.document.createElement('button');toggle.type='button';toggle.textContent=d.active===false?'Activar':'Desactivar';toggle.onclick=async()=>{
+ const activate=d.active===false;
+ if(!activate&&!await xmlAsk('¿Desactivar este XML?',d.supplier+'\n'+d.key+'\n\nSe queda en la lista en gris, no sale en Productos de los XML y no se puede ingresar como compra. Puede activarlo otra vez cuando quiera.','Sí, desactivar','No'))return;
+ toggle.disabled=true;
+ try{await api('/api/purchases/inbox/'+encodeURIComponent(d.key)+'/active',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({active:activate})});d.active=activate;renderSql();status.textContent=activate?'XML activado.':'XML desactivado. Puede activarlo otra vez con el botón Activar.';}
+ catch(e){toggle.disabled=false;status.textContent=e.message;await xmlAsk('No se pudo '+(activate?'activar':'desactivar'),e.message,'Entendido',null);}
+ };td.append(toggle);tr.append(td);
  // Schema 46: answer of Hacienda (its detail on hover) and the receiver with name and cédula.
  const receptor=(d.receiverName||'Sin nombre')+' · '+(d.receiverId||'sin cédula');
  // Short words for the state and the type; the amounts come from the XML (Subtotal neto is the total without IVA).
- const state={Pending:'Pendiente',Registered:'Ingresado'}[d.status]||d.status;
+ // An XML whose purchase was annulled in Compras shows Anulado.
+ const state=d.active===false?'Inactivo':d.purchaseStatus==='annulled'?'Anulado':{Pending:'Pendiente',Registered:'Ingresado'}[d.status]||d.status;
+ // Fecha: the issue day as the XML states it (its own time zone), day/month/year.
+ const day=/^(\d{4})-(\d{2})-(\d{2})/.exec(String(d.date||''));const issued=day?day[3]+'/'+day[2]+'/'+day[1]:String(d.date||'');
  const kind={FacturaElectronica:'FE',NotaCreditoElectronica:'NC',NotaDebitoElectronica:'ND',TiqueteElectronico:'TE'}[d.type]||'Otros';
  const money=v=>v==null?'—':Number(v).toFixed(2);
  // Correo: the mail account the XML was read from (schema 50); older ones get it when loaded again from their mail.
- const cells=[[state],[d.hacienda||'Pendiente',d.haciendaDetail],[kind,d.type],[d.sourceEmail||'Sin registro',d.sourceEmail?'':'Se guardó antes de registrar el correo; se completa al cargarlo otra vez desde su correo.'],[d.date],[d.supplierId],[d.supplier],[d.supplierKind||'No asignado'],[receptor],[d.key],[d.currency],[money(d.gross)],[money(d.discount)],[money(d.net)],[money(d.vat)],[money(d.other)],[d.total]];
+ const cells=[[state],[d.hacienda||'Pendiente',d.haciendaDetail],[kind,d.type],[d.sourceEmail||'Sin registro',d.sourceEmail?'':'Se guardó antes de registrar el correo; se completa al cargarlo otra vez desde su correo.'],[issued,String(d.date||'')],[d.supplierId],[d.supplier],[d.supplierKind||'No asignado'],[receptor],[d.key],[d.currency],[money(d.gross)],[money(d.discount)],[money(d.net)],[money(d.vat)],[money(d.other)],[d.total]];
  for(const [v,hint] of cells){const cell=window.document.createElement('td');cell.textContent=v??'';if(hint)cell.title=hint;tr.append(cell);}body.append(tr);
  }
  main.querySelector('[data-inbox-summary]').textContent=rows.length+' comprobantes SQL (máximo 500)';
@@ -772,7 +803,7 @@ next.parentElement.insertAdjacentHTML('afterend','<fieldset style="margin-top:14
   };
  }
 }
-'''+(root/'scripts/native-purchases.js').read_text(encoding='utf-8')+r'''
+'''+(root/'scripts/native-purchases.js').read_text(encoding='utf-8')+'\n'+(root/'scripts/native-xml-lines.js').read_text(encoding='utf-8')+r'''
 
 for(const other of menu.querySelectorAll('.menu-item')){if(other===item)continue;const previous=other.onclick;other.onclick=function(...args){main.hidden=true;item.classList.remove('selected');item.removeAttribute('aria-current');return previous?.apply(this,args);};}
 item.onclick=()=>{showConfiguration(false);for(const view of Array.from(root.children).filter(view=>view.tagName==='MAIN'))view.hidden=view!==main;menu.querySelectorAll('.menu-item').forEach(b=>{b.classList.remove('selected');b.removeAttribute('aria-current');});main.hidden=false;item.classList.add('selected');item.setAttribute('aria-current','page');refreshSql();loadPlan();loadAccounts().catch(e=>{status.textContent=e.message;mail.disabled=true;});};
@@ -863,16 +894,22 @@ record.sqlPrice1=sqlPrice1;
 // Articles created from the XML ("¿Desea crear este producto nuevo?") are saved in SQL with the purchase.
 const sqlNewIds=new Set((record.lines||[]).map(line=>String(line.xmlProductId||'')).filter(id=>id.startsWith('xml-')));
 record.sqlNewArticles=xmlPendingArticles.filter(p=>sqlNewIds.has(p.id)).map(p=>({id:p.id,name:p.name,cabys:p.cabys,codes:p.codes,general:p.details.general,costs:p.details.costs,prices:p.details.prices,promotions:p.details.promotions}));
+// "Buscar coincidencia": the XML code of each line linked by hand stays with the chosen article (Código proveedor when
+// it has none, otherwise Otros códigos). The new article it replaced is not created.
+const sqlMatchRows=returning?[]:[...main.querySelectorAll('.purchase-table tbody tr[data-xml-match]')];
+record.sqlCodeLinks=sqlMatchRows.map(row=>({product:row.dataset.xmlProductId||'',code:String(currentPurchaseXml?.rows[Number(row.dataset.xmlIndex)]?.providerCode||'').trim()})).filter(link=>link.product&&link.code);
+const sqlMatchOriginals=new Set(sqlMatchRows.map(row=>row.dataset.xmlMatchOriginal).filter(Boolean));
 status.textContent=returning?'Guardando devolución…':'Guardando compra…';
 const saved=await window.sqlPurchaseSave(record,editing?.record);
 const savedAt=editing?trialPurchases.findIndex(p=>p.id===editing.record.id):-1;
 if(savedAt>=0)trialPurchases[savedAt]=saved;else trialPurchases.push(saved);
 discardPurchaseDraft(false);
-xmlPendingArticles=xmlPendingArticles.filter(p=>!sqlNewIds.has(p.id));
+xmlPendingArticles=xmlPendingArticles.filter(p=>!sqlNewIds.has(p.id)&&!sqlMatchOriginals.has(p.id));
+const sqlLinkText=(saved.codeLinks||[]).length?' Códigos del XML: '+saved.codeLinks.map(l=>l.code+' en '+l.article+' ('+l.text+')').join('; ')+'.':'';
 refreshPurchaseLedger();refreshXmlInbox();
-status.textContent=(returning?'Devolución ':'Compra ')+saved.sequence+(editing?' modificada.':' registrada.')+' Existencias por bodega actualizadas en SQL.'+(saved.cashOutId&&saved.credit==='Contado'?' Salida de contado registrada en Control de salidas.':'');
+status.textContent=(returning?'Devolución ':'Compra ')+saved.sequence+(editing?' modificada.':' registrada.')+' Existencias por bodega actualizadas en SQL.'+(saved.cashOutId&&saved.credit==='Contado'?' Salida de contado registrada en Control de salidas.':'')+sqlLinkText;
 cashPurchaseSucceeded=Boolean(cashPurchaseReturn);dialog.querySelector('[data-result-close]').textContent=cashPurchaseSucceeded?'Aceptar':'Regresar';
-show((returning?'Devolución':'Compra')+(editing?' modificada correctamente':' ingresada correctamente'),saved.sequence+': documento guardado con su detalle y totales. No se emite una factura electrónica.',saved);
+show((returning?'Devolución':'Compra')+(editing?' modificada correctamente':' ingresada correctamente'),saved.sequence+': documento guardado con su detalle y totales. No se emite una factura electrónica.'+sqlLinkText,saved);
 documentMailPanel(dialog.querySelector('[data-purchase-report]'),{kind:'purchase',id:saved.id,version:saved.modifiedAt||saved.date},saved.supplier.email||'',true);
 """+s[purchase_b:]
 
@@ -900,6 +937,11 @@ replace("function resolveXmlProviderCode(products,code,supplier,contacts=[]){",
  "function sqlSupplierNameKey(value){let t=' '+String(value||'').normalize('NFD').replace(/\\p{M}/gu,'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim()+' ';let prev;do{prev=t;t=t.replace(/ (s a|sa|s r l|srl|ltda|limitada|sociedad anonima|de r l|inc) $/,' ');}while(t!==prev);return t.trim();}\nfunction resolveXmlProviderCode(products,code,supplier,contacts=[]){")
 replace("if(assigned===supplier.name){const sameName=contacts.filter(contact=>contact.name===supplier.name);return sameName.length===1&&sameName[0].id===supplier.id;}return false;});",
  "if(assigned===supplier.name){const sameName=contacts.filter(contact=>contact.name===supplier.name);return sameName.length===1&&sameName[0].id===supplier.id;}const imported=sqlSupplierNameKey(product.sqlSupplierName);if(imported&&/^CSV-/.test(assigned)){const fantasy=supplier.fields?.find(field=>field[0]==='nombre2')?.[1];return [supplier.name,fantasy].some(name=>sqlSupplierNameKey(name)===imported);}return false;});")
+# XML lines: the XML code kept in Otros códigos of an SQL article ("Buscar coincidencia") links the line by itself
+# when no article has it as Código proveedor of this supplier. The internal Código of another article does not count.
+replace("return false;});\n}\n\nfunction xmlProductKey(product)",
+ "return false;});\nif(sqlByProvider.length)return sqlByProvider;const sqlWanted=String(code).trim().toLowerCase();\nreturn products.filter(product=>product.sqlId&&String(product.code||'').trim().toLowerCase()!==sqlWanted&&(product.codes||[]).some(c=>String(c||'').trim().toLowerCase()===sqlWanted));\n}\n\nfunction xmlProductKey(product)")
+replace("if(!supplier||!code){return [];}\nreturn products.filter(product=>{const providerCode=","if(!supplier||!code){return [];}\nconst sqlByProvider=products.filter(product=>{const providerCode=")
 # Compras F5 from a line: Artículos opens with that line's article (Modificación) or a clean Inclusión for a new
 # article, and the line's code in Buscar artículo.
 replace("articleMenu.click();\nupdateArticleReturnButtons();\n}\nfunction updateArticleReturnButtons(){",
@@ -927,6 +969,8 @@ replace("record.sqlNewArticles=xmlPendingArticles.filter(p=>sqlNewIds.has(p.id))
 # Compras: the F8 "Cantidad por caja" window on Cant. x CJ is removed (no longer used); F5 keeps working.
 replace("""row.querySelector('[aria-label="Cant. x CJ"]').setAttribute('aria-keyshortcuts','F8');\nrow.querySelector('[aria-label="Cant. x CJ"]').title='Seleccione esta celda y presione F8 para modificar cantidad por caja';\n""","")
 replace("""document.addEventListener('keydown',event=>{\nif(!['F5','F8'].includes(event.key)||purchasesMain.hidden""","""document.addEventListener('keydown',event=>{\nif(event.key!=='F5'||purchasesMain.hidden""")
+# Compras XML: a line linked with "Buscar coincidencia" shows the code of the chosen SQL article.
+replace("field('Código').value=source.providerCode;","field('Código').value=row.dataset.xmlMatch!==undefined&&product?.code?product.code:source.providerCode;")
 replace("function addPurchaseRow(){"+chr(10)+"const row=document.createElement('tr');","function addPurchaseRow(){"+chr(10)+"sqlEnsureItemStyle();const row=document.createElement('tr');")
 # % GAN. actual of Compras: the same Precio 1 gain that Mantenimiento de artículos shows (calculated from the article's
 # Precio 1 and its current cost of the configured type, with its CABYS IVA). Imported articles have no stored gain.
@@ -1194,6 +1238,8 @@ function sqlMarkPurchaseItem(row,product){
   input.readOnly=!editable;
   if(editable&&!input.dataset.sqlNewEdit){input.dataset.sqlNewEdit='1';input.addEventListener('change',()=>sqlEditNewArticle(input,label));}
  }
+ if(row.dataset.xmlMatch!==undefined&&product&&item)item.title='Coincidencia elegida: '+[product.code,product.name].filter(Boolean).join(' · ');
+ sqlXmlEye(row,state);
 }
 // Aviso when the typed barcode belongs to an existing article: Regresar keeps the line as it was; the other button
 // opens that article in Mantenimiento de artículos (Modificación, as F5 does) so the XML or supplier code can be added.
@@ -1279,6 +1325,137 @@ function sqlEditNewArticle(input,label){
   set('caja',String(units));
   for(const r of rows){formatPurchaseNumber(r.querySelector('[aria-label="Cant. x CJ"]'),units);applyXmlPurchasePresentation(r);}
  }
+}
+// Compras XML "Buscar coincidencia": an orange line (new article, or without article) has an eye at the right of
+// Código de barras. It opens the articles of SQL whose code, barcode, other codes or supplier code (of any supplier) is
+// the code of the XML line, the same search as the Conciliación de artículos, and a search by name or code. The chosen
+// article replaces the line (Código, Código de barras, Nombre, Cant. x CJ, Existencia, % Gan. actual and Costo actual
+// come from SQL; Nombre and Cant. x CJ cannot be changed) and Ítem turns light purple. The XML quantity, cost, discounts
+// and IVA stay. No new article is created for it, and Procesar keeps the XML code with that article.
+let sqlMatchStyle=null;
+function sqlEnsureMatchStyle(){
+ if(sqlMatchStyle)return;
+ sqlMatchStyle=document.createElement('style');
+ sqlMatchStyle.textContent='#articulos-cedi .purchase-table tr[data-xml-match] input[aria-label="Ítem"]{background:light-dark(#ede9fe,#3b2a63)!important;color:light-dark(#5b21b6,#ddd6fe)!important;border-color:light-dark(#c4b5fd,#6d28d9)!important;font-weight:700}'
+  +'#articulos-cedi .purchase-table td.sql-eye-cell{position:relative}#articulos-cedi .purchase-table td.sql-eye-cell>input{padding-right:22px}'
+  +'#articulos-cedi .sql-xml-eye{position:absolute;right:3px;top:50%;transform:translateY(-50%);width:19px;height:19px;min-width:0;min-height:0;padding:0;margin:0;border:0;border-radius:4px;background:transparent;color:light-dark(#6d28d9,#c4b5fd);cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:none}'
+  +'#articulos-cedi .sql-xml-eye:hover,#articulos-cedi .sql-xml-eye:focus-visible{background:light-dark(#ede9fe,#3b2a63)}'
+  +'#articulos-cedi .sql-match-dialog{width:min(1150px,96vw);max-width:96vw}#articulos-cedi .sql-match-dialog table{width:100%;border-collapse:collapse;font-size:13px}'
+  +'#articulos-cedi .sql-match-dialog th,#articulos-cedi .sql-match-dialog td{padding:5px 6px;border-bottom:1px solid light-dark(#e5e7eb,#374151);text-align:left;white-space:nowrap;vertical-align:middle}'
+  +'#articulos-cedi .sql-match-dialog th{position:sticky;top:0;background:light-dark(#f9fafb,#1f2937)}#articulos-cedi .sql-match-dialog .num{text-align:right}#articulos-cedi .sql-match-dialog td.name{white-space:normal;min-width:220px}'
+  +'#articulos-cedi .sql-match-dialog tbody tr{cursor:pointer}#articulos-cedi .sql-match-dialog tbody tr:hover,#articulos-cedi .sql-match-dialog tbody tr.current{background:light-dark(#f5f3ff,#2e2450)}';
+ purchasesMain.append(sqlMatchStyle);
+}
+function sqlXmlEye(row,state){
+ const input=row.querySelector('[aria-label="Código de barras"]'),cell=input?.closest('td');if(!cell)return;
+ const wanted=row.dataset.xmlIndex!==undefined&&Boolean(currentPurchaseXml)&&(state==='new'||row.dataset.xmlMatch!==undefined);
+ let eye=cell.querySelector('.sql-xml-eye');
+ if(!wanted){eye?.remove();cell.classList.remove('sql-eye-cell');return;}
+ sqlEnsureMatchStyle();cell.classList.add('sql-eye-cell');
+ if(eye)return;
+ eye=document.createElement('button');eye.type='button';eye.className='sql-xml-eye';eye.title='Buscar coincidencia';eye.setAttribute('aria-label','Buscar coincidencia');eye.tabIndex=-1;
+ eye.innerHTML='<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>';
+ eye.addEventListener('mousedown',event=>event.preventDefault());
+ eye.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();sqlOpenXmlMatch(row);});
+ cell.append(eye);
+}
+function sqlXmlRowsByKey(key){return [...purchasesMain.querySelectorAll('.purchase-table tbody tr')].filter(r=>r.dataset.xmlIndex!==undefined&&currentPurchaseXml.mapping[Number(r.dataset.xmlIndex)]===key);}
+function sqlMatchSupplierName(product){
+ const value=purchaseSupplierValue(product);if(!value||value==='Sin asignar')return '';
+ const contact=(captureContactsState()?.records||[]).find(c=>c.id===value);
+ return contact?.name||product.sqlSupplierName||value;
+}
+function sqlMatchNumber(value,decimals){return value===null||value===undefined||value===''||!Number.isFinite(Number(value))?'':Number(value).toLocaleString('es-CR',{minimumFractionDigits:decimals,maximumFractionDigits:decimals});}
+function sqlOpenXmlMatch(row){
+ if(!currentPurchaseXml||row.dataset.xmlIndex===undefined)return;
+ const index=Number(row.dataset.xmlIndex),source=currentPurchaseXml.rows[index];if(!source)return;
+ sqlEnsureMatchStyle();
+ const matched=row.dataset.xmlMatch!==undefined,currentKey=matched?currentPurchaseXml.mapping[index]:'';
+ const dialog=document.createElement('dialog');dialog.className='cabys-dialog sql-match-dialog';dialog.setAttribute('aria-labelledby','sql-match-title');
+ dialog.innerHTML='<h3 id="sql-match-title" style="margin:0 0 6px">Buscar coincidencia</h3><p data-line style="margin:0 0 8px"></p>'
+  +'<label style="display:flex;gap:8px;align-items:center;margin:0 0 6px">Buscar <input type="search" data-q placeholder="Nombre o código del artículo" autocomplete="off" style="flex:1;min-width:0"></label>'
+  +'<p data-note role="status" style="margin:0 0 6px;opacity:.85"></p>'
+  +'<div style="max-height:min(420px,52vh);overflow:auto"><table><thead><tr><th>Código</th><th>Código de barras</th><th>Código proveedor</th><th>Nombre</th><th>Proveedor</th><th class="num">Cant. x CJ</th><th class="num">Existencia</th><th class="num">Costo actual S/IVA</th><th></th></tr></thead><tbody></tbody></table></div>'
+  +'<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:10px"><button type="button" data-unmatch hidden>Quitar coincidencia</button><button type="button" data-esc title="Salir sin cambiar la línea (tecla Esc)">ESC</button></div>';
+ const q=dialog.querySelector('[data-q]'),note=dialog.querySelector('[data-note]'),body=dialog.querySelector('tbody'),unmatch=dialog.querySelector('[data-unmatch]');
+ dialog.querySelector('[data-line]').textContent='Línea '+(index+1)+' del XML · Código '+source.providerCode+' · '+source.name;
+ let items=[],current=0,seq=0,timer=0;
+ const close=()=>{clearTimeout(timer);seq++;dialog.close();dialog.remove();row.querySelector('[aria-label="Cantidad"]')?.focus({preventScroll:true});};
+ const choose=product=>{close();sqlApplyXmlMatch(row,product);};
+ const paint=()=>{[...body.rows].forEach((tr,i)=>tr.classList.toggle('current',i===current));body.rows[current]?.scrollIntoView({block:'nearest'});};
+ const render=list=>{
+  items=list.filter(p=>p&&p.sqlId);current=0;body.replaceChildren();
+  for(const product of items){
+   const tr=document.createElement('tr');
+   const cells=[product.code,product.barcode,String(product.details?.general?.find(f=>f[0]==='referencia')?.[1]||''),product.name,sqlMatchSupplierName(product),
+    sqlMatchNumber(getProductUnitsPerBox(product),0),sqlMatchNumber(purchaseWarehouseStock(product),2),sqlMatchNumber(getProductCurrentCost(product,costBasis.value),2)];
+   cells.forEach((value,i)=>{const td=document.createElement('td');td.textContent=value||'';if(i===3)td.className='name';if(i>=5)td.className='num';tr.append(td);});
+   const td=document.createElement('td'),pick=document.createElement('button');pick.type='button';pick.className='primary';
+   pick.textContent=product.id===currentKey?'Elegida':'Elegir';pick.disabled=product.id===currentKey;td.append(pick);tr.append(td);
+   tr.onclick=()=>{if(product.id!==currentKey)choose(product);};
+   body.append(tr);
+  }
+  paint();
+ };
+ const fetchItems=async params=>{
+  const r=await fetch('/api/purchases/original/products?'+new URLSearchParams(params),{cache:'no-store'});
+  if(r.status===401||r.status===403)throw Error('Su sesión se cerró. Entre de nuevo al sistema y vuelva a cargar el XML.');
+  if(!r.ok)throw Error('No se pudo buscar en SQL (error '+r.status+'). Intente de nuevo.');
+  return (await r.json()).items||[];
+ };
+ const codes=[...new Set([source.providerCode,...(source.commercial||[]).map(c=>c.code)].map(c=>String(c||'').trim()).filter(Boolean))];
+ const auto=async()=>{
+  const my=++seq;note.textContent='Buscando coincidencias en SQL…';
+  try{
+   const found=new Map();
+   for(const code of codes)for(const product of await fetchItems({code}))found.set(product.id,product);
+   if(my!==seq)return;render([...found.values()]);
+   note.textContent=found.size?found.size+(found.size===1?' coincidencia':' coincidencias')+' en SQL para el código '+codes.join(', ')+'. Elija la línea del artículo.':'No hay coincidencias en SQL para el código '+codes.join(', ')+'. Busque por nombre o código.';
+  }catch(error){if(my===seq){render([]);note.textContent=error.message;}}
+ };
+ q.addEventListener('input',()=>{
+  clearTimeout(timer);const text=q.value.trim();
+  if(!text){auto();return;}
+  timer=setTimeout(async()=>{
+   const my=++seq;note.textContent='Buscando…';
+   try{const list=await fetchItems({q:text});if(my!==seq)return;render(list);note.textContent=list.length?list.length+(list.length>=100?' o más':'')+(list.length===1?' artículo encontrado.':' artículos encontrados.'):'No se encontró ningún artículo con "'+text+'".';}
+   catch(error){if(my===seq){render([]);note.textContent=error.message;}}
+  },300);
+ });
+ q.addEventListener('keydown',event=>{
+  if(event.key==='ArrowDown'&&items.length){event.preventDefault();current=Math.min(items.length-1,current+1);paint();}
+  else if(event.key==='ArrowUp'&&items.length){event.preventDefault();current=Math.max(0,current-1);paint();}
+  else if(event.key==='Enter'){event.preventDefault();const product=items[current];if(product&&product.id!==currentKey)choose(product);}
+ });
+ dialog.addEventListener('cancel',event=>{event.preventDefault();close();});
+ dialog.querySelector('[data-esc]').onclick=close;
+ unmatch.hidden=!matched;
+ unmatch.onclick=()=>{close();sqlRemoveXmlMatch(row);};
+ purchasesMain.append(dialog);dialog.showModal();q.focus();auto();
+}
+function sqlApplyXmlMatch(row,product){
+ if(!currentPurchaseXml||row.dataset.xmlIndex===undefined)return;
+ const index=Number(row.dataset.xmlIndex),key=currentPurchaseXml.mapping[index]||'',matched=row.dataset.xmlMatch!==undefined;
+ // The lines that share the new article of this XML code change together; a line without article changes alone.
+ const rows=key?sqlXmlRowsByKey(key).filter(r=>(r.dataset.xmlMatch!==undefined)===matched):[row];
+ const original=matched?row.dataset.xmlMatchOriginal||'':key;
+ savedTrialProducts.set(product.barcode||product.id,product);
+ for(const r of rows){r.dataset.xmlMatch='1';r.dataset.xmlMatchOriginal=original;populateXmlPurchaseRow(r,product);}
+ const status=purchasesMain.querySelector('[data-purchase-status]');
+ if(status)status.textContent=(rows.length===1?'Línea vinculada':rows.length+' líneas vinculadas')+' por coincidencia al artículo '+[product.code,product.name].filter(Boolean).join(' · ')+'. Al Procesar, el código '+currentPurchaseXml.rows[index].providerCode+' del XML queda guardado en ese artículo.';
+}
+function sqlRemoveXmlMatch(row){
+ if(!currentPurchaseXml||row.dataset.xmlMatch===undefined)return;
+ const key=currentPurchaseXml.mapping[Number(row.dataset.xmlIndex)]||'',original=row.dataset.xmlMatchOriginal||'';
+ const rows=sqlXmlRowsByKey(key).filter(r=>r.dataset.xmlMatch!==undefined&&(r.dataset.xmlMatchOriginal||'')===original);
+ const back=original?pendingProduct(original):null;
+ for(const r of rows){
+  delete r.dataset.xmlMatch;delete r.dataset.xmlMatchOriginal;
+  if(back)populateXmlPurchaseRow(r,back);
+  else{currentPurchaseXml.mapping[Number(r.dataset.xmlIndex)]=null;populateXmlPurchaseRow(r);applyXmlPurchasePresentation(r);}
+ }
+ const status=purchasesMain.querySelector('[data-purchase-status]');
+ if(status)status.textContent='Coincidencia quitada: la línea quedó como venía del XML.';
 }
 function showPurchaseCurrentGain(row,product){
 sqlMarkPurchaseItem(row,product);
@@ -1633,6 +1810,31 @@ function documentServiceRequest(service,body,query={}){
  if(window.parent===window&&service==='pos365-document-mail')return sqlDocumentMailRequest(body,query);
  if(window.parent===window)return Promise.reject(Object.assign(Error('Función pendiente de migración a SQL Server.'),{httpStatus:501}));
 """)
+# Envío por WhatsApp · a quién se envía cada tipo (schema 52): two groups of administración mobiles written once
+# (Compras y proveedores, Control de salidas) and, in each type card, "Enviar a": the client in Contactos or a group.
+replace("for(const [kind,label]of Object.entries(whatsappKinds)){const el=document.createElement('label');el.className='wa-switch';const input=document.createElement('input');input.type='checkbox';input.dataset.waKind=kind;el.append(input,document.createTextNode(label));q('[data-wa-types]').append(el);}",
+ r'''{const groups=document.createElement('div');groups.className='wa-groups';groups.innerHTML='<h4>Grupos de celulares de administración</h4><p class="wa-muted">Escriba los celulares de cada grupo separados con punto y coma (por ejemplo 8888-8888; 8777-7777). Cada tipo de documento elige abajo si va al cliente o a uno de estos grupos.</p>';
+ for(const [group,label] of [['purchases','Grupo Compras y proveedores'],['cash-out','Grupo Control de salidas']]){const l=document.createElement('label');l.textContent=label;const i=document.createElement('input');i.dataset.waGroup=group;i.placeholder='8888-8888; 8777-7777';i.maxLength=500;i.autocomplete='off';l.append(i);groups.append(l);}
+ q('[data-wa-types]').before(groups);}
+ for(const [kind,label]of Object.entries(whatsappKinds)){const card=document.createElement('div');card.className='wa-type';const el=document.createElement('label');el.className='wa-switch';const input=document.createElement('input');input.type='checkbox';input.dataset.waKind=kind;el.append(input,document.createTextNode(label));
+ const toLabel=document.createElement('label');toLabel.textContent='Enviar a';const to=document.createElement('select');to.dataset.waTo=kind;for(const [v,t] of [['contact','Cliente (celular en Contactos)'],['purchases','Grupo Compras y proveedores'],['cash-out','Grupo Control de salidas']])to.add(new Option(t,v));toLabel.append(to);
+ card.append(el,toLabel);q('[data-wa-types]').append(card);}
+ {const st=document.createElement('style');st.textContent='.whatsapp-view .wa-groups{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin:16px 0 0;padding:12px;border:1px solid var(--wa-line);border-radius:7px}.whatsapp-view .wa-groups h4,.whatsapp-view .wa-groups p{grid-column:1/-1;margin:0}.whatsapp-view .wa-groups input{width:100%;max-width:none;box-sizing:border-box}.whatsapp-view .wa-types .wa-type{display:grid;gap:8px;align-content:start;padding:12px;border:1px solid var(--wa-line);border-radius:7px;background:var(--wa-soft);min-width:0}.whatsapp-view .wa-types .wa-type label{padding:0;border:0;background:none}.whatsapp-view .wa-types .wa-type select{width:100%;max-width:none;box-sizing:border-box}@media(max-width:640px){.whatsapp-view .wa-groups{grid-template-columns:1fr}}';main.append(st);}
+ main.addEventListener('input',event=>{if(event.target.matches('[data-wa-group]'))dirty=true;});''')
+replace("main.querySelectorAll('[data-wa-kind]').forEach(input=>{if(!dirty)input.checked=!!c.types[input.dataset.waKind];input.disabled=!c.mayConfigure;});",
+ "main.querySelectorAll('[data-wa-kind]').forEach(input=>{if(!dirty)input.checked=!!c.types[input.dataset.waKind];input.disabled=!c.mayConfigure;});main.querySelectorAll('[data-wa-to]').forEach(to=>{if(!dirty&&c.recipients?.kinds?.[to.dataset.waTo])to.value=c.recipients.kinds[to.dataset.waTo];to.disabled=!c.mayConfigure;});main.querySelectorAll('[data-wa-group]').forEach(input=>{if(!dirty)input.value=c.recipients?.groups?.[input.dataset.waGroup]||'';input.disabled=!c.mayConfigure;});")
+replace("await request({action:'settings',version:config.version,enabled:q('[data-wa-enabled]').checked,paused:config.paused,types,...extra});",
+ "const recipients={groups:Object.fromEntries([...main.querySelectorAll('[data-wa-group]')].map(i=>[i.dataset.waGroup,i.value])),kinds:Object.fromEntries([...main.querySelectorAll('[data-wa-to]')].map(s=>[s.dataset.waTo,s.value]))};await request({action:'settings',version:config.version,enabled:q('[data-wa-enabled]').checked,paused:config.paused,types,recipients,...extra});")
+# Pausar / Reanudar cola keeps the saved recipients (undefined is left out of the request).
+replace("saveConfig({paused:!config.paused,types:config.types,enabled:config.enabled})","saveConfig({paused:!config.paused,types:config.types,enabled:config.enabled,recipients:undefined})")
+replace("event.target.matches('[data-wa-kind],[data-wa-enabled],[data-wa-device]')","event.target.matches('[data-wa-kind],[data-wa-enabled],[data-wa-device],[data-wa-to],[data-wa-group]')")
+replace("Cada documento toma el celular de su cliente o proveedor; no modifica sus montos ni movimientos.","Los documentos de clientes van al celular del cliente en Contactos; los de compras, proveedores y salidas van a los grupos de administraci\u00f3n. No modifica montos ni movimientos.")
+# Guardar activación: the result also shows next to the button (the notice at the top is out of sight at the bottom of the list).
+replace("q('[data-wa-save-types]').onclick=()=>run(()=>saveConfig());",
+ r'''q('[data-wa-save-types]').onclick=()=>run(async()=>{const button=q('[data-wa-save-types]');let note=q('[data-wa-save-note]');if(!note){note=document.createElement('p');note.dataset.waSaveNote='';note.setAttribute('role','status');note.style.cssText='margin:8px 0 0;font-weight:600';button.after(note);}
+ note.style.color='';note.textContent='Guardando…';
+ try{await saveConfig();note.style.color='var(--wa-ok,#1f6f43)';note.textContent='✓ Configuración guardada ('+new Date().toLocaleTimeString('es-CR',{hour:'2-digit',minute:'2-digit'})+').';}
+ catch(error){note.style.color='#b42318';note.textContent=error.message||'No se pudo guardar.';throw error;}});''')
 # CXP in SQL Server (schema 21): the credit purchases are the invoices, payments are real records
 # (no 20-payment demo limit) and the server writes the linked Control de salidas entry and the
 # purchase balance in the same transaction, replacing the original's snapshot and syncCxpCashOut.
@@ -2003,7 +2205,7 @@ else:
                  ('Enviar por Gmail al procesar','Enviar por correo al procesar'),
                  # One tidy line: the check beside its words, "Cuenta" beside its list, all centered with the buttons.
                  ('<div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><label><input type="checkbox" data-mail-enabled> Habilitar envío</label><label>Cuenta<select data-mail-account></select></label>',
-                  '<style>.document-mail-settings .mail-settings-row{display:flex;gap:8px 14px;flex-wrap:wrap;align-items:center}.document-mail-settings .mail-settings-row>label{display:inline-flex!important;flex-direction:row!important;align-items:center;gap:6px;margin:0!important;white-space:nowrap}.document-mail-settings .mail-settings-row>label>input[type=checkbox]{margin:0;width:auto}.document-mail-settings .mail-settings-row>label>select{width:auto;min-width:240px}</style>'
+                  '<style>.document-mail-settings .mail-settings-row{display:flex;gap:8px 14px;flex-wrap:wrap;align-items:center}.document-mail-settings .mail-settings-row>label{display:inline-flex!important;flex-direction:row!important;align-items:center;gap:6px;margin:0!important;white-space:nowrap}.document-mail-settings .mail-settings-row>label>input[type=checkbox]{margin:0;width:auto}.document-mail-settings .mail-settings-row>label>select{width:auto!important;min-width:320px!important;max-width:100%}</style>'
                   '<div class="actions mail-settings-row"><label><input type="checkbox" data-mail-enabled>Habilitar envío</label><label>Cuenta<select data-mail-account></select></label>')]:
   assert old in s,old
   s=s.replace(old,new)

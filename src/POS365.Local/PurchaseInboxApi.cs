@@ -16,6 +16,7 @@ using Microsoft.Data.SqlClient;
 public static class PurchaseInboxApi
 {
     public sealed record SearchInput(DateOnly From, DateOnly To, int Offset = 0, Guid? AccountId = null);
+    public sealed record ActiveInput(bool Active);
     static readonly SemaphoreSlim Gate = new(1,1);
     static XElement? Child(XElement? node,string name) =>
         node?.Elements().FirstOrDefault(e=>e.Name.LocalName==name);
@@ -335,25 +336,26 @@ public static class PurchaseInboxApi
         group.MapGet("/",async(CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
             await using var cmd=new SqlCommand("""
-                SELECT TOP(500) i.DocumentKey,i.DocumentType,i.SupplierId,i.SupplierName,i.IssuedAt,i.Currency,i.Total,i.Status,i.ReceiverId,ISNULL(i.ReceiverName,N''),r.Status,r.Detail,i.XmlContent,ISNULL(i.SourceEmail,N'')
+                SELECT TOP(500) i.DocumentKey,i.DocumentType,i.SupplierId,i.SupplierName,i.IssuedAt,i.Currency,i.Total,i.Status,i.ReceiverId,ISNULL(i.ReceiverName,N''),r.Status,r.Detail,i.XmlContent,ISNULL(i.SourceEmail,N''),ISNULL(p.Status,''),i.IsActive
                 FROM dbo.POS365_PurchaseInbox i LEFT JOIN dbo.POS365_PurchaseInboxResponse r ON r.DocumentKey=i.DocumentKey
+                LEFT JOIN dbo.POS365_Purchase p ON p.DocumentKey=i.DocumentKey
                 ORDER BY i.ReceivedAt DESC
                 """,db);
-            var list=new List<(string Key,string Type,string SupplierId,string Supplier,DateTimeOffset Date,string Currency,decimal Total,string Status,string ReceiverId,string ReceiverName,string? Hacienda,string? Detail,InboxAmounts? Amounts,string Source)>();
+            var list=new List<(string Key,string Type,string SupplierId,string Supplier,DateTimeOffset Date,string Currency,decimal Total,string Status,string ReceiverId,string ReceiverName,string? Hacienda,string? Detail,InboxAmounts? Amounts,string Source,string Purchase,bool Active)>();
             await using(var rd=await cmd.ExecuteReaderAsync(ct))
                 while(await rd.ReadAsync(ct))
                     list.Add((rd.GetString(0),rd.GetString(1),rd.GetString(2),rd.GetString(3),rd.GetDateTimeOffset(4),rd.GetString(5),rd.GetDecimal(6),rd.GetString(7),rd.GetString(8),rd.GetString(9),
-                        rd.IsDBNull(10)?null:rd.GetString(10),rd.IsDBNull(11)?null:rd.GetString(11),Amounts(rd.GetString(12),rd.GetDecimal(6)),rd.GetString(13)));
+                        rd.IsDBNull(10)?null:rd.GetString(10),rd.IsDBNull(11)?null:rd.GetString(11),Amounts(rd.GetString(12),rd.GetDecimal(6)),rd.GetString(13),rd.GetString(14),rd.GetBoolean(15)));
             var kinds=await SupplierKinds(db,list.Select(x=>x.SupplierId),ct);
             return Results.Ok(list.Select(x=>new {key=x.Key,type=x.Type,supplierId=x.SupplierId,supplier=x.Supplier,date=x.Date,currency=x.Currency,total=x.Total,status=x.Status,
                 receiverId=x.ReceiverId,receiverName=x.ReceiverName,hacienda=x.Hacienda??"Pendiente",haciendaDetail=x.Detail??"",
                 supplierKind=kinds.TryGetValue(Digits(x.SupplierId),out var kind)?kind:"No asignado",
-                gross=x.Amounts?.Gross,discount=x.Amounts?.Discount,net=x.Amounts?.Net,vat=x.Amounts?.Vat,other=x.Amounts?.Other,sourceEmail=x.Source}).ToArray());
+                gross=x.Amounts?.Gross,discount=x.Amounts?.Discount,net=x.Amounts?.Net,vat=x.Amounts?.Vat,other=x.Amounts?.Other,sourceEmail=x.Source,purchaseStatus=x.Purchase,active=x.Active}).ToArray());
         });
         group.MapGet("/{key}/xml",async(string key,CancellationToken ct)=>{
             if(!Regex.IsMatch(key,@"^[0-9]{50}$"))return Results.BadRequest(new{error="Clave invalida."});
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
-            await using var cmd=new SqlCommand("SELECT XmlContent FROM dbo.POS365_PurchaseInbox WHERE DocumentKey=@key AND DocumentType=N'FacturaElectronica' AND Status=N'Pending'",db);
+            await using var cmd=new SqlCommand("SELECT XmlContent FROM dbo.POS365_PurchaseInbox WHERE DocumentKey=@key AND DocumentType=N'FacturaElectronica' AND Status=N'Pending' AND IsActive=1",db);
             cmd.Parameters.Add("@key",SqlDbType.Char,50).Value=key;
             if(await cmd.ExecuteScalarAsync(ct) is not string xml)return Results.NotFound(new{error="Factura pendiente no encontrada."});
             return Results.Ok(new{xml});
@@ -377,6 +379,66 @@ public static class PurchaseInboxApi
                 net=Value(l,"SubTotal"),netTax=Value(l,"ImpuestoNeto"),total=Value(l,"MontoTotalLinea")
             }).ToArray());
         });
+        // Artículos del XML · PDF: the issuer, receiver, sale terms and totals exactly as the XML states them.
+        group.MapGet("/{key}/header",async(string key,CancellationToken ct)=>{
+            if(!Regex.IsMatch(key,@"^[0-9]{50}$"))return Results.BadRequest(new{error="Clave invalida."});
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            await using var cmd=new SqlCommand("""
+                SELECT i.XmlContent,i.Status,ISNULL(r.Status,N'Pendiente'),ISNULL(p.Status,''),i.DocumentType,i.IsActive
+                FROM dbo.POS365_PurchaseInbox i LEFT JOIN dbo.POS365_PurchaseInboxResponse r ON r.DocumentKey=i.DocumentKey
+                LEFT JOIN dbo.POS365_Purchase p ON p.DocumentKey=i.DocumentKey WHERE i.DocumentKey=@key
+                """,db);
+            cmd.Parameters.Add("@key",SqlDbType.Char,50).Value=key;
+            string xml,status,hacienda,purchase,type;bool active;
+            await using(var rd=await cmd.ExecuteReaderAsync(ct))
+            {
+                if(!await rd.ReadAsync(ct))return Results.NotFound(new{error="Ese XML ya no está en Cargas XML."});
+                xml=rd.GetString(0);status=rd.GetString(1);hacienda=rd.GetString(2);purchase=rd.GetString(3);type=rd.GetString(4);active=rd.GetBoolean(5);
+            }
+            using var sr=new StringReader(xml);
+            using var reader=XmlReader.Create(sr,new XmlReaderSettings{DtdProcessing=DtdProcessing.Prohibit,XmlResolver=null,MaxCharactersInDocument=5_000_000});
+            var root=XDocument.Load(reader).Root;
+            object Party(XElement? p){
+                var place=Child(p,"Ubicacion");var phone=Child(p,"Telefono");
+                return new{name=Value(p,"Nombre"),commercialName=Value(p,"NombreComercial"),id=Value(Child(p,"Identificacion"),"Numero"),
+                    phone=string.Join(" ",new[]{Value(phone,"CodigoPais"),Value(phone,"NumTelefono")}.Where(v=>v!="")),
+                    email=string.Join(", ",p?.Elements().Where(e=>e.Name.LocalName=="CorreoElectronico").Select(e=>e.Value.Trim()).Where(v=>v!="")??Enumerable.Empty<string>()),
+                    address=Value(place,"OtrasSenas")};
+            }
+            var summary=Child(root,"ResumenFactura");var money=Child(summary,"CodigoTipoMoneda");
+            var payments=root?.Elements().Where(e=>e.Name.LocalName=="MedioPago").Select(e=>e.HasElements?Value(e,"TipoMedioPago"):e.Value.Trim())
+                .Concat(summary?.Elements().Where(e=>e.Name.LocalName=="MedioPago").Select(e=>Value(e,"TipoMedioPago"))??Enumerable.Empty<string>())
+                .Where(v=>v!="").Distinct().ToArray()??Array.Empty<string>();
+            return Results.Ok(new{
+                key,type,consecutive=Value(root,"NumeroConsecutivo"),date=Value(root,"FechaEmision"),activity=Value(root,"CodigoActividad") is var a&&a!=""?a:Value(root,"CodigoActividadEmisor"),
+                condition=Value(root,"CondicionVenta"),term=Value(root,"PlazoCredito"),payments,
+                currency=money is null?"CRC":Value(money,"CodigoMoneda"),exchangeRate=Value(money,"TipoCambio"),
+                issuer=Party(Child(root,"Emisor")),receiver=Party(Child(root,"Receptor")),
+                totals=new{gross=Value(summary,"TotalVenta"),discount=Value(summary,"TotalDescuentos"),net=Value(summary,"TotalVentaNeta"),
+                    tax=Value(summary,"TotalImpuesto"),other=Value(summary,"TotalOtrosCargos"),total=Value(summary,"TotalComprobante")},
+                status=!active?"Inactivo":purchase=="annulled"?"Anulado":status=="Registered"?"Ingresado":"Pendiente",hacienda});
+        });
+        // Desactivar / Activar (schema 51): an inactive XML stays in Cargas XML but is left out of Productos de los XML and
+        // cannot be entered as a purchase. One whose purchase is active (not annulled) cannot be deactivated.
+        group.MapPost("/{key}/active",async(HttpContext ctx,string key,ActiveInput input,CancellationToken ct)=>{
+            if(!Regex.IsMatch(key,@"^[0-9]{50}$"))return Results.BadRequest(new{error="Clave invalida."});
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
+            if(!input.Active)
+            {
+                await using var used=new SqlCommand("SELECT TOP(1) Reference FROM dbo.POS365_Purchase WITH(UPDLOCK,HOLDLOCK) WHERE DocumentKey=@key AND Status<>'annulled'",db,tx);
+                used.Parameters.Add("@key",SqlDbType.Char,50).Value=key;
+                if(await used.ExecuteScalarAsync(ct) is string reference)
+                    return Results.Conflict(new{error="Este XML ya se ingresó como compra (factura "+reference.Trim()+"). Para desactivarlo, primero anule esa compra en Compras."});
+            }
+            await using var cmd=new SqlCommand("UPDATE dbo.POS365_PurchaseInbox SET IsActive=@active,ActiveChangedAt=SYSUTCDATETIME(),ActiveChangedBy=@user WHERE DocumentKey=@key",db,tx);
+            cmd.Parameters.Add("@key",SqlDbType.Char,50).Value=key;
+            cmd.Parameters.Add("@active",SqlDbType.Bit).Value=input.Active;
+            cmd.Parameters.Add("@user",SqlDbType.NVarChar,256).Value=ctx.User.Identity?.Name??"";
+            if(await cmd.ExecuteNonQueryAsync(ct)!=1)return Results.NotFound(new{error="Ese XML ya no está en Cargas XML."});
+            await tx.CommitAsync(ct);
+            return Results.Ok(new{ok=true,active=input.Active});
+        });
         // Productos de los XML · Reporte por línea (as in 1.97): the documents issued in the range (Costa Rica date of
         // FechaEmision) with every line and the header the Excel and PDF print. Supplier name (accents ignored) and
         // cédula are filtered here; the product code and name are filtered on the page.
@@ -390,6 +452,9 @@ public static class PurchaseInboxApi
                 FROM dbo.POS365_PurchaseInbox i LEFT JOIN dbo.POS365_PurchaseInboxResponse r ON r.DocumentKey=i.DocumentKey
                 WHERE (@from IS NULL OR i.IssuedAt>=@from) AND (@to IS NULL OR i.IssuedAt<@to)
                   AND i.SupplierName COLLATE Latin1_General_CI_AI LIKE @provider COLLATE Latin1_General_CI_AI AND i.SupplierId LIKE @id
+                  -- An inactive XML, or one whose purchase was annulled in Compras, does not belong in this report.
+                  AND i.IsActive=1
+                  AND NOT EXISTS(SELECT 1 FROM dbo.POS365_Purchase p WHERE p.DocumentKey=i.DocumentKey AND p.Status='annulled')
                 ORDER BY i.IssuedAt DESC,i.DocumentKey DESC
                 """,db);
             cmd.Parameters.Add("@from",SqlDbType.DateTimeOffset).Value=from is {} f?new DateTimeOffset(f.ToDateTime(TimeOnly.MinValue),cr):DBNull.Value;

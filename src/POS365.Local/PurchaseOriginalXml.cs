@@ -121,6 +121,110 @@ internal static partial class PurchaseOriginalApi
         return created;
     }
 
+    // A General field of an article (Proveedor, Código proveedor), kept the same way as Artículos: in GeneralJson and in
+    // its POS365_ProductField row.
+    static async Task SetProductGeneral(SqlConnection db,SqlTransaction tx,Guid id,string field,string value,CancellationToken ct)
+    {
+        await using(var init=Cmd(db,tx,"IF NOT EXISTS(SELECT 1 FROM dbo.POS365_ProductExtended WHERE ProductId=@id) INSERT dbo.POS365_ProductExtended(ProductId,GeneralJson,CostsJson,PricesJson,OtherJson) VALUES(@id,N'[]',N'[]',N'[]',N'{}')",("@id",id)))
+            await init.ExecuteNonQueryAsync(ct);
+        string raw;
+        await using(var read=Cmd(db,tx,"SELECT GeneralJson FROM dbo.POS365_ProductExtended WITH(UPDLOCK) WHERE ProductId=@id",("@id",id)))raw=(string)(await read.ExecuteScalarAsync(ct))!;
+        JsonArray array;
+        try{array=JsonNode.Parse(raw) as JsonArray??[];}catch(System.Text.Json.JsonException){array=[];}
+        var index=-1;
+        for(var i=0;i<array.Count;i++)if(array[i] is JsonArray a&&a.Count>=2&&Str(a[0])==field){a[1]=value;index=i;break;}
+        if(index<0){array.Add(new JsonArray(field,value,null));index=array.Count-1;}
+        await using var save=Cmd(db,tx,"""
+            UPDATE dbo.POS365_ProductExtended SET GeneralJson=@json,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;
+            UPDATE dbo.POS365_ProductField SET FieldValue=@value,IsChecked=NULL WHERE ProductId=@id AND Section=N'General' AND FieldName=@field;
+            IF @@ROWCOUNT=0
+            BEGIN
+                DECLARE @at int=(SELECT ISNULL(MAX(FieldIndex)+1,0) FROM dbo.POS365_ProductField WHERE ProductId=@id AND Section=N'General');
+                IF @at<@index AND NOT EXISTS(SELECT 1 FROM dbo.POS365_ProductField WHERE ProductId=@id AND Section=N'General' AND FieldIndex=@index)SET @at=@index;
+                INSERT dbo.POS365_ProductField(ProductId,Section,FieldIndex,FieldName,FieldValue,IsChecked) VALUES(@id,N'General',@at,@field,@value,NULL);
+            END
+            UPDATE dbo.POS365_Product SET UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;
+            """,("@json",array.ToJsonString()),("@id",id),("@value",value),("@field",field),("@index",index));
+        await save.ExecuteNonQueryAsync(ct);
+    }
+    // Compras "Buscar coincidencia": an XML line linked by hand to an article that already exists in SQL. The XML code
+    // stays with that article, so the next purchase of this supplier finds it by itself: as its Código proveedor (with
+    // this supplier) when it has none, otherwise as another code (Otros códigos). A code that already belongs to another
+    // article is not moved: the purchase is saved anyway and the screen says which code was not kept.
+    static async Task CodeLinks(SqlConnection db,SqlTransaction tx,JsonObject record,string supplierId,CancellationToken ct)
+    {
+        var list=record["sqlCodeLinks"] as JsonArray;record.Remove("sqlCodeLinks");record.Remove("codeLinks");
+        if(list is null||list.Count==0)return;
+        if(list.Count>1000)throw new ArgumentException("Demasiadas coincidencias elegidas en el XML.");
+        var lines=(record["lines"] as JsonArray)?.OfType<JsonObject>().ToList()??[];
+        var result=new JsonArray();var done=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach(var node in list)
+        {
+            if(node is not JsonObject link||!Guid.TryParse(Str(link["product"]),out var product)||Str(link["code"]).Trim() is not {Length:>0 and <=100} code)
+                throw new ArgumentException("Una coincidencia elegida no es válida. Vuelva a cargar el XML.");
+            // Only a code of a line of this XML that is in the purchase with that article.
+            if(!lines.Any(l=>Guid.TryParse(Str(l["xmlProductId"]) is {Length:>0} x?x:Str(l["lotProductKey"]),out var g)&&g==product&&Str((l["xmlSource"] as JsonObject)?["providerCode"]).Trim()==code))
+                throw new ArgumentException("La coincidencia elegida para el código "+code+" no corresponde a una línea del XML. Vuelva a cargar el XML.");
+            if(!done.Add(product+"|"+code))continue;
+            string articleCode,articleName,reference,supplier;
+            await using(var read=Cmd(db,tx,"""
+                SELECT p.Code,p.Name,
+                    ISNULL((SELECT TOP(1) LTRIM(RTRIM(FieldValue)) FROM dbo.POS365_ProductField WHERE ProductId=p.ProductId AND Section=N'General' AND FieldName=N'referencia'),N''),
+                    ISNULL((SELECT TOP(1) LTRIM(RTRIM(FieldValue)) FROM dbo.POS365_ProductField WHERE ProductId=p.ProductId AND Section=N'General' AND FieldName=N'proveedor'),N'')
+                FROM dbo.POS365_Product p WITH(UPDLOCK,HOLDLOCK) WHERE p.ProductId=@id AND p.DeletedAt IS NULL
+                """,("@id",product)))
+            await using(var rd=await read.ExecuteReaderAsync(ct))
+            {
+                if(!await rd.ReadAsync(ct))throw new ArgumentException("El artículo elegido para el código "+code+" ya no existe en SQL.");
+                articleCode=rd.GetString(0);articleName=rd.GetString(1);reference=rd.GetString(2);supplier=rd.GetString(3);
+            }
+            var article=articleCode+" · "+articleName;
+            void Note(string savedAs,string text)=>result.Add(new JsonObject{["code"]=code,["product"]=product.ToString(),["article"]=article,["savedAs"]=savedAs,["text"]=text});
+            var freeSupplier=supplier.Length==0||supplier=="Sin asignar"||supplier==supplierId;
+            if(reference.Equals(code,StringComparison.OrdinalIgnoreCase)&&supplier==supplierId){Note("kept","ya era su código proveedor");continue;}
+            if(reference.Length==0&&freeSupplier)
+            {
+                // The supplier keeps one article per Código proveedor (the same rule as Artículos).
+                string? owner=null;
+                await using(var other=Cmd(db,tx,"""
+                    SELECT TOP(1) p.Code+N' · '+p.Name FROM dbo.POS365_ProductField r WITH(UPDLOCK,HOLDLOCK)
+                    JOIN dbo.POS365_ProductField s ON s.ProductId=r.ProductId AND s.Section=N'General' AND s.FieldName=N'proveedor' AND LTRIM(RTRIM(s.FieldValue))=@supplier
+                    JOIN dbo.POS365_Product p ON p.ProductId=r.ProductId AND p.DeletedAt IS NULL
+                    WHERE r.Section=N'General' AND r.FieldName=N'referencia' AND LTRIM(RTRIM(r.FieldValue))=@code AND r.ProductId<>@id
+                    """,("@supplier",supplierId),("@code",code),("@id",product)))
+                    owner=await other.ExecuteScalarAsync(ct) as string;
+                if(owner is null)
+                {
+                    await SetProductGeneral(db,tx,product,"referencia",code,ct);
+                    await SetProductGeneral(db,tx,product,"proveedor",supplierId,ct);
+                    Note("reference","guardado como código proveedor");
+                    continue;
+                }
+            }
+            // Otros códigos: one article per code in all the system.
+            Guid? holder=null;
+            await using(var find=Cmd(db,tx,"""
+                SELECT TOP(1) x.ProductId FROM(
+                    SELECT ProductId FROM dbo.POS365_ProductIdentifier WITH(UPDLOCK,HOLDLOCK) WHERE Identifier=@code
+                    UNION ALL SELECT ProductId FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE (Code=@code OR Barcode=@code) AND DeletedAt IS NULL) x
+                ORDER BY CASE WHEN x.ProductId=@id THEN 0 ELSE 1 END
+                """,("@code",code),("@id",product)))
+                if(await find.ExecuteScalarAsync(ct) is Guid g)holder=g;
+            if(holder==product){Note("kept","ya estaba en sus códigos");continue;}
+            if(holder is not null)
+            {
+                string other="";
+                await using(var name=Cmd(db,tx,"SELECT Code+N' · '+Name FROM dbo.POS365_Product WHERE ProductId=@id",("@id",holder.Value)))other=await name.ExecuteScalarAsync(ct) as string??"";
+                Note("skipped","no se guardó: ya es del artículo "+other);
+                continue;
+            }
+            await using(var add=Cmd(db,tx,"INSERT dbo.POS365_ProductIdentifier(Identifier,ProductId) VALUES(@code,@id); UPDATE dbo.POS365_Product SET UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;",("@code",code),("@id",product)))
+                await add.ExecuteNonQueryAsync(ct);
+            Note("identifier","guardado en otros códigos");
+        }
+        record["codeLinks"]=result;
+    }
+
     static async Task<(PurchasePosting.Item[] Items,decimal Charges,decimal Total,string Key,Dictionary<string,(Guid Id,string Code)> Created)> XmlLines(SqlConnection db,SqlTransaction tx,JsonObject record,string supplierKey,string supplierId,CancellationToken ct)
     {
         var document=record["xmlDocument"] as JsonObject;
@@ -223,12 +327,15 @@ internal static partial class PurchaseOriginalApi
         var grand=R5(items.Sum(i=>i.Total)+charges);
         if(Math.Abs(Cents(record["totalCents"],"total del documento")-C(grand))>1)throw new ArgumentException("Los totales del documento no coinciden con el XML.");
         record["totalCents"]=C(grand);
+        await CodeLinks(db,tx,record,supplierId,ct);
 
         // Cargas XML: the same XML, kept as pending until the purchase registers it in this transaction.
-        string? status=null;
-        await using(var read=Cmd(db,tx,"SELECT Status FROM dbo.POS365_PurchaseInbox WITH(UPDLOCK,HOLDLOCK) WHERE DocumentKey=@key",("@key",key)))
-            status=await read.ExecuteScalarAsync(ct) as string;
+        string? status=null;bool active=true;
+        await using(var read=Cmd(db,tx,"SELECT Status,IsActive FROM dbo.POS365_PurchaseInbox WITH(UPDLOCK,HOLDLOCK) WHERE DocumentKey=@key",("@key",key)))
+        await using(var rd=await read.ExecuteReaderAsync(ct))
+            if(await rd.ReadAsync(ct)){status=rd.GetString(0);active=rd.GetBoolean(1);}
         if(status is not null&&status!="Pending")throw new ArgumentException("Esta clave electrónica ya tiene una compra registrada. Revisá Compras registradas.");
+        if(!active)throw new ArgumentException("Este XML está desactivado en Cargas XML. Actívelo allí antes de ingresar la compra.");
         if(status is null)
         {
             var name=XText(issuer,"Nombre");if(name.Length==0)name=issuerId;if(name.Length>250)name=name[..250];

@@ -49,7 +49,7 @@ internal static class PurchasePosting
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
             await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
             string xml,supplier,name,currency;DateTimeOffset date;decimal total;
-            await using(var cmd=Cmd(db,tx,"SELECT XmlContent,SupplierId,SupplierName,IssuedAt,Currency,Total FROM dbo.POS365_PurchaseInbox WITH(UPDLOCK,HOLDLOCK) WHERE DocumentKey=@key AND DocumentType=N'FacturaElectronica' AND Status=N'Pending'",("@key",key)))
+            await using(var cmd=Cmd(db,tx,"SELECT XmlContent,SupplierId,SupplierName,IssuedAt,Currency,Total FROM dbo.POS365_PurchaseInbox WITH(UPDLOCK,HOLDLOCK) WHERE DocumentKey=@key AND DocumentType=N'FacturaElectronica' AND Status=N'Pending' AND IsActive=1",("@key",key)))
             await using(var rd=await cmd.ExecuteReaderAsync(ct))
             {
                 if(!await rd.ReadAsync(ct))return Results.Conflict(new{error="Factura no pendiente o ya registrada."});

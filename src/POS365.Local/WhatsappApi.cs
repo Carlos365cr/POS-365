@@ -57,13 +57,55 @@ internal static partial class WhatsappApi
     }
     static object MobilesJson(string? value){var m=Mobiles(value);return new {phones=m.Phones,display=m.Display,invalid=m.Invalid};}
 
-    internal sealed record Setting(bool Enabled,bool Paused,JsonObject Types,int Version);
+    internal sealed record Setting(bool Enabled,bool Paused,JsonObject Types,int Version,JsonObject Recipients);
     static async Task<Setting?> ReadSetting(SqlConnection db,SqlTransaction? tx,CancellationToken ct)
     {
-        await using var cmd=Cmd(db,tx,"SELECT Enabled,Paused,Types,Version FROM dbo.POS365_WhatsappSetting WHERE Id=1");
+        await using var cmd=Cmd(db,tx,"SELECT Enabled,Paused,Types,Version,Recipients FROM dbo.POS365_WhatsappSetting WHERE Id=1");
         await using var rd=await cmd.ExecuteReaderAsync(ct);
         if(!await rd.ReadAsync(ct))return null;
-        return new(rd.GetBoolean(0),rd.GetBoolean(1),JsonNode.Parse(rd.GetString(2)) as JsonObject??new JsonObject(),rd.GetInt32(3));
+        JsonObject recipients=new();
+        if(!rd.IsDBNull(4))try{recipients=JsonNode.Parse(rd.GetString(4)) as JsonObject??new JsonObject();}catch(JsonException){}
+        return new(rd.GetBoolean(0),rd.GetBoolean(1),JsonNode.Parse(rd.GetString(2)) as JsonObject??new JsonObject(),rd.GetInt32(3),recipients);
+    }
+    // Who receives each type (schema 52). Recipients JSON: {"groups":{"purchases":"…","cash-out":"…"},"kinds":{kind:to}}.
+    // to = "contact" (Celular of the client in Contactos) or a group of administración mobiles: "purchases" (Compras y
+    // proveedores) or "cash-out" (Control de salidas). Client documents go to the contact; the others to their group.
+    internal static readonly Dictionary<string,string> Groups=new(){["purchases"]="Grupo Compras y proveedores",["cash-out"]="Grupo Control de salidas"};
+    static readonly HashSet<string> ClientKinds=["internal-invoice","internal-return","cxc-receipt","note-client-credit","note-client-debit"];
+    static string DefaultTo(string kind)=>ClientKinds.Contains(kind)?"contact":kind=="cash-out"?"cash-out":"purchases";
+    static string GroupPhones(Setting s,string group)=>Str((s.Recipients["groups"] as JsonObject)?[group]);
+    static string KindTo(Setting s,string kind){var to=Str((s.Recipients["kinds"] as JsonObject)?[kind]);return to=="contact"||Groups.ContainsKey(to)?to:DefaultTo(kind);}
+    // The snapshot kept with each copy: the contact, or the group with its mobiles as they were when it was queued.
+    static JsonObject RecipientFor(Setting s,string kind)
+    {
+        var to=KindTo(s,kind);
+        return to=="contact"?new JsonObject{["to"]="contact",["phones"]=""}:new JsonObject{["to"]="admin",["group"]=to,["phones"]=GroupPhones(s,to)};
+    }
+    static JsonObject RecipientsJson(Setting s)
+    {
+        var groups=new JsonObject();foreach(var g in Groups.Keys)groups[g]=GroupPhones(s,g);
+        var kinds=new JsonObject();foreach(var k in Kinds.Keys)kinds[k]=KindTo(s,k);
+        return new JsonObject{["groups"]=groups,["kinds"]=kinds};
+    }
+    // The mobiles a copy goes to, from its payload. Copies queued before schema 52 have no recipients: the contact.
+    static (List<string> Phones,string Error) Targets(JsonObject p)
+    {
+        var r=p["recipients"] as JsonObject;var to=r is null?"contact":Str(r["to"]);
+        var phones=new List<string>();var errors=new List<string>();
+        if(to is "contact" or "both")
+        {
+            var contact=p["contact"] as JsonObject??new JsonObject();var list=Mobiles(Str(contact["mobile"]));
+            var error=!Truthy(contact["active"])?"El contacto no existe o está inactivo.":list.Phones.Count==0?"El contacto no tiene Celular.":list.Invalid.Count>0?"Revise los celulares de Contactos. Hay un número incompleto o inválido.":"";
+            if(error.Length>0)errors.Add(error);else phones.AddRange(list.Phones);
+        }
+        if(to is "admin" or "both")
+        {
+            var list=Mobiles(Str(r?["phones"]));
+            var group=Groups.GetValueOrDefault(Str(r?["group"]),"grupo de administración");
+            var error=list.Invalid.Count>0?"Revise los celulares del "+group+" en Envío por WhatsApp.":list.Phones.Count==0?"Faltan los celulares del "+group+" en Envío por WhatsApp.":"";
+            if(error.Length>0)errors.Add(error);else phones.AddRange(list.Phones.Where(x=>!phones.Contains(x)));
+        }
+        return (phones,phones.Count>0?"":string.Join(" ",errors));
     }
     static bool TypeEnabled(Setting? s,string kind)=>s is {Enabled:true}&&s.Types[kind] is JsonValue v&&v.GetValueKind()==JsonValueKind.True;
 
@@ -135,7 +177,7 @@ internal static partial class WhatsappApi
             await cancel.ExecuteNonQueryAsync(ct);
         var annulled=Str(document["state"])=="Anulado"||Str(document["status"])=="annulled";
         if(annulled||!TypeEnabled(setting,kind))return;
-        var payload=new JsonObject{["document"]=document.DeepClone(),["contact"]=await ResolveContact(db,tx,contactId,identification,contactName,ct),["companyHeader"]=await CompanyHeader(db,tx,ct)};
+        var payload=new JsonObject{["document"]=document.DeepClone(),["contact"]=await ResolveContact(db,tx,contactId,identification,contactName,ct),["companyHeader"]=await CompanyHeader(db,tx,ct),["recipients"]=RecipientFor(setting,kind)};
         var eventId=kind+":"+documentId+":"+version;
         await using var insert=Cmd(db,tx,"""
             IF NOT EXISTS(SELECT 1 FROM dbo.POS365_WhatsappEvent WHERE Kind=@kind AND Document=@doc AND DocVersion=@version)
@@ -400,11 +442,10 @@ internal static partial class WhatsappApi
         await using(var rd=await cmd.ExecuteReaderAsync(ct))while(await rd.ReadAsync(ct))events.Add((rd.GetString(0),rd.GetString(1)));
         foreach(var (id,raw) in events)
         {
-            var p=JsonNode.Parse(raw) as JsonObject??new JsonObject();var contact=p["contact"] as JsonObject??new JsonObject();
-            var list=Mobiles(Str(contact["mobile"]));
-            var error=!Truthy(contact["active"])?"El contacto no existe o está inactivo.":list.Phones.Count==0?"El contacto no tiene Celular.":list.Invalid.Count>0?"Revise los celulares de Contactos. Hay un número incompleto o inválido.":"";
+            var p=JsonNode.Parse(raw) as JsonObject??new JsonObject();
+            var (targets,error)=Targets(p);
             var now=DateTime.UtcNow;
-            foreach(var phone in error.Length>0?new List<string>{""}:list.Phones)
+            foreach(var phone in error.Length>0?new List<string>{""}:targets)
             {
                 await using var job=Cmd(db,tx,"""
                     IF NOT EXISTS(SELECT 1 FROM dbo.POS365_WhatsappJob WHERE EventId=@event AND ToPhone=@phone) AND EXISTS(SELECT 1 FROM dbo.POS365_WhatsappEvent WHERE EventId=@event AND State='ready')
@@ -447,7 +488,7 @@ internal static partial class WhatsappApi
         return new(rd.GetString(0),rd.GetString(1),rd.IsDBNull(2)?null:rd.GetString(2),rd.IsDBNull(3)?null:rd.GetInt64(3),rd.GetString(4),rd.IsDBNull(5)?null:rd.GetString(5),rd.IsDBNull(6)?null:rd.GetInt64(6));
     }
     static JsonObject PublicConfig(Setting s,Device? device,bool admin)=>new(){
-        ["configured"]=device is not null,["deviceName"]=device?.Name??"",["enabled"]=s.Enabled,["paused"]=s.Paused,["types"]=s.Types.DeepClone(),["version"]=s.Version,
+        ["configured"]=device is not null,["deviceName"]=device?.Name??"",["enabled"]=s.Enabled,["paused"]=s.Paused,["types"]=s.Types.DeepClone(),["recipients"]=RecipientsJson(s),["version"]=s.Version,
         ["connection"]=device is null?"unconfigured":!device.Fresh?"offline":device.State,
         ["lastCheck"]=device?.AgeMs is long age?Ms(DateTime.UtcNow)-age:0,["mayConfigure"]=admin};
     static IResult Error(string message,int status)=>Results.Json(new {error=message},statusCode:status);
@@ -518,8 +559,32 @@ internal static partial class WhatsappApi
                     if(body["enabled"] is not JsonValue en||en.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False)||body["paused"] is not JsonValue pa||pa.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False)||
                        body["types"] is not JsonObject types||types.Any(t=>!Kinds.ContainsKey(t.Key)||t.Value is not JsonValue tv||tv.GetValueKind() is not (JsonValueKind.True or JsonValueKind.False))||SafeInt(body["version"]) is not long version)
                         return Error("Revise los tipos de documento y la configuración.",400);
-                    await using(var cmd=Cmd(db,tx,"UPDATE dbo.POS365_WhatsappSetting SET Enabled=@enabled,Paused=@paused,Types=@types,Version=Version+1,UpdatedBy=@user WHERE Id=1 AND Version=@version",
-                        ("@enabled",en.GetValue<bool>()),("@paused",pa.GetValue<bool>()),("@types",types.ToJsonString()),("@user",user),("@version",version)))
+                    // Recipients (schema 52): optional; without them the saved ones stay.
+                    var recipients=setting.Recipients;
+                    if(body["recipients"] is JsonNode rnode)
+                    {
+                        if(rnode is not JsonObject given||given["groups"] is not JsonObject givenGroups||given["kinds"] is not JsonObject givenKinds||givenGroups.Any(g=>!Groups.ContainsKey(g.Key))||givenKinds.Any(k=>!Kinds.ContainsKey(k.Key)))
+                            return Error("Revise a quién se envía cada tipo de documento.",400);
+                        var groups=new JsonObject();var counts=new Dictionary<string,int>();
+                        foreach(var (groupKey,groupLabel) in Groups)
+                        {
+                            var typed=Str(givenGroups[groupKey]);if(typed.Length>500)return Error("Los celulares del "+groupLabel+" son demasiado largos.",400);
+                            var list=Mobiles(typed);
+                            if(list.Invalid.Count>0)return Error("Revise los celulares del "+groupLabel+": "+string.Join(", ",list.Invalid)+". Use 8 dígitos (8888-8888) o el número con + y código de país; sepárelos con punto y coma.",400);
+                            groups[groupKey]=list.Display;counts[groupKey]=list.Phones.Count;
+                        }
+                        var kinds=new JsonObject();
+                        foreach(var (typeKey,label) in Kinds)
+                        {
+                            var dest=Str(givenKinds[typeKey]);if(dest!="contact"&&!Groups.ContainsKey(dest))dest=DefaultTo(typeKey);
+                            if(dest!="contact"&&counts[dest]==0&&types[typeKey] is JsonValue on&&on.GetValueKind()==JsonValueKind.True)
+                                return Error(label+" está activado y se envía al "+Groups[dest]+", pero ese grupo no tiene celulares. Escríbalos arriba.",400);
+                            kinds[typeKey]=dest;
+                        }
+                        recipients=new JsonObject{["groups"]=groups,["kinds"]=kinds};
+                    }
+                    await using(var cmd=Cmd(db,tx,"UPDATE dbo.POS365_WhatsappSetting SET Enabled=@enabled,Paused=@paused,Types=@types,Recipients=@recipients,Version=Version+1,UpdatedBy=@user WHERE Id=1 AND Version=@version",
+                        ("@enabled",en.GetValue<bool>()),("@paused",pa.GetValue<bool>()),("@types",types.ToJsonString()),("@recipients",recipients.ToJsonString()),("@user",user),("@version",version)))
                         if(await cmd.ExecuteNonQueryAsync(ct)!=1)return Error("Otro usuario cambió la configuración. Actualice antes de guardar.",409);
                     await Audit(db,tx,"settings","Configuración actualizada",user,ct);
                     return await Done(new {ok=true});
@@ -592,12 +657,17 @@ internal static partial class WhatsappApi
                 if(!from.Contains(jobState))return Error("Este envío ya está en curso o sin confirmación. Revise su estado; no se repetirá automáticamente.",409);
                 if(action=="retry"&&jobState=="blocked")
                 {
+                    // The retry takes the recipients saved now for this type and the contact as it is now in Contactos.
                     var p=JsonNode.Parse(payloadText) as JsonObject??new JsonObject();var old=p["contact"] as JsonObject??new JsonObject();
-                    var contact=(await Contacts(db,tx,Str(old["id"]),ct)).FirstOrDefault();
-                    if(contact is null)return Error("Corrija el contacto antes de reintentar.",400);
-                    p["contact"]=ContactJson(contact);
-                    var mobiles=Mobiles(Field(contact,"telefono"));
-                    if(!ContactActive(contact)||mobiles.Phones.Count==0||mobiles.Invalid.Count>0)return Error("Revise Celular y el estado de Contactos.",400);
+                    var recipient=kind=="test"?new JsonObject{["to"]="contact",["phones"]=""}:RecipientFor(setting,kind);p["recipients"]=recipient;
+                    if(Str(recipient["to"]) is "contact" or "both")
+                    {
+                        var contact=(await Contacts(db,tx,Str(old["id"]),ct)).FirstOrDefault();
+                        if(contact is null&&Str(recipient["to"])=="contact")return Error("Corrija el contacto antes de reintentar.",400);
+                        if(contact is not null)p["contact"]=ContactJson(contact);
+                    }
+                    var (retryPhones,retryError)=Targets(p);
+                    if(retryPhones.Count==0)return Error(retryError.Length>0?retryError:"Revise Celular y el estado de Contactos.",400);
                     await using(var cmd=Cmd(db,tx,"""
                         UPDATE dbo.POS365_WhatsappEvent SET Payload=@payload,State='ready' WHERE EventId=@event AND EXISTS(SELECT 1 FROM dbo.POS365_WhatsappJob WHERE JobId=@job AND State='blocked');
                         UPDATE dbo.POS365_WhatsappJob SET State='cancelled',Error=N'Celular corregido; se generó el envío válido.',UpdatedAt=SYSUTCDATETIME() WHERE JobId=@job AND State='blocked';
