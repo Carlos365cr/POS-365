@@ -2034,10 +2034,20 @@ s=s[:fmg_a]+fmg_head+r"""let applied={from:q('[data-fmg-from]').value,to:today,q
 # Dashboard POS from SQL Server: the inventory tab reads every SQL product (/api/dashboard/inventory)
 # rebuilt with the fields the original reads, instead of the empty trial catalog. The sales tabs asked
 # the cloud for sales; they get the SQL products and the SQL POS sales (schema 27).
-replace("function inventoryStock(product,warehouse=''){",r"""let sqlDashboardData=null;
-async function sqlDashboardLoad(){
+replace("function inventoryStock(product,warehouse=''){",r"""let sqlDashboardData=null,sqlDashboardAt=0,sqlDashboardBusy=null;
+// The catalog is read once and kept for two minutes, so moving between the dashboard tabs (and the sales
+// tabs, which need it too) does not download it again; Actualizar forces a fresh copy. Two tabs asking at
+// the same time share one request.
+function sqlDashboardLoad(force){
+ if(!force&&sqlDashboardData&&Date.now()-sqlDashboardAt<120000)return Promise.resolve();
+ if(sqlDashboardBusy)return sqlDashboardBusy;
+ sqlDashboardBusy=sqlDashboardFetch().finally(()=>{sqlDashboardBusy=null;});
+ return sqlDashboardBusy;
+}
+async function sqlDashboardFetch(){
  const r=await fetch('/api/dashboard/inventory',{cache:'no-store'});const data=await r.json().catch(()=>({}));
  if(!r.ok)throw Error(data.error||'No se pudo consultar el inventario en SQL Server (HTTP '+r.status+').');
+ sqlDashboardAt=Date.now();
  sqlDashboardData=data.products.map(([id,code,barcode,name,cabys,includesVAT,price,currency,general,costs,prices,codes,stock])=>({id,code,barcode,name,cabys,includesVAT,price:typeof price==='number'?price:null,currency,codes:[...new Set([code,barcode,...codes].filter(Boolean))],details:{general,costs,prices},...(stock?{stockByWarehouse:stock}:{})}));
 }
 function sqlDashboardProducts(){return sqlDashboardData||[];}
@@ -2048,6 +2058,13 @@ replace("const stocks=allArticleRecords().map(p=>inventoryStock(","const stocks=
 replace("rows=[];if(!invalid)for(const product of allArticleRecords()){","rows=[];if(!invalid)for(const product of sqlDashboardProducts()){")
 replace("main.hidden=false;item.classList.add('selected');item.setAttribute('aria-current','page');refreshInventoryDashboard();};",
  "main.hidden=false;item.classList.add('selected');item.setAttribute('aria-current','page');refreshInventoryDashboard();main.querySelector('[data-inv-status]').textContent='Cargando inventario desde SQL Server…';sqlDashboardLoad().then(()=>refreshInventoryDashboard(),e=>{main.querySelector('[data-inv-status]').textContent=e.message;});};")
+# Dashboard POS · % Gan. is worked out from today's Precio 1 and cost (as Compras shows it); the stored list 0
+# margin can be left over from an older cost, so it is only used when the live one cannot be computed.
+replace("function margin(product,cost){const stored=product.details?.prices?.find(row=>row[0]==='lista0_ganancia')?.[1];if(stored!==undefined&&stored!==''&&Number.isFinite(Number(stored)))return Number(stored);if(cost===null||cost<=0||typeof product.price!=='number'||product.currency!=='Colón')return null;const tax=cabysCatalog?.get(product.cabys)?.[2];if(typeof tax!=='number'&&tax!=='Exento')return null;",
+ "function margin(product,cost){const stored=product.details?.prices?.find(row=>row[0]==='lista0_ganancia')?.[1],kept=stored!==undefined&&stored!==''&&Number.isFinite(Number(stored))?Number(stored):null;if(cost===null||cost<=0||typeof product.price!=='number'||product.currency!=='Colón')return kept;const tax=cabysCatalog?.get(product.cabys)?.[2];if(typeof tax!=='number'&&tax!=='Exento')return kept;")
+# Dashboard POS · Resumen tab (scripts/native-dashboard-summary.js): sales, purchases and inventory at a glance.
+replace("function installInventoryDashboard(){",(root/'scripts/native-dashboard-summary.js').read_text(encoding='utf-8')+"\nfunction installInventoryDashboard(){")
+replace(" installWeeklySales(main,tabs);\n"," installWeeklySales(main,tabs);\n installDashboardSummary(main,tabs,panel);\n")
 sales_anchor="parent.postMessage({type:'pos365-sales-analysis'},'*',[channel.port2]);"
 if s.count(sales_anchor)!=3: raise RuntimeError('Original POS changed; review sales analysis anchors')
 s=s.replace(sales_anchor,"sqlSalesAnalysis(channel.port2);")
@@ -2321,6 +2338,9 @@ replace('refreshXmlImportStatus=()=>{billing.disabled=','refreshXmlImportStatus=
 # checks the same rule and keeps the purchase total from going negative.
 replace("if(!Number.isFinite(qty) || qty*direction<=0){throw new Error('L",
  "const serviceLine=!returning&&qty<0&&(product.details?.general||[]).some(f=>f[0]==='tipo'&&f[1]==='Servicio'&&f[2]===true);\nif(!Number.isFinite(qty) || qty===0 || (qty*direction<0&&!serviceLine)){throw new Error('L")
+# …and such a line carries its subtotal, discount, IVA and total in negative, so its amounts are checked with that sign.
+replace("!totals.every(k=>Number.isSafeInteger(result[k]) && result[k]*direction>=0)){throw new Error('L",
+ "!totals.every(k=>Number.isSafeInteger(result[k]) && result[k]*(serviceLine?-1:direction)>=0)){throw new Error('L")
 # Compras · a code typed on a line matches whatever its letter case ("d" finds D, "fmg" finds FMG), like the SQL search.
 replace("if([product.code,product.barcode,...(product.codes || [])].includes(code)){return true;}",
  "const wanted=String(code).toLocaleUpperCase('es');if([product.code,product.barcode,...(product.codes || [])].some(c=>String(c??'').toLocaleUpperCase('es')===wanted)){return true;}")

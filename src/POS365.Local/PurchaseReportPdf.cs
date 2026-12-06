@@ -208,12 +208,14 @@ internal static partial class WhatsappApi
             var height=Math.Max(described.Count,codeLines.Count)*9.5+7;
             if(y+height>566){Finish();Begin();}
             if(i%2==1)Box(M,y,Right-M,height,Stripe);
+            // A line with a negative quantity or total (a Servicio such as FMG at -1) is printed all in red.
+            var lineColor=Num(l["quantity"])<0||Num(l["totalCents"])<0?"0.78 0.11 0.11":Ink;
             var x=M;
             for(var c=0;c<cols.Length;c++)
             {
                 var col=cols[c];
                 var lines=c==2?described:c==1?codeLines:[Fit(cells[c],7.5,col.Width-6,c==12)];
-                for(var k=0;k<lines.Count;k++)Text(lines[k],col.Right?x+col.Width-4:x+4,y+4+k*9.5,7.5,c==12,col.Right);
+                for(var k=0;k<lines.Count;k++)Text(lines[k],col.Right?x+col.Width-4:x+4,y+4+k*9.5,7.5,c==12,col.Right,lineColor);
                 x+=col.Width;
             }
             y+=height;Rule(y);

@@ -29,7 +29,7 @@ internal static class TheftRiskApi
             try{
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
                 var codes=new Dictionary<Guid,JsonArray>();
-                await using(var cmd=new SqlCommand("SELECT i.ProductId,i.Identifier FROM dbo.POS365_ProductIdentifier i JOIN dbo.POS365_Product p ON p.ProductId=i.ProductId WHERE i.Identifier<>p.Code AND i.Identifier<>p.Barcode",db))
+                await using(var cmd=new SqlCommand("SELECT i.ProductId,i.Identifier FROM dbo.POS365_ProductIdentifier i JOIN dbo.POS365_Product p ON p.ProductId=i.ProductId WHERE i.Identifier COLLATE DATABASE_DEFAULT<>p.Code COLLATE DATABASE_DEFAULT AND i.Identifier COLLATE DATABASE_DEFAULT<>p.Barcode COLLATE DATABASE_DEFAULT",db))
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))
                     while(await rd.ReadAsync(ct)){var id=rd.GetGuid(0);if(!codes.TryGetValue(id,out var list))codes[id]=list=new JsonArray();list.Add(rd.GetString(1));}
                 var references=new Dictionary<Guid,string>();

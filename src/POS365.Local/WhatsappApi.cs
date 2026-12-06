@@ -303,12 +303,17 @@ internal static partial class WhatsappApi
     static string Filename(string kind,string number)=>"POS365-"+kind+"-"+Regex.Replace(number,"[^A-Za-z0-9_-]","_")+".pdf";
     // Purchases by mail: subject "Compra C-00002 / Factura … / Proveedor" and the state as the operation that
     // produced the copy: Inclusión, Modificación or Anulado (Exclusión).
+    // Subject: "Ingresado · Proveedor · Factura X / Consecutivo C-00002" (Modificado / Anulado as the purchase goes).
     internal static string PurchaseSubject(JsonObject d,string number)
     {
-        var parts=new List<string>{(Str(d["documentKind"])=="return"?"Devolución ":"Compra ")+number.Trim()};
-        if(JsText(d["invoice"]).Trim() is {Length:>0} invoice)parts.Add("Factura "+invoice);
+        var state=Str(First(d["status"],d["state"]))=="annulled"?"Anulado":JsText(d["modifiedAt"]).Length>0?"Modificado":"Ingresado";
+        var parts=new List<string>{Str(d["documentKind"])=="return"?"Devolución "+state.ToLowerInvariant():state};
         if((d["supplier"] as JsonObject)?["name"] is JsonNode s&&JsText(s).Trim() is {Length:>0} supplier)parts.Add(supplier);
-        var subject=string.Join(" / ",parts);
+        var tail=new List<string>();
+        if(JsText(d["invoice"]).Trim() is {Length:>0} invoice)tail.Add("Factura "+invoice);
+        if(number.Trim() is {Length:>0} n)tail.Add("Consecutivo "+n);
+        if(tail.Count>0)parts.Add(string.Join(" / ",tail));
+        var subject=string.Join(" · ",parts);
         return subject.Length>300?subject[..300]:subject;
     }
     internal static string PurchaseState(JsonObject d)=>Str(First(d["status"],d["state"]))=="annulled"?"Anulado":JsText(d["modifiedAt"]).Length>0?"Modificación":"Inclusión";
@@ -322,7 +327,7 @@ internal static partial class WhatsappApi
         void PutS(string label,string value){if(value.Length>0)lines.Add(label+": "+value);}
         lines.Add(JsText(First(company["tradeName"],company["legalName"]))is {Length:>0} n?n:"POS 365");
         foreach(var (label,key) in new[]{("Razón social","legalName"),("Cédula","legalId"),("Teléfono","phone"),("Correo","email"),("Dirección","address")})Put(label,company[key]);
-        lines.Add("");lines.Add(title+" "+number);PutS("Estado",kind=="purchase"?PurchaseState(d):JsText(First(d["state"],d["status"]))is {Length:>0} st?st:"Procesado");
+        lines.Add("");lines.Add((kind=="purchase"&&Str(d["documentKind"])!="return"?"Consecutivo":title)+" "+number);PutS("Estado",kind=="purchase"?PurchaseState(d):JsText(First(d["state"],d["status"]))is {Length:>0} st?st:"Procesado");
         if(kind=="purchase")
         {
             var s=d["supplier"] as JsonObject??new JsonObject();
