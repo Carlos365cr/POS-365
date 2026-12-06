@@ -1879,6 +1879,11 @@ function commercialRequest(query={},body){if(window.parent===window)return sqlCo
 replace("noteRoot.commercialExport=(filename,mime,content)=>window.parent.postMessage({type:'cedi-cash-export',filename,mime,content},'*');",
  "noteRoot.commercialExport=(filename,mime,content)=>{if(window.parent!==window){window.parent.postMessage({type:'cedi-cash-export',filename,mime,content},'*');return;}const bytes=Uint8Array.from(atob(content),c=>c.charCodeAt(0)),url=URL.createObjectURL(new Blob([bytes],{type:mime})),a=document.createElement('a');a.href=url;a.download=filename;document.body.append(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),60000);};")
 replace("{action:'pdf',...descriptor});window.parent.postMessage({type:'cedi-cash-export',filename:result.filename,mime:'application/pdf',content:result.pdf},'*');","{action:'pdf',...descriptor});sqlMailPdf(result);")
+# Artículos › Tipo y estado: the type boxes work as one choice (Producto, Servicio, Alquiler, Materia
+# prima or Activo fijo). Ticking one clears the others and the ticked one cannot be left empty; they stay
+# checkboxes so the saved General fields keep their shape. Producto inactivo stays independent.
+replace('<fieldset><legend>Tipo y estado</legend><div class="checks"><label class="check"><input name="tipo"',
+ '<fieldset><legend>Tipo y estado</legend><div class="checks" onchange="const t=event.target;if(t.name===\'tipo\'&amp;&amp;t.type===\'checkbox\'){if(!t.checked)t.checked=true;else this.querySelectorAll(\'input[name=tipo]\').forEach(x=>{if(x!==t)x.checked=false;});}"><label class="check"><input name="tipo"')
 # "Aplicado en FMG": a switch beside Tipo de Notas. Notes saved with it on are listed in FMG › Servicios.
 # (The notes screen is a JS string, so "<" and "É" are written as backslash-u escapes there.)
 def js_escaped(t): return t.replace('<',chr(92)+'u003c').replace('É',chr(92)+'u00c9')
