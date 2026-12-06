@@ -1252,6 +1252,13 @@ function sqlMarkPurchaseItem(row,product){
  const source=row.dataset.xmlIndex!==undefined?currentPurchaseXml?.rows[Number(row.dataset.xmlIndex)]:null;
  const byOther=Boolean(source&&product?.sqlId&&row.dataset.xmlMatch===undefined&&String(product.details?.general?.find(f=>f[0]==='referencia')?.[1]||'').trim()!==String(source.providerCode||'').trim());
  if(byOther)row.dataset.xmlAuto='1';else delete row.dataset.xmlAuto;
+ // A purple line (match chosen with the eye or linked by Otros códigos) lets Código de barras be typed: the line
+ // takes the SQL article that has that code.
+ const barcodeInput=row.querySelector('[aria-label="Código de barras"]');
+ if(barcodeInput&&product?.sqlId&&(byOther||row.dataset.xmlMatch!==undefined)){
+  barcodeInput.readOnly=false;
+  if(!barcodeInput.dataset.sqlRelink){barcodeInput.dataset.sqlRelink='1';barcodeInput.addEventListener('change',()=>sqlBarcodeRelink(barcodeInput));}
+ }
  if(row.dataset.xmlMatch!==undefined&&product&&item)item.title='Coincidencia elegida: '+[product.code,product.name].filter(Boolean).join(' · ');
  else if(byOther&&item)item.title='Coincidencia automática por otros códigos: '+[product.code,product.name].filter(Boolean).join(' · ')+'. Revísela con el ojito.';
  sqlXmlEye(row,state);
@@ -1465,12 +1472,40 @@ function sqlApplyXmlMatch(row,product){
  if(!currentPurchaseXml||row.dataset.xmlIndex===undefined)return;
  const index=Number(row.dataset.xmlIndex),key=currentPurchaseXml.mapping[index]||'',matched=row.dataset.xmlMatch!==undefined;
  // The lines that share the new article of this XML code change together; a line without article changes alone.
- const rows=key?sqlXmlRowsByKey(key).filter(r=>(r.dataset.xmlMatch!==undefined)===matched):[row];
+ const code=currentPurchaseXml.rows[index]?.providerCode;
+ const rows=key?sqlXmlRowsByKey(key).filter(r=>(r.dataset.xmlMatch!==undefined)===matched&&currentPurchaseXml.rows[Number(r.dataset.xmlIndex)]?.providerCode===code):[row];
  const original=matched?row.dataset.xmlMatchOriginal||'':key;
  savedTrialProducts.set(product.barcode||product.id,product);
  for(const r of rows){r.dataset.xmlMatch='1';r.dataset.xmlMatchOriginal=original;populateXmlPurchaseRow(r,product);}
  const status=purchasesMain.querySelector('[data-purchase-status]');
  if(status)status.textContent=(rows.length===1?'Línea vinculada':rows.length+' líneas vinculadas')+' por coincidencia al artículo '+[product.code,product.name].filter(Boolean).join(' · ')+'. Al Procesar, el código '+currentPurchaseXml.rows[index].providerCode+' del XML queda guardado en ese artículo.';
+}
+function sqlBarcodeRelink(input){
+ const row=input.closest('tr');
+ if(!row||!currentPurchaseXml||row.dataset.xmlIndex===undefined||(row.dataset.xmlAuto===undefined&&row.dataset.xmlMatch===undefined))return;
+ const key=currentPurchaseXml.mapping[Number(row.dataset.xmlIndex)],current=key?pendingProduct(key):null;
+ if(!current?.sqlId)return;
+ const value=input.value.trim().slice(0,100),status=purchasesMain.querySelector('[data-purchase-status]');
+ const back=()=>{input.value=current.barcode||'';};
+ if(!value||value===String(current.barcode||'').trim()){back();return;}
+ input.readOnly=true;
+ fetch('/api/purchases/original/products?code='+encodeURIComponent(value),{cache:'no-store'}).then(r=>r.ok?r.json():Promise.reject(Object.assign(Error('error '+r.status),{status:r.status}))).then(data=>{
+  const found=(data.items||[]).filter(p=>[p.code,p.barcode,...(Array.isArray(p.codes)?p.codes:[])].some(c=>String(c||'').trim().toLowerCase()===value.toLowerCase()));
+  if(found.length===1){
+   if(found[0].id===current.id){back();return;}
+   sqlApplyXmlMatch(row,found[0]);
+   return;
+  }
+  back();
+  const text=found.length>1?'El código '+value+' está en '+found.length+' artículos. Use el ojito para elegir el correcto.':'No existe ningún artículo en SQL con el código de barras '+value+'. La línea quedó como estaba.';
+  if(status)status.textContent=text;
+  alert(text);
+ }).catch(error=>{
+  back();
+  const text=error.status===401||error.status===403?'Su sesión se cerró, por eso no se pudo buscar el código '+value+'. Entre de nuevo al sistema y vuelva a cargar el XML.':'No se pudo buscar el código '+value+' ('+error.message+'). Intente de nuevo.';
+  if(status)status.textContent=text;
+  alert(text);
+ }).finally(()=>{if(row.dataset.xmlAuto!==undefined||row.dataset.xmlMatch!==undefined)input.readOnly=false;});
 }
 function sqlXmlLineAsNew(row){
  if(!currentPurchaseXml||row.dataset.xmlIndex===undefined)return;
