@@ -101,7 +101,7 @@ internal static partial class DocumentMailApi
 
     // sendGmailDocument: SMTP over TLS with the app password. After the message is handed to Gmail a cut connection
     // has an unknown outcome, so it is reported as uncertain and never sent again automatically.
-    static async Task Send(SqlConnection db,IDataProtector protector,MailLogin.MailBox box,string key,List<string> to,string subject,string text,string filename,byte[] pdf,CancellationToken ct)
+    static async Task Send(SqlConnection db,IDataProtector protector,MailLogin.MailBox box,string key,List<string> to,string subject,string text,string filename,byte[] pdf,CancellationToken ct,List<(string Name,string Type,byte[] Bytes)>? files=null)
     {
         var message=new MimeMessage();
         message.From.Add(MailboxAddress.Parse(box.Email));var n=MailLogin.Name(box.Provider);
@@ -109,8 +109,9 @@ internal static partial class DocumentMailApi
         message.Subject=subject;message.MessageId=key+"@pos365.document";
         var body=new BodyBuilder{TextBody=text};
         body.Attachments.Add(filename,pdf,new ContentType("application","pdf"));
+        foreach(var f in files??[])body.Attachments.Add(f.Name,f.Bytes,ContentType.TryParse(f.Type,out var type)?type:new ContentType("application","octet-stream"));
         message.Body=body.ToMessageBody();
-        using var smtp=new SmtpClient{Timeout=20000};
+        using var smtp=new SmtpClient{Timeout=files is {Count:>0}?120000:20000};
         var submitted=false;
         try
         {
@@ -231,7 +232,10 @@ internal static partial class DocumentMailApi
                 catch(CryptographicException){throw new MailFailure("No se pudo descifrar la cuenta de envío. Quítela y guárdela de nuevo en Cargas XML.",false);}
                 var text="Adjuntamos "+doc.Title.ToLowerInvariant()+" "+doc.Number+".\n\n"+string.Join("\n",doc.Lines.Where(l=>l.Length>0).Take(12));
                 var subject=kind=="purchase"?WhatsappApi.PurchaseSubject(payload["document"] as JsonObject??new JsonObject(),doc.Number):doc.Title+" "+doc.Number;
-                await Send(db,protector,box,key,to,subject,text,doc.Filename,pdf,ct);
+                // A purchase or return also takes the files attached to it (schema 54), as many as fit in one message.
+                var (files,left)=kind=="purchase"?await PurchaseOriginalApi.MailFiles(db,id,PurchaseOriginalApi.MailRoom-pdf.Length,ct):([],[]);
+                text+=PurchaseOriginalApi.MailNote(files.Count,left);
+                await Send(db,protector,box,key,to,subject,text,doc.Filename,pdf,ct,files);
                 finalState="sent";message="Documento guardado. "+MailLogin.Name(box.Provider)+" aceptó el correo para su entrega.";
             }
             catch(MailFailure ex)

@@ -133,7 +133,7 @@ internal static partial class MailDispatchApi
     }
 
     // Gmail over TLS with the app password; each problem says whether trying again later can help.
-    static async Task Send(SqlConnection db,IDataProtector protector,MailLogin.MailBox box,List<string> to,string subject,string text,(string Name,byte[] Bytes)? pdf,string messageId,CancellationToken ct)
+    static async Task Send(SqlConnection db,IDataProtector protector,MailLogin.MailBox box,List<string> to,string subject,string text,(string Name,byte[] Bytes)? pdf,string messageId,CancellationToken ct,List<(string Name,string Type,byte[] Bytes)>? files=null)
     {
         var message=new MimeMessage();
         message.From.Add(MailboxAddress.Parse(box.Email));
@@ -142,8 +142,9 @@ internal static partial class MailDispatchApi
         var n=MailLogin.Name(box.Provider);
         var body=new BodyBuilder{TextBody=text};
         if(pdf is { } file)body.Attachments.Add(file.Name,file.Bytes,new ContentType("application","pdf"));
+        foreach(var f in files??[])body.Attachments.Add(f.Name,f.Bytes,ContentType.TryParse(f.Type,out var type)?type:new ContentType("application","octet-stream"));
         message.Body=body.ToMessageBody();
-        using var smtp=new SmtpClient{Timeout=30000};
+        using var smtp=new SmtpClient{Timeout=files is {Count:>0}?120000:30000};
         var submitted=false;
         try
         {
@@ -336,10 +337,12 @@ internal static partial class MailDispatchApi
                 logger.LogWarning(ex,"Mail copy {Id} could not be prepared",id);
                 await Finish("failed","No se pudo preparar el PDF del documento.");continue;
             }
-            var text="Adjuntamos "+doc.Title.ToLowerInvariant()+" "+doc.Number+".\n\n"+string.Join("\n",doc.Lines.Where(l=>l.Length>0).Take(12))+"\n\nEnviado automáticamente por POS 365 (Administración → Envío por correo).";
+            // A purchase or return also takes the files attached to it (schema 54); WhatsApp keeps only the PDF.
+            var (files,left)=kind=="purchase"?await PurchaseOriginalApi.MailFiles(db,document,PurchaseOriginalApi.MailRoom-pdf.Length,stop):([],[]);
+            var text="Adjuntamos "+doc.Title.ToLowerInvariant()+" "+doc.Number+".\n\n"+string.Join("\n",doc.Lines.Where(l=>l.Length>0).Take(12))+PurchaseOriginalApi.MailNote(files.Count,left)+"\n\nEnviado automáticamente por POS 365 (Administración → Envío por correo).";
             try
             {
-                await Send(db,protector,account,to,subject,text,(doc.Filename,pdf),"pos365-mail-"+id+"-"+attempts+"@pos365.document",stop);
+                await Send(db,protector,account,to,subject,text,(doc.Filename,pdf),"pos365-mail-"+id+"-"+attempts+"@pos365.document",stop,files);
                 await Finish("sent",null,subject:subject,to:to);problem=null;
             }
             catch(SendFailure ex)

@@ -901,6 +901,7 @@ record.sqlNewArticles=xmlPendingArticles.filter(p=>sqlNewIds.has(p.id)).map(p=>(
 const sqlMatchRows=returning?[]:[...main.querySelectorAll('.purchase-table tbody tr[data-xml-match]')];
 record.sqlCodeLinks=sqlMatchRows.map(row=>({product:row.dataset.xmlProductId||'',code:String(currentPurchaseXml?.rows[Number(row.dataset.xmlIndex)]?.providerCode||'').trim()})).filter(link=>link.product&&link.code);
 const sqlMatchOriginals=new Set(sqlMatchRows.map(row=>row.dataset.xmlMatchOriginal).filter(Boolean));
+record.sqlAttachments=await window.sqlPurchaseAttachmentsCommit(status);
 status.textContent=returning?'Guardando devolución…':'Guardando compra…';
 const saved=await window.sqlPurchaseSave(record,editing?.record);
 const savedAt=editing?trialPurchases.findIndex(p=>p.id===editing.record.id):-1;
@@ -2084,6 +2085,14 @@ replace("'Sin descontar existencias. Recepciones de Compras como referencia; no 
 _head=s.index('</head>')
 # The screen adds its own styles to <head> while it starts, so once loaded this one moves to <body> to stay last.
 s=s[:_head]+'<style id="pos365-phone-purchases">'+(root/'scripts/native-purchases-phone.css').read_text(encoding='utf-8')+'</style><script>addEventListener("DOMContentLoaded",()=>document.body.append(document.getElementById("pos365-phone-purchases")));</script>'+s[_head:]
+# Compras · Seleccione un archivo (schema 54, scripts/native-purchase-attachments.js): several files are kept with
+# the document, images also go into the report PDF (one page each), Modificación keeps or takes them off and
+# Consulta downloads them.
+s=s[:_head]+'<script>'+(root/'scripts/native-purchase-attachments.js').read_text(encoding='utf-8').rstrip()+'</script>'+s[_head:]
+replace('<input name="compraAdjunto" type="file">','<input name="compraAdjunto" type="file" multiple>')
+replace("function discardPurchaseDraft(persist=true){","function discardPurchaseDraft(persist=true){window.sqlPurchaseAttachmentsReset?.();")
+replace(" purchasesMain.querySelector('[data-purchase-status]').textContent='Modificando compra '+record.sequence"," window.sqlPurchaseAttachmentsLoad?.(record);\n purchasesMain.querySelector('[data-purchase-status]').textContent='Modificando compra '+record.sequence")
+replace("modes[0].onchange=returnToInclusion;modes[1].onclick=()=>openSelector('consult');","modes[0].onchange=returnToInclusion;modes[1].onclick=()=>openSelector('consult');window.sqlPurchaseAttachmentsView?.(view,record);")
 # Análisis de ventas has its own loader now; Distribución de flujos and Venta semanal keep this one.
 sales_anchor="parent.postMessage({type:'pos365-sales-analysis'},'*',[channel.port2]);"
 if s.count(sales_anchor)!=2: raise RuntimeError('Original POS changed; review sales analysis anchors')

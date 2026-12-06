@@ -105,6 +105,38 @@ internal static partial class PurchaseOriginalApi
     internal static void Map(WebApplication app,string cs)
     {
         var group=app.MapGroup("/api/purchases/original").RequireAuthorization(p=>p.RequireRole("Admin"));
+        // Seleccione un archivo (schema 54): each file goes up before Procesar and waits without a document until the
+        // purchase is saved (then it carries the document's id, type and number).
+        group.MapPost("/attachments",async(HttpContext ctx,CancellationToken ct)=>{
+            if(!ctx.Request.HasFormContentType||ctx.Request.ContentLength>30_000_000)return Results.BadRequest(new{error="El archivo supera 25 MB."});
+            var form=await ctx.Request.ReadFormAsync(ct);
+            var file=form.Files.GetFile("file");
+            if(file is null||file.Length==0)return Results.BadRequest(new{error="Seleccione un archivo."});
+            if(file.Length>25_000_000)return Results.BadRequest(new{error="El archivo "+file.FileName+" supera 25 MB."});
+            var name=Path.GetFileName(file.FileName??"").Trim();if(name.Length==0)name="archivo";if(name.Length>200)name=name[^200..];
+            var type=(file.ContentType??"").Trim();if(type.Length is 0 or >150)type="application/octet-stream";
+            using var content=new MemoryStream();await file.CopyToAsync(content,ct);
+            var id=Guid.NewGuid();var user=ctx.User.Identity?.Name??"";
+            return await Guard(app,async()=>{
+                await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+                await using var cmd=Cmd(db,null,"""
+                    DELETE dbo.POS365_PurchaseAttachment WHERE DocumentId IS NULL AND CreatedAt<DATEADD(day,-2,SYSUTCDATETIME());
+                    INSERT dbo.POS365_PurchaseAttachment(AttachmentId,FileName,ContentType,Size,Content,CreatedBy) VALUES(@id,@name,@type,@size,@content,@user);
+                    """,("@id",id),("@name",name),("@type",type),("@size",(int)content.Length),("@content",content.ToArray()),("@user",user));
+                cmd.Parameters["@content"].SqlDbType=SqlDbType.VarBinary;
+                await cmd.ExecuteNonQueryAsync(ct);
+                return Results.Ok(new{id=id.ToString(),name,type,size=content.Length});
+            });
+        });
+        // Descargar in Consulta: the file exactly as it was chosen, its name starting with the document number.
+        group.MapGet("/attachments/{id}",async(string id,CancellationToken ct)=>{
+            if(!Guid.TryParse(id,out var key))return Results.NotFound();
+            await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            await using var cmd=Cmd(db,null,"SELECT FileName,ContentType,Content,DocumentNumber FROM dbo.POS365_PurchaseAttachment WHERE AttachmentId=@id AND DocumentId IS NOT NULL",("@id",key));
+            await using var rd=await cmd.ExecuteReaderAsync(ct);
+            if(!await rd.ReadAsync(ct))return Results.NotFound(new{error="El archivo ya no existe."});
+            return Results.File((byte[])rd[2],rd.GetString(1),AttachmentName(rd.IsDBNull(3)?"":rd.GetString(3),rd.GetString(0)));
+        });
         group.MapGet("/products",async(string? code,string? q,string? ids,CancellationToken ct)=>{
             code=code?.Trim()??"";q=q?.Trim()??"";ids=ids?.Trim()??"";
             if(code.Length>100||q.Length>100||ids.Length>40_000)return Results.BadRequest(new{error="Búsqueda demasiado larga."});
@@ -430,6 +462,9 @@ internal static partial class PurchaseOriginalApi
             foreach(var key in new[]{"id","sequence","date","systemDate","orderSequence","xmlDocument"})record[key]=stored[key]?.DeepClone();
             if(record["xmlDocument"] is null)record.Remove("xmlDocument");
             record["modifiedAt"]=Iso(now);record["changeHistory"]=history;
+            // A screen that did not send its files keeps the ones the document had.
+            if(record["sqlAttachments"] is null&&stored["attachments"] is JsonArray kept)record["sqlAttachments"]=new JsonArray(kept.Select(a=>(JsonNode?)JsonValue.Create(Str(a?["id"]))).ToArray());
+            await LinkAttachments(db,tx,id,returning,record,user,ct);
             if(returning)await ModifyReturn(db,tx,id,h,items,record,now,ct);
             else
             {
@@ -445,6 +480,7 @@ internal static partial class PurchaseOriginalApi
         {
             var id=Guid.NewGuid();var created=DateTime.UtcNow;
             Stamp(record,id,sequence,created);
+            await LinkAttachments(db,tx,id,true,record,user,ct);
             await using(var save=Cmd(db,tx,"INSERT dbo.POS365_PurchaseReturn(ReturnId,[Sequence],SupplierId,Reference,Warehouse,Total,Payload,CreatedAt,CreatedBy) VALUES(@id,@sequence,@supplier,@reference,@warehouse,@total,@payload,@created,@user)",
                 ("@id",id),("@sequence",sequence),("@supplier",supplierKey),("@reference",invoice),("@warehouse",warehouse),("@total",total/100m),("@payload",record.ToJsonString()),("@created",created),("@user",user)))
                 await save.ExecuteNonQueryAsync(ct);
@@ -457,10 +493,59 @@ internal static partial class PurchaseOriginalApi
         await SyncCashOut(db,tx,purchase,record,confirmed,user,ct);
         await ApplyPrice1(db,tx,purchase,record,price1,user,ct);
         Stamp(record,purchase,sequence,at);
+        await LinkAttachments(db,tx,purchase,false,record,user,ct);
         await using(var save=Cmd(db,tx,"INSERT dbo.POS365_PurchaseRecord(PurchaseId,Kind,[Sequence],Payload,CreatedBy,OrderSequence) VALUES(@id,'purchase',@sequence,@payload,@user,@order)",
             ("@id",purchase),("@sequence",sequence),("@payload",record.ToJsonString()),("@user",user),("@order",orderSequence)))
             await save.ExecuteNonQueryAsync(ct);
         return record;
+    }
+    // The files of the document (schema 54): the ones uploaded for it are attached in the order chosen with the
+    // document's type and number, the ones taken off with ✕ are removed, and the list stays in the record for Consulta.
+    static async Task LinkAttachments(SqlConnection db,SqlTransaction tx,Guid id,bool returning,JsonObject record,string user,CancellationToken ct)
+    {
+        var wanted=new List<Guid>();
+        if(record["sqlAttachments"] is JsonArray list)
+            foreach(var n in list){if(!Guid.TryParse(Str(n),out var g))throw new ArgumentException("Vuelva a seleccionar los archivos.");if(!wanted.Contains(g))wanted.Add(g);}
+        record.Remove("sqlAttachments");
+        if(wanted.Count>20)throw new ArgumentException("Se permiten hasta 20 archivos por documento.");
+        var args=new List<(string,object?)>{("@id",id)};args.AddRange(wanted.Select((g,i)=>("@a"+i,(object?)g)));
+        await using(var del=Cmd(db,tx,"DELETE dbo.POS365_PurchaseAttachment WHERE DocumentId=@id"+(wanted.Count>0?" AND AttachmentId NOT IN("+string.Join(",",wanted.Select((_,i)=>"@a"+i))+")":""),args.ToArray()))
+            await del.ExecuteNonQueryAsync(ct);
+        var files=new JsonArray();var number=Str(record["sequence"]);
+        for(var i=0;i<wanted.Count;i++)
+        {
+            await using var upd=Cmd(db,tx,"UPDATE dbo.POS365_PurchaseAttachment SET DocumentId=@id,DocumentKind=@kind,DocumentNumber=@number,SortOrder=@n OUTPUT inserted.FileName,inserted.ContentType,inserted.Size WHERE AttachmentId=@a AND (DocumentId=@id OR (DocumentId IS NULL AND CreatedBy=@user))",
+                ("@id",id),("@kind",returning?"return":"purchase"),("@number",number),("@n",i),("@a",wanted[i]),("@user",user));
+            await using var rd=await upd.ExecuteReaderAsync(ct);
+            if(!await rd.ReadAsync(ct))throw new ArgumentException("Un archivo ya no está disponible. Vuelva a seleccionarlo.");
+            files.Add(new JsonObject{["id"]=wanted[i].ToString(),["name"]=rd.GetString(0),["type"]=rd.GetString(1),["size"]=rd.GetInt32(2)});
+        }
+        record["attachments"]=files;record["attachmentName"]=files.Count>0?Str(files[0]?["name"]):"";
+    }
+    // "C-00003 - factura.jpg": the file name with the number of its purchase or return in front.
+    static string AttachmentName(string number,string name)=>number.Length==0||name.StartsWith(number+" - ",StringComparison.Ordinal)?name:number+" - "+name;
+    // One message carries about 18 MB of files (Gmail and Outlook refuse 20-25 MB once encoded).
+    internal const long MailRoom=18_000_000;
+    internal static string MailNote(int sent,List<string> left)=>(sent>0?"\n\nArchivos adjuntos de la compra: "+sent+".":"")
+        +(left.Count>0?"\nNo se adjuntaron por tamaño (están guardados en POS 365, Compras → Consulta): "+string.Join(", ",left)+".":"");
+    // The files sent with the purchase mail (never by WhatsApp), as many as fit in one message; the rest stay in POS 365.
+    internal static async Task<(List<(string Name,string Type,byte[] Bytes)> Files,List<string> Left)> MailFiles(SqlConnection db,string document,long room,CancellationToken ct)
+    {
+        var files=new List<(string,string,byte[])>();var left=new List<string>();
+        if(!Guid.TryParse(document,out var id))return (files,left);
+        try
+        {
+            await using var cmd=Cmd(db,null,"SELECT FileName,ContentType,DocumentNumber,Size,CASE WHEN Size<=@room THEN Content END FROM dbo.POS365_PurchaseAttachment WHERE DocumentId=@id ORDER BY SortOrder,CreatedAt",("@id",id),("@room",room));
+            await using var rd=await cmd.ExecuteReaderAsync(ct);
+            while(await rd.ReadAsync(ct))
+            {
+                var name=AttachmentName(rd.IsDBNull(2)?"":rd.GetString(2),rd.GetString(0));
+                if(rd.IsDBNull(4)||rd.GetInt32(3)>room){left.Add(name);continue;}
+                files.Add((name,rd.GetString(1),(byte[])rd[4]));room-=rd.GetInt32(3);
+            }
+        }
+        catch(SqlException){}
+        return (files,left);
     }
     static void Stamp(JsonObject record,Guid id,string sequence,DateTime created)
     {
