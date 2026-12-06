@@ -179,16 +179,19 @@ public static class PurchaseInboxApi
         }
     }
     public sealed record MailAccountInput(string Email,string Password,string ReceiverId);
+    // Google shows the app password in groups of four; copied from its page it can carry spaces, non-breaking
+    // spaces or invisible characters, which are not part of the password.
+    static string AppPassword(string? value) => Regex.Replace(value??"","[\\s\\u200B-\\u200D\\u2060\\uFEFF]","");
     static bool ValidAccount(MailAccountInput a) =>
         a.Email is {Length: > 0 and <= 254} && Regex.IsMatch(a.Email,@"^[^\s@]+@[^\s@]+\.[^\s@]+$") &&
         a.Password is {Length: > 0 and <= 128} &&
-        Regex.IsMatch(a.Password.Replace(" ",""),@"^[a-zA-Z0-9]{16}$") &&
+        Regex.IsMatch(AppPassword(a.Password),@"^[a-zA-Z0-9]{16}$") &&
         (a.ReceiverId??"").Trim() is {Length: <= 50} r && Regex.IsMatch(r,@"^[0-9]*$");
     static async Task CheckMail(MailAccountInput a,CancellationToken ct)
     {
         using var client=new ImapClient();client.Timeout=15000;
         await client.ConnectAsync("imap.gmail.com",993,SecureSocketOptions.SslOnConnect,ct);
-        await client.AuthenticateAsync(a.Email.Trim(),a.Password.Replace(" ",""),ct);
+        await client.AuthenticateAsync(a.Email.Trim(),AppPassword(a.Password),ct);
         await client.Inbox.OpenAsync(FolderAccess.ReadOnly,ct);
         await client.DisconnectAsync(true,ct);
     }
@@ -212,7 +215,8 @@ public static class PurchaseInboxApi
             if(!MailTransportAllowed(app,ctx))return Results.StatusCode(426);
             if(!ValidAccount(input))return Results.BadRequest(new{error="Revise correo, contraseña de aplicación de 16 caracteres y cédula (solo números, o vacía para traer todos los XML)."});
             try{await CheckMail(input,ct);return Results.Ok(new{ok=true});}
-            catch(Exception e) when(e is not OperationCanceledException){return Results.BadRequest(new{error="No se pudo autenticar en Gmail o abrir el buzón."});}
+            catch(AuthenticationException){return Results.BadRequest(new{error="Gmail rechazó el correo o la contraseña de aplicación. Revise que el correo sea el mismo de la cuenta donde creó la contraseña, o cree una nueva."});}
+            catch(Exception e) when(e is not OperationCanceledException){return Results.BadRequest(new{error="No se pudo conectar con Gmail o abrir el buzón. Si el correo es de la empresa, el administrador de Google Workspace debe permitir IMAP."});}
         });
         group.MapPost("/accounts",async(HttpContext ctx,MailAccountInput input,CancellationToken ct)=>{
             if(!MailTransportAllowed(app,ctx))return Results.StatusCode(426);
@@ -226,7 +230,7 @@ public static class PurchaseInboxApi
                 VALUES(NEWID(),@e,@p,@r)
                 """,db);
             cmd.Parameters.Add("@e",SqlDbType.NVarChar,254).Value=input.Email.Trim().ToLowerInvariant();
-            cmd.Parameters.Add("@p",SqlDbType.NVarChar,-1).Value=protector.Protect(input.Password.Replace(" ",""));
+            cmd.Parameters.Add("@p",SqlDbType.NVarChar,-1).Value=protector.Protect(AppPassword(input.Password));
             cmd.Parameters.Add("@r",SqlDbType.NVarChar,50).Value=(input.ReceiverId??"").Trim();
             try{await cmd.ExecuteNonQueryAsync(ct);return Results.Ok(new{ok=true});}
             catch(SqlException e) when(e.Number is 2601 or 2627){return Results.Conflict(new{error="La cuenta ya existe. Quite la anterior para cambiar la clave."});}
