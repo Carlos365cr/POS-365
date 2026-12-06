@@ -316,18 +316,24 @@ internal static partial class WhatsappApi
         var subject=string.Join(" · ",parts);
         return subject.Length>300?subject[..300]:subject;
     }
-    // NOTA of a purchase, the same words the Compras screen shows after Procesar: consecutive, stock, cash outflow and
-    // the XML codes saved with the articles. It goes in the report PDF and in the mail.
+    // NOTA of a purchase: the words the Compras screen showed when it was entered (consecutive, stock, cash outflow
+    // and the XML codes saved with the articles), the same in a resend; a later Modificación adds its date. It goes in
+    // the report PDF and in the mail.
     internal static string PurchaseNote(JsonObject d)
     {
         var number=JsText(d["sequence"]).Trim();if(number.Length==0)return "";
         var returning=Str(d["documentKind"])=="return";var annulled=Str(First(d["status"],d["state"]))=="annulled";
-        var note=(returning?"Devolución ":"Compra ")+number+(annulled?" anulada.":JsText(d["modifiedAt"]).Length>0?" modificada.":" registrada.");
-        if(annulled)return note;
+        var note=(returning?"Devolución ":"Compra ")+number+" registrada.";
         note+=" Existencias por bodega actualizadas en SQL.";
         if(JsText(d["cashOutId"]).Length>0&&Str(d["credit"])=="Contado")note+=" Salida de contado registrada en Control de salidas.";
-        var links=(d["codeLinks"] as JsonArray??new JsonArray()).OfType<JsonObject>().Select(l=>JsText(l["code"])+" en "+JsText(l["article"])+" ("+JsText(l["text"])+")").ToList();
+        // The codes of the inclusion: on the document, or in the oldest copy kept by Modificación (it used to drop them).
+        var codes=d["codeLinks"] as JsonArray is {Count:>0} own?own
+            :(d["changeHistory"] as JsonArray??new JsonArray()).OfType<JsonObject>().Select(h=>(h["before"] as JsonObject)?["codeLinks"] as JsonArray).FirstOrDefault(a=>a is {Count:>0});
+        var links=(codes??new JsonArray()).OfType<JsonObject>().Select(l=>JsText(l["code"])+" en "+JsText(l["article"])+" ("+JsText(l["text"])+")").ToList();
         if(links.Count>0)note+=" Códigos del XML: "+string.Join("; ",links)+".";
+        string When(JsonNode? at)=>DateTimeOffset.TryParse(JsText(at),CultureInfo.InvariantCulture,DateTimeStyles.AssumeUniversal,out var t)?t.ToOffset(TimeSpan.FromHours(-6)).ToString("dd/MM/yyyy HH:mm",CultureInfo.InvariantCulture):"";
+        if(JsText(d["modifiedAt"]) is {Length:>0})note+=" Modificada el "+When(d["modifiedAt"])+".";
+        if(annulled)note+=" Anulada"+(When(d["annulledAt"]) is {Length:>0} a?" el "+a:"")+".";
         return note;
     }
     // A purchase is queued while it is being saved, with what the purchase tables knew then (the invoice as its number).

@@ -462,6 +462,8 @@ internal static partial class PurchaseOriginalApi
             foreach(var key in new[]{"id","sequence","date","systemDate","orderSequence","xmlDocument"})record[key]=stored[key]?.DeepClone();
             if(record["xmlDocument"] is null)record.Remove("xmlDocument");
             record["modifiedAt"]=Iso(now);record["changeHistory"]=history;
+            // The XML codes saved when the purchase was entered stay with it (they are part of its NOTA).
+            if(record["codeLinks"] is not JsonArray{Count:>0}&&stored["codeLinks"] is JsonArray oldLinks)record["codeLinks"]=oldLinks.DeepClone();
             // A screen that did not send its files keeps the ones the document had.
             if(record["sqlAttachments"] is null&&stored["attachments"] is JsonArray kept)record["sqlAttachments"]=new JsonArray(kept.Select(a=>(JsonNode?)JsonValue.Create(Str(a?["id"]))).ToArray());
             await LinkAttachments(db,tx,id,returning,record,user,ct);
