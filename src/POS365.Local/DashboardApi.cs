@@ -29,7 +29,7 @@ internal static class DashboardApi
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))
                     while(await rd.ReadAsync(ct)){var id=rd.GetGuid(0);if(!codes.TryGetValue(id,out var list))codes[id]=list=new JsonArray();list.Add(rd.GetString(1));}
                 var stocks=new Dictionary<Guid,JsonObject>();
-                await using(var cmd=new SqlCommand("SELECT ProductId,Warehouse,Quantity FROM dbo.POS365_ProductStock",db))
+                await using(var cmd=new SqlCommand("SELECT s.ProductId,s.Warehouse,s.Quantity FROM dbo.POS365_ProductStock s JOIN dbo.POS365_Product p ON p.ProductId=s.ProductId WHERE NOT "+PurchasePosting.ServiceSql,db))
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))
                     while(await rd.ReadAsync(ct)){var id=rd.GetGuid(0);if(!stocks.TryGetValue(id,out var s))stocks[id]=s=new JsonObject();s[rd.GetString(1)]=rd.GetDecimal(2);}
                 var products=new JsonArray();

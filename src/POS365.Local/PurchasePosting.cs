@@ -176,6 +176,10 @@ internal static class PurchasePosting
         if(value is decimal v){PutField(array,field,v);return;}
         foreach(var entry in array.OfType<JsonArray>())if(entry.Count>=2&&entry[0]?.ToString()==field)entry[1]="";
     }
+    // Tipo y estado → Servicio checked (General field "tipo", value "Servicio").
+    internal static bool IsService(JsonArray general)=>general.OfType<JsonArray>().Any(x=>x.Count>=3&&x[0]?.ToString()=="tipo"&&x[1]?.ToString()=="Servicio"&&x[2] is JsonValue v&&v.TryGetValue<bool>(out var on)&&on);
+    // SQL test of the same rule, for the stock lists and reports (p = POS365_Product).
+    internal const string ServiceSql="EXISTS(SELECT 1 FROM dbo.POS365_ProductField sf WHERE sf.ProductId=p.ProductId AND sf.Section=N'General' AND sf.FieldName=N'tipo' AND sf.FieldValue=N'Servicio' AND sf.IsChecked=1)";
     // Adds qty (negative takes stock out) to the article in the warehouse and returns the replacement cost it had before.
     internal static async Task<(decimal? Net,decimal? Taxed)> UpdateStock(SqlConnection db,SqlTransaction tx,Guid product,string warehouse,decimal qty,CostChange cost,CancellationToken ct)
     {
@@ -190,7 +194,12 @@ internal static class PurchasePosting
             prices=rd.IsDBNull(3)?((source["details"] as JsonObject)?["prices"]?.ToJsonString()??"[]"):rd.GetString(3);
             other=rd.IsDBNull(4)?"{}":rd.GetString(4);
         }
+        // A Servicio never has stock: its purchases, invoices and returns are recorded as movements only
+        // (FMG → Servicios) and the warehouses are not touched.
+        var service=IsService(general);
         var stocks=new Dictionary<string,decimal>(StringComparer.OrdinalIgnoreCase);
+        if(!service)
+        {
         await using(var cmd=Cmd(db,tx,"SELECT Warehouse,Quantity FROM dbo.POS365_ProductStock WITH(UPDLOCK,HOLDLOCK) WHERE ProductId=@id",("@id",product)))
         await using(var rd=await cmd.ExecuteReaderAsync(ct))
             while(await rd.ReadAsync(ct))stocks.Add(rd.GetString(0),rd.GetDecimal(1));
@@ -206,11 +215,15 @@ internal static class PurchasePosting
         var actualWarehouse=stocks.Keys.FirstOrDefault(x=>string.Equals(x,warehouse,StringComparison.OrdinalIgnoreCase))??warehouse;
         stocks[actualWarehouse]=stocks.GetValueOrDefault(actualWarehouse)+qty;
         await Run(db,tx,"UPDATE dbo.POS365_ProductStock SET Quantity=@qty WHERE ProductId=@id AND Warehouse=@warehouse; IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductStock(ProductId,Warehouse,Quantity) VALUES(@id,@warehouse,@qty);",ct,("@id",product),("@warehouse",actualWarehouse),("@qty",stocks[actualWarehouse]));
+        }
         var previous=(FieldNumber(costs,"crc_reposicion"),FieldNumber(costs,"crc_reposicion_con_iva"));
-        var sum=stocks.Values.Sum();PutField(general,"disponible",sum);
         if(cost.Apply){SetField(costs,"crc_reposicion",cost.Net);SetField(costs,"crc_reposicion_con_iva",cost.Taxed);}
-        var stockJson=new JsonObject();foreach(var entry in stocks)stockJson[entry.Key]=entry.Value;
-        source["stockByWarehouse"]=stockJson;source["availableStock"]=sum;
+        if(!service)
+        {
+            var sum=stocks.Values.Sum();PutField(general,"disponible",sum);
+            var stockJson=new JsonObject();foreach(var entry in stocks)stockJson[entry.Key]=entry.Value;
+            source["stockByWarehouse"]=stockJson;source["availableStock"]=sum;
+        }
         var details=source["details"] as JsonObject;if(details is null){details=new JsonObject();source["details"]=details;}
         details["general"]=general.DeepClone();details["costs"]=costs.DeepClone();
         await Run(db,tx,"UPDATE dbo.POS365_Product SET SourceJson=@source,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id; UPDATE dbo.POS365_ProductExtended SET GeneralJson=@general,CostsJson=@costs,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id; IF @@ROWCOUNT=0 INSERT dbo.POS365_ProductExtended(ProductId,GeneralJson,CostsJson,PricesJson,OtherJson) VALUES(@id,@general,@costs,@prices,@other); DELETE dbo.POS365_ProductField WHERE ProductId=@id AND Section IN(N'General',N'Costos');",ct,("@id",product),("@source",source.ToJsonString()),("@general",general.ToJsonString()),("@costs",costs.ToJsonString()),("@prices",prices),("@other",other));

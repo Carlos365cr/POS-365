@@ -17,7 +17,7 @@ using static CxcApi;
 internal static partial class CommercialNotesApi
 {
     [GeneratedRegex("^[a-f0-9-]{36}$",RegexOptions.IgnoreCase)] private static partial Regex OperationPattern();
-    static readonly string[] Keys=["type","noteType","party","currency","warehouse","reference","reason","comment","date","term","rate","subtotal","tax","other","invoice"];
+    static readonly string[] Keys=["type","noteType","party","currency","warehouse","reference","reason","comment","date","term","rate","subtotal","tax","other","invoice","fmg"];
     sealed record Catalog(Dictionary<string,List<(string Id,string Name)>> Parties,List<JsonObject> Invoices);
 
     static bool IsSupplier(JsonObject c)
@@ -107,6 +107,8 @@ internal static partial class CommercialNotesApi
         if(amounts.Any(v=>noteType=="credito"?v>0:v<0))return bad;
         var invoice=d["invoice"];
         if(invoice is not null&&invoice.GetValueKind()!=JsonValueKind.Null&&!IsStr(invoice,200,out _))return bad;
+        // "Aplicado en FMG": the note is listed in FMG › Servicios.
+        if(d["fmg"] is JsonNode fmg&&fmg.GetValueKind() is not (JsonValueKind.Null or JsonValueKind.True or JsonValueKind.False))return bad;
         return "";
     }
 

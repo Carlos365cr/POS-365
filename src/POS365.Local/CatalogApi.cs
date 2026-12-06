@@ -175,7 +175,8 @@ public static class CatalogApi
     internal static async Task<Dictionary<Guid,Dictionary<string,decimal>>> StockByProduct(SqlConnection db,Guid? product)
     {
         var map=new Dictionary<Guid,Dictionary<string,decimal>>();
-        await using var cmd=Cmd(db,null,"SELECT ProductId,Warehouse,Quantity FROM dbo.POS365_ProductStock"+(product is null?"":" WHERE ProductId=@id"),("@id",(object?)product??DBNull.Value));
+        // A Servicio never shows stock, even if it had some before it was marked as Servicio.
+        await using var cmd=Cmd(db,null,"SELECT s.ProductId,s.Warehouse,s.Quantity FROM dbo.POS365_ProductStock s JOIN dbo.POS365_Product p ON p.ProductId=s.ProductId WHERE NOT "+PurchasePosting.ServiceSql+(product is null?"":" AND s.ProductId=@id"),("@id",(object?)product??DBNull.Value));
         await using var rd=await cmd.ExecuteReaderAsync();
         while(await rd.ReadAsync()){var id=rd.GetGuid(0);if(!map.TryGetValue(id,out var s))map[id]=s=new Dictionary<string,decimal>(StringComparer.OrdinalIgnoreCase);s[rd.GetString(1)]=rd.GetDecimal(2);}
         return map;
