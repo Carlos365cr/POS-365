@@ -10,10 +10,10 @@ using static CxcApi;
 // The other documents keep the text PDF of Pdf(lines).
 internal static partial class WhatsappApi
 {
-    internal static byte[] DocumentPdf(string kind,JsonObject payload,Presentation doc,IReadOnlyDictionary<string,string>? warehouses=null)
+    internal static byte[] DocumentPdf(string kind,JsonObject payload,Presentation doc,IReadOnlyDictionary<string,string>? warehouses=null,IReadOnlyDictionary<string,string>? supplierCodes=null)
     {
         if(kind is "purchase" or "purchase-return")
-            try{return PurchasePdf(payload,warehouses);}catch(Exception ex) when(ex is InvalidOperationException or FormatException or JsonException or ArgumentException){}
+            try{return PurchasePdf(payload,warehouses,supplierCodes);}catch(Exception ex) when(ex is InvalidOperationException or FormatException or JsonException or ArgumentException){}
         return Pdf(doc.Lines);
     }
 
@@ -32,7 +32,7 @@ internal static partial class WhatsappApi
             }
             catch(SqlException){names=null;}
         }
-        return DocumentPdf(kind,payload,doc,names);
+        return DocumentPdf(kind,payload,doc,names,kind is "purchase" or "purchase-return"?await SupplierCodes(db,tx,payload,ct):null);
     }
 
     // Helvetica widths (1/1000 em) of the characters 32 to 126.
@@ -40,7 +40,38 @@ internal static partial class WhatsappApi
         1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,
         333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
 
-    static byte[] PurchasePdf(JsonObject p,IReadOnlyDictionary<string,string>? warehouses)
+    // Código proveedor of each line: the code this supplier uses for the article (Artículos → Código proveedor);
+    // when the article has it only for another supplier, that one. Keyed by the internal code of the article.
+    static async Task<IReadOnlyDictionary<string,string>?> SupplierCodes(SqlConnection db,SqlTransaction? tx,JsonObject payload,CancellationToken ct)
+    {
+        var data=payload["document"] as JsonObject??new JsonObject();
+        var codes=(data["lines"] as JsonArray??[]).OfType<JsonObject>().Select(l=>JsText(l["code"]).Trim()).Where(c=>c.Length is >0 and <=100).Distinct(StringComparer.OrdinalIgnoreCase).Take(2000).ToList();
+        if(codes.Count==0)return null;
+        var supplier=JsText((data["supplier"] as JsonObject)?["id"]).Trim();
+        var found=new Dictionary<string,(string Code,bool Own)>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            await using var cmd=new SqlCommand("""
+                SELECT p.Code,LTRIM(RTRIM(r.FieldValue)),CASE WHEN LTRIM(RTRIM(ISNULL(s.FieldValue,N'')))=@s THEN 1 ELSE 0 END
+                FROM dbo.POS365_Product p
+                JOIN dbo.POS365_ProductField r ON r.ProductId=p.ProductId AND r.Section=N'General' AND r.FieldName=N'referencia' AND LTRIM(RTRIM(r.FieldValue))<>N''
+                LEFT JOIN dbo.POS365_ProductField s ON s.ProductId=p.ProductId AND s.Section=N'General' AND s.FieldName=N'proveedor'
+                WHERE p.Code IN ({IN})
+                """.Replace("{IN}",string.Join(",",codes.Select((_,i)=>"@c"+i))),db,tx);
+            cmd.Parameters.Add("@s",System.Data.SqlDbType.NVarChar,200).Value=supplier;
+            for(var i=0;i<codes.Count;i++)cmd.Parameters.Add("@c"+i,System.Data.SqlDbType.NVarChar,100).Value=codes[i];
+            await using var rd=await cmd.ExecuteReaderAsync(ct);
+            while(await rd.ReadAsync(ct))
+            {
+                var code=rd.GetString(0);var own=rd.GetInt32(2)==1;
+                if(!found.TryGetValue(code,out var had)||own&&!had.Own)found[code]=(rd.GetString(1),own);
+            }
+        }
+        catch(SqlException){return null;}
+        return found.ToDictionary(k=>k.Key,v=>v.Value.Code,StringComparer.OrdinalIgnoreCase);
+    }
+
+    static byte[] PurchasePdf(JsonObject p,IReadOnlyDictionary<string,string>? warehouses,IReadOnlyDictionary<string,string>? supplierCodes=null)
     {
         var d=p["document"] as JsonObject??new JsonObject();var company=p["companyHeader"] as JsonObject??new JsonObject();
         const double W=792,H=612,M=28,Right=W-M;
@@ -119,7 +150,9 @@ internal static partial class WhatsappApi
         state=state switch{"active"=>"Procesado","annulled"=>"Anulado",""=>"Procesado",_=>state};
 
         // Columns of the lines (736 pt): label, width, right aligned.
-        var cols=new (string Title,double Width,bool Right)[]{("#",20,true),("Código",76,false),("Descripción",152,false),("Cantidad",44,true),("Cajas",32,true),("Costo unit.",56,true),("Costo C/IVA",58,true),("Desc. %",40,true),("Descuento",54,true),("Subtotal neto",62,true),("IVA %",28,true),("IVA",52,true),("Total",62,true)};
+        // Código interno, Código de barras and Código proveedor each in its own column; a code it lacks prints as a dash.
+        var cols=new (string Title,double Width,bool Right)[]{("#",18,true),("Cód. interno",62,false),("Cód. barras",56,false),("Cód. proveedor",60,false),("Descripción",106,false),("Cant.",30,true),("Cajas",28,true),("Costo unit.",52,true),("Costo C/IVA",54,true),("Desc. %",34,true),("Descuento",50,true),("Subtotal neto",58,true),("IVA %",26,true),("IVA",46,true),("Total",56,true)};
+        const int Last=14;
         void TableHead()
         {
             Box(M,y,Right-M,18,Green);
@@ -197,15 +230,16 @@ internal static partial class WhatsappApi
             var d1=Num(l["discount1"]);var d2=Num(l["discount2"]);
             var description=JsText(l["name"]);
             if(JsText(l["lot"]) is {Length:>0} lot)description+=" · Lote "+lot;
-            var code=JsText(First(l["code"],l["barcode"]));
-            var cells=new[]{(i+1).ToString(CultureInfo.InvariantCulture),code,description,Qty(Num(l["quantity"])),Num(l["boxes"]) is var bx&&bx>0?Qty(bx):"",
+            var internalCode=JsText(l["code"]).Trim();var barcode=JsText(l["barcode"]).Trim();
+            var providerCode=supplierCodes is not null&&internalCode.Length>0&&supplierCodes.TryGetValue(internalCode,out var pc)?pc:"";
+            static string Dash(string v)=>v.Length>0?v:"—";
+            var cells=new[]{(i+1).ToString(CultureInfo.InvariantCulture),Dash(internalCode),Dash(barcode),Dash(providerCode),description,Qty(Num(l["quantity"])),Num(l["boxes"]) is var bx&&bx>0?Qty(bx):"",
                 Num(l["cost"]).ToString("#,##0.00",CultureInfo.InvariantCulture),
                 // Costo C/IVA as in the Compras screen: line total with VAT divided by the quantity.
                 Num(l["quantity"]) is var qn&&qn!=0?(Num(l["totalCents"])/100/qn).ToString("#,##0.00",CultureInfo.InvariantCulture):"",d1>0||d2>0?F(d1)+(d2>0?"+"+F(d2):""):"",Num(l["discountCents"])!=0?Amount(Num(l["discountCents"])):"",
                 Amount(net),F(rate),Amount(vat),Amount(Num(l["totalCents"]))};
-            var described=Wrap(cells[2],7.5,cols[2].Width-8,false,3);
-            var codeLines=Wrap(cells[1],7.5,cols[1].Width-8,false,2);
-            var height=Math.Max(described.Count,codeLines.Count)*9.5+7;
+            var described=Wrap(cells[4],7.5,cols[4].Width-8,false,4);
+            var height=described.Count*9.5+7;
             if(y+height>566){Finish();Begin();}
             if(i%2==1)Box(M,y,Right-M,height,Stripe);
             // A line with a negative quantity or total (a Servicio such as FMG at -1) is printed all in red.
@@ -214,8 +248,10 @@ internal static partial class WhatsappApi
             for(var c=0;c<cols.Length;c++)
             {
                 var col=cols[c];
-                var lines=c==2?described:c==1?codeLines:[Fit(cells[c],7.5,col.Width-6,c==12)];
-                for(var k=0;k<lines.Count;k++)Text(lines[k],col.Right?x+col.Width-4:x+4,y+4+k*9.5,7.5,c==12,col.Right,lineColor);
+                // The codes go a little smaller so a 15-digit code fits on one line.
+                var size=c is >=1 and <=3?6.8:7.5;
+                var lines=c==4?described:[Fit(cells[c],size,col.Width-(c is >=1 and <=3?5:6),c==Last)];
+                for(var k=0;k<lines.Count;k++)Text(lines[k],col.Right?x+col.Width-4:x+4,y+4+k*9.5+(size<7.5?0.5:0),size,c==Last,col.Right,lineColor);
                 x+=col.Width;
             }
             y+=height;Rule(y);
