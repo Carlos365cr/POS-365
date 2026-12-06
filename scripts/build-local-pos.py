@@ -938,10 +938,20 @@ replace("function resolveXmlProviderCode(products,code,supplier,contacts=[]){",
 replace("if(assigned===supplier.name){const sameName=contacts.filter(contact=>contact.name===supplier.name);return sameName.length===1&&sameName[0].id===supplier.id;}return false;});",
  "if(assigned===supplier.name){const sameName=contacts.filter(contact=>contact.name===supplier.name);return sameName.length===1&&sameName[0].id===supplier.id;}const imported=sqlSupplierNameKey(product.sqlSupplierName);if(imported&&/^CSV-/.test(assigned)){const fantasy=supplier.fields?.find(field=>field[0]==='nombre2')?.[1];return [supplier.name,fantasy].some(name=>sqlSupplierNameKey(name)===imported);}return false;});")
 # XML lines: the XML code kept in Otros códigos of an SQL article ("Buscar coincidencia") links the line by itself
-# when no article has it as Código proveedor of this supplier. The internal Código of another article does not count.
+# when no article has it as Código proveedor of this supplier. It does not count when the code is the internal Código
+# or the Código proveedor of that article (the old list copied each supplier code into Otros códigos, so the code
+# 1001 of one supplier found the article of another supplier), nor when the names have no word in common. These lines
+# are shown in light purple with the eye, so they can be checked or changed.
 replace("return false;});\n}\n\nfunction xmlProductKey(product)",
- "return false;});\nif(sqlByProvider.length)return sqlByProvider;const sqlWanted=String(code).trim().toLowerCase();\nreturn products.filter(product=>product.sqlId&&String(product.code||'').trim().toLowerCase()!==sqlWanted&&(product.codes||[]).some(c=>String(c||'').trim().toLowerCase()===sqlWanted));\n}\n\nfunction xmlProductKey(product)")
+ "return false;});\nif(sqlByProvider.length)return sqlByProvider;const sqlWanted=String(code).trim().toLowerCase();\n"
+ "return products.filter(product=>product.sqlId&&String(product.code||'').trim().toLowerCase()!==sqlWanted&&String(product.details?.general?.find(f=>f[0]==='referencia')?.[1]||'').trim().toLowerCase()!==sqlWanted&&(product.codes||[]).some(c=>String(c||'').trim().toLowerCase()===sqlWanted)&&(!xmlName||sqlNameScore(xmlName,product.name)>0));\n}\n\nfunction xmlProductKey(product)")
 replace("if(!supplier||!code){return [];}\nreturn products.filter(product=>{const providerCode=","if(!supplier||!code){return [];}\nconst sqlByProvider=products.filter(product=>{const providerCode=")
+replace("function resolveXmlProviderCode(products,code,supplier,contacts=[]){",
+ "function sqlNameWords(value){const skip=new Set(['galon','galones','litro','litros','lt','ml','gr','grs','gramos','kg','kilo','und','unid','unidad','unidades','pack','paq','caja','cs','pz','de','del','la','el','los','las','con','sin','para','por','en','x','y']);return [...new Set(String(value||'').normalize('NFD').replace(/\\p{M}/gu,'').toLowerCase().split(/[^a-z0-9]+/).filter(w=>w.length>=3&&!/^[0-9]+$/.test(w)&&!skip.has(w)&&!/^[0-9]+(g|gr|grs|ml|kg|lt|l|cc|oz|un|pz)$/.test(w)))];}\n"
+ "function sqlNameScore(a,b){const words=new Set(sqlNameWords(b));return sqlNameWords(a).filter(w=>words.has(w)).length;}\n"
+ "function resolveXmlProviderCode(products,code,supplier,contacts=[],xmlName=''){")
+replace("const matches=resolveXmlProviderCode(xmlCatalogProducts(),line.providerCode,supplier,captureContactsState()?.records||[]);",
+ "const matches=resolveXmlProviderCode(xmlCatalogProducts(),line.providerCode,supplier,captureContactsState()?.records||[],line.name);")
 # Compras F5 from a line: Artículos opens with that line's article (Modificación) or a clean Inclusión for a new
 # article, and the line's code in Buscar artículo.
 replace("articleMenu.click();\nupdateArticleReturnButtons();\n}\nfunction updateArticleReturnButtons(){",
@@ -1238,7 +1248,12 @@ function sqlMarkPurchaseItem(row,product){
   input.readOnly=!editable;
   if(editable&&!input.dataset.sqlNewEdit){input.dataset.sqlNewEdit='1';input.addEventListener('change',()=>sqlEditNewArticle(input,label));}
  }
+ // Linked by itself through Otros códigos (not by the Código proveedor of this supplier): light purple, to be checked.
+ const source=row.dataset.xmlIndex!==undefined?currentPurchaseXml?.rows[Number(row.dataset.xmlIndex)]:null;
+ const byOther=Boolean(source&&product?.sqlId&&row.dataset.xmlMatch===undefined&&String(product.details?.general?.find(f=>f[0]==='referencia')?.[1]||'').trim()!==String(source.providerCode||'').trim());
+ if(byOther)row.dataset.xmlAuto='1';else delete row.dataset.xmlAuto;
  if(row.dataset.xmlMatch!==undefined&&product&&item)item.title='Coincidencia elegida: '+[product.code,product.name].filter(Boolean).join(' · ');
+ else if(byOther&&item)item.title='Coincidencia automática por otros códigos: '+[product.code,product.name].filter(Boolean).join(' · ')+'. Revísela con el ojito.';
  sqlXmlEye(row,state);
 }
 // Aviso when the typed barcode belongs to an existing article: Regresar keeps the line as it was; the other button
@@ -1336,7 +1351,7 @@ let sqlMatchStyle=null;
 function sqlEnsureMatchStyle(){
  if(sqlMatchStyle)return;
  sqlMatchStyle=document.createElement('style');
- sqlMatchStyle.textContent='#articulos-cedi .purchase-table tr[data-xml-match] input[aria-label="Ítem"]{background:light-dark(#d8b4fe,#581c87)!important;color:light-dark(#3b0764,#f3e8ff)!important;border-color:light-dark(#9333ea,#c084fc)!important;font-weight:700}'
+ sqlMatchStyle.textContent='#articulos-cedi .purchase-table :is(tr[data-xml-match],tr[data-xml-auto]) input[aria-label="Ítem"]{background:light-dark(#d8b4fe,#581c87)!important;color:light-dark(#3b0764,#f3e8ff)!important;border-color:light-dark(#9333ea,#c084fc)!important;font-weight:700}'
   +'#articulos-cedi .purchase-table td.sql-eye-cell{position:relative}#articulos-cedi .purchase-table td.sql-eye-cell>input{padding-right:22px}'
   +'#articulos-cedi .sql-xml-eye{position:absolute;right:3px;top:50%;transform:translateY(-50%);width:19px;height:19px;min-width:0;min-height:0;padding:0;margin:0;border:0;border-radius:4px;background:transparent;color:light-dark(#6d28d9,#c4b5fd);cursor:pointer;display:flex;align-items:center;justify-content:center;box-shadow:none}'
   +'#articulos-cedi .sql-xml-eye svg{display:block;flex:none;width:15px!important;height:15px!important;min-width:15px;max-width:none!important;max-height:none!important}'
@@ -1349,7 +1364,7 @@ function sqlEnsureMatchStyle(){
 }
 function sqlXmlEye(row,state){
  const input=row.querySelector('[aria-label="Código de barras"]'),cell=input?.closest('td');if(!cell)return;
- const wanted=row.dataset.xmlIndex!==undefined&&Boolean(currentPurchaseXml)&&(state==='new'||row.dataset.xmlMatch!==undefined);
+ const wanted=row.dataset.xmlIndex!==undefined&&Boolean(currentPurchaseXml);
  let eye=cell.querySelector('.sql-xml-eye');
  if(!wanted){eye?.remove();cell.classList.remove('sql-eye-cell');return;}
  sqlEnsureMatchStyle();cell.classList.add('sql-eye-cell');
@@ -1376,8 +1391,8 @@ function sqlOpenXmlMatch(row){
  dialog.innerHTML='<h3 id="sql-match-title" style="margin:0 0 6px">Buscar coincidencia</h3><p data-line style="margin:0 0 8px"></p>'
   +'<label style="display:flex;gap:8px;align-items:center;margin:0 0 6px">Buscar <input type="search" data-q placeholder="Nombre o código del artículo" autocomplete="off" style="flex:1;min-width:0"></label>'
   +'<p data-note role="status" style="margin:0 0 6px;opacity:.85"></p>'
-  +'<div style="max-height:min(420px,52vh);overflow:auto"><table><thead><tr><th>Código</th><th>Código de barras</th><th>Código proveedor</th><th>Nombre</th><th>Proveedor</th><th class="num">Cant. x CJ</th><th class="num">Existencia</th><th class="num">Costo actual S/IVA</th><th></th></tr></thead><tbody></tbody></table></div>'
-  +'<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:10px"><button type="button" data-unmatch hidden>Quitar coincidencia</button><button type="button" data-esc title="Salir sin cambiar la línea (tecla Esc)">ESC</button></div>';
+  +'<div style="max-height:min(420px,52vh);overflow:auto"><table><thead><tr><th>Código</th><th>Código de barras</th><th>Código proveedor</th><th>Nombre</th><th>Proveedor</th><th class="num">Cant. x CJ</th><th class="num">Existencia</th><th class="num">Costo actual S/IVA</th><th>Coincide por</th><th></th></tr></thead><tbody></tbody></table></div>'
+  +'<div style="display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;margin-top:10px"><button type="button" data-new hidden>Dejar como artículo nuevo</button><button type="button" data-unmatch hidden>Quitar coincidencia</button><button type="button" data-esc title="Salir sin cambiar la línea (tecla Esc)">ESC</button></div>';
  const q=dialog.querySelector('[data-q]'),note=dialog.querySelector('[data-note]'),body=dialog.querySelector('tbody'),unmatch=dialog.querySelector('[data-unmatch]');
  dialog.querySelector('[data-line]').textContent='Línea '+(index+1)+' del XML · Código '+source.providerCode+' · '+source.name;
  let items=[],current=0,seq=0,timer=0;
@@ -1390,7 +1405,8 @@ function sqlOpenXmlMatch(row){
    const tr=document.createElement('tr');
    const cells=[product.code,product.barcode,String(product.details?.general?.find(f=>f[0]==='referencia')?.[1]||''),product.name,sqlMatchSupplierName(product),
     sqlMatchNumber(getProductUnitsPerBox(product),0),sqlMatchNumber(purchaseWarehouseStock(product),2),sqlMatchNumber(getProductCurrentCost(product,costBasis.value),2)];
-   cells.forEach((value,i)=>{const td=document.createElement('td');td.textContent=value||'';if(i===3)td.className='name';if(i>=5)td.className='num';tr.append(td);});
+   cells.push(product.sqlMatchReason||'');
+   cells.forEach((value,i)=>{const td=document.createElement('td');td.textContent=value||'';if(i===3)td.className='name';if(i>=5&&i<=7)td.className='num';tr.append(td);});
    const td=document.createElement('td'),pick=document.createElement('button');pick.type='button';pick.className='primary';
    pick.textContent=product.id===currentKey?'Elegida':'Elegir';pick.disabled=product.id===currentKey;td.append(pick);tr.append(td);
    tr.onclick=()=>{if(product.id!==currentKey)choose(product);};
@@ -1405,13 +1421,21 @@ function sqlOpenXmlMatch(row){
   return (await r.json()).items||[];
  };
  const codes=[...new Set([source.providerCode,...(source.commercial||[]).map(c=>c.code)].map(c=>String(c||'').trim()).filter(Boolean))];
+ // By code (code, barcode, other codes or supplier code of any supplier) and by name: the longest words of the XML
+ // name, ranked by how many words they share. Code matches go first.
  const auto=async()=>{
   const my=++seq;note.textContent='Buscando coincidencias en SQL…';
   try{
    const found=new Map();
-   for(const code of codes)for(const product of await fetchItems({code}))found.set(product.id,product);
-   if(my!==seq)return;render([...found.values()]);
-   note.textContent=found.size?found.size+(found.size===1?' coincidencia':' coincidencias')+' en SQL para el código '+codes.join(', ')+'. Elija la línea del artículo.':'No hay coincidencias en SQL para el código '+codes.join(', ')+'. Busque por nombre o código.';
+   for(const code of codes)for(const product of await fetchItems({code})){product.sqlMatchReason='Código';product.sqlMatchScore=1000;found.set(product.id,product);}
+   const byCode=found.size;
+   const words=sqlNameWords(source.name).sort((a,b)=>b.length-a.length).slice(0,3);
+   const byName=new Map();
+   for(const word of words)for(const product of await fetchItems({q:word})){if(found.has(product.id)||byName.has(product.id))continue;const score=sqlNameScore(source.name,product.name);if(score>0){product.sqlMatchReason='Nombre ('+score+(score===1?' palabra)':' palabras)');product.sqlMatchScore=score;byName.set(product.id,product);}}
+   if(my!==seq)return;
+   const named=[...byName.values()].sort((a,b)=>b.sqlMatchScore-a.sqlMatchScore||String(a.name).localeCompare(String(b.name))).slice(0,40);
+   render([...found.values(),...named]);
+   note.textContent=byCode||named.length?(byCode?byCode+' por código ('+codes.join(', ')+')':'Ninguna por código ('+codes.join(', ')+')')+' y '+named.length+' por nombre. Revise el nombre antes de elegir.':'No hay coincidencias en SQL por código ('+codes.join(', ')+') ni por nombre. Busque por nombre o código.';
   }catch(error){if(my===seq){render([]);note.textContent=error.message;}}
  };
  q.addEventListener('input',()=>{
@@ -1432,6 +1456,9 @@ function sqlOpenXmlMatch(row){
  dialog.querySelector('[data-esc]').onclick=close;
  unmatch.hidden=!matched;
  unmatch.onclick=()=>{close();sqlRemoveXmlMatch(row);};
+ // A line linked by itself through Otros códigos can go back to a new article.
+ const asNew=dialog.querySelector('[data-new]');asNew.hidden=row.dataset.xmlAuto===undefined;
+ asNew.onclick=()=>{close();sqlXmlLineAsNew(row);};
  purchasesMain.append(dialog);dialog.showModal();q.focus();auto();
 }
 function sqlApplyXmlMatch(row,product){
@@ -1444,6 +1471,17 @@ function sqlApplyXmlMatch(row,product){
  for(const r of rows){r.dataset.xmlMatch='1';r.dataset.xmlMatchOriginal=original;populateXmlPurchaseRow(r,product);}
  const status=purchasesMain.querySelector('[data-purchase-status]');
  if(status)status.textContent=(rows.length===1?'Línea vinculada':rows.length+' líneas vinculadas')+' por coincidencia al artículo '+[product.code,product.name].filter(Boolean).join(' · ')+'. Al Procesar, el código '+currentPurchaseXml.rows[index].providerCode+' del XML queda guardado en ese artículo.';
+}
+function sqlXmlLineAsNew(row){
+ if(!currentPurchaseXml||row.dataset.xmlIndex===undefined)return;
+ const index=Number(row.dataset.xmlIndex),source=currentPurchaseXml.rows[index],key=currentPurchaseXml.mapping[index]||'',supplierId=currentPurchaseXml.supplierId;
+ const status=purchasesMain.querySelector('[data-purchase-status]');
+ if(!supplierId){if(status)status.textContent='Elija primero el proveedor del XML.';return;}
+ let product=xmlPendingArticles.find(p=>p.details?.general?.some(f=>f[0]==='referencia'&&f[1]===source.providerCode));
+ if(!product){product=createXmlPendingProduct(source,'sql-new-'+supplierId);const field=product.details.general.find(f=>f[0]==='proveedor');if(field)field[1]=supplierId;}
+ const rows=key?sqlXmlRowsByKey(key).filter(r=>r.dataset.xmlMatch===undefined&&currentPurchaseXml.rows[Number(r.dataset.xmlIndex)]?.providerCode===source.providerCode):[row];
+ for(const r of rows)populateXmlPurchaseRow(r,product);
+ if(status)status.textContent='La línea quedó como artículo nuevo (ítem en naranja). Se crea al Procesar la compra.';
 }
 function sqlRemoveXmlMatch(row){
  if(!currentPurchaseXml||row.dataset.xmlMatch===undefined)return;
