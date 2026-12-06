@@ -2069,6 +2069,8 @@ replace(" installWeeklySales(main,tabs);\n"," installWeeklySales(main,tabs);\n i
 # menu item is looked up again on click, in case it is added after the home screen.
 replace("['Artículos','package','Artículos'],","['Artículos','package','Artículos'],['Compras','shopping-cart','Compras'],['Cargas XML','file-code','Cargas XML'],")
 replace("if(target){button.onclick=()=>target.click();}else{","if(target||['Compras','Cargas XML'].includes(targetName)){button.onclick=()=>(target||Array.from(menu.querySelectorAll('button.menu-item')).find(b=>b.textContent.trim()===targetName))?.click();}else{")
+# Inicio · each shortcut shows the same icon as its module in the menu (the menu's own list decides).
+replace("'Análisis perecederos':'leaf'};","'Análisis perecederos':'leaf'};for(const tile of document.querySelectorAll('[data-home-target]')){const icon=icons[tile.dataset.homeTarget],old=tile.querySelector('[data-lucide],svg');if(icon&&old){const i=document.createElement('i');i.dataset.lucide=icon;i.setAttribute('aria-hidden','true');old.replaceWith(i);}}")
 # Dashboard POS · Análisis de ventas (scripts/native-sales-analysis.js): Tipo de facturación (POS, interna o
 # ambas), filters from the whole catalog, profit and comparison, and Sugerir compras with stock, trend,
 # delivery days and safety stock. It replaces the original tab.
