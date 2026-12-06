@@ -2085,6 +2085,9 @@ replace("'Sin descontar existencias. Recepciones de Compras como referencia; no 
 _head=s.index('</head>')
 # The screen adds its own styles to <head> while it starts, so once loaded this one moves to <body> to stay last.
 s=s[:_head]+'<style id="pos365-phone-purchases">'+(root/'scripts/native-purchases-phone.css').read_text(encoding='utf-8')+'</style><script>addEventListener("DOMContentLoaded",()=>document.body.append(document.getElementById("pos365-phone-purchases")));</script>'+s[_head:]
+# Facturación interna on a phone or handheld (scripts/native-internal-phone.css/.js): fields to bill first, each
+# line as a card, a bar with Total, Buscar artículo and Cobrar; the style also moves to <body> to stay last.
+s=s[:_head]+'<style id="pos365-phone-internal">'+(root/'scripts/native-internal-phone.css').read_text(encoding='utf-8')+'</style><script>addEventListener("DOMContentLoaded",()=>document.body.append(document.getElementById("pos365-phone-internal")));</script><script>'+(root/'scripts/native-internal-phone.js').read_text(encoding='utf-8').rstrip()+'</script>'+s[_head:]
 # Compras · Seleccione un archivo (schema 54, scripts/native-purchase-attachments.js): several files are kept with
 # the document, images also go into the report PDF (one page each), Modificación keeps or takes them off and
 # Consulta downloads them.
