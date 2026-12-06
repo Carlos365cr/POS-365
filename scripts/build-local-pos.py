@@ -533,9 +533,10 @@ const accountBox=main.querySelector('[data-inbox-accounts]');
 const addAccount=main.querySelector('[data-inbox-add]'),saveAccount=main.querySelector('[data-inbox-save]');
 const secure=location.protocol==='https:' || location.protocol==='http:';
 let savedAccounts=[];
-const picker=window.document.createElement('select');picker.setAttribute('aria-label','Cuenta para cargar XML');
-accountBox.before(picker);
-const note=window.document.createElement('p');note.textContent='Seleccione una cuenta o agregue una nueva. La sincronización automática corre en el servidor aunque esta pantalla esté cerrada.';if(location.protocol==='http:'){note.textContent+=' HTTP de pruebas: use datos y credenciales desechables.';}
+const picker=window.document.createElement('select');picker.setAttribute('aria-label','Correo para cargar XML');
+// The mail to load by hand sits with the dates and "Cargar XML desde correos"; Cuentas de correo only lists the accounts.
+{const label=window.document.createElement('label');label.className='xml-mail-picker';label.append('Correo',picker);const dates=from.closest('label');if(dates)dates.before(label);else accountBox.before(picker);}
+const note=window.document.createElement('p');note.textContent='Agregue o quite cuentas aquí; el correo para cargar a mano se elige abajo, junto a las fechas. La sincronización automática corre en el servidor aunque esta pantalla esté cerrada.';if(location.protocol==='http:'){note.textContent+=' HTTP de pruebas: use datos y credenciales desechables.';}
 accountBox.after(note);
 addAccount.disabled=!secure;saveAccount.disabled=true;
 // Sincronizar cada N minutos (schema 33): the server reads the saved Gmail accounts on its own timer, as the
@@ -571,9 +572,9 @@ function accountInput(row,label,type,value=''){const l=window.document.createEle
 async function loadAccounts(){
  const selected=picker.value;
  savedAccounts=await api('/api/purchases/inbox/accounts');
- picker.replaceChildren();const empty=window.document.createElement('option');empty.value='';empty.textContent='Seleccione cuenta de correo';picker.append(empty);
+ picker.replaceChildren();const empty=window.document.createElement('option');empty.value='';empty.textContent='Seleccione un correo';picker.append(empty);
  // Schema 45: several accounts, Gmail and Hotmail mixed; "Todas las cuentas" loads the XML of every one.
- if(savedAccounts.length>1)picker.append(new Option('Todas las cuentas ('+savedAccounts.length+')','*'));
+ if(savedAccounts.length>1)picker.append(new Option('Todos los correos ('+savedAccounts.length+')','*'));
  accountBox.replaceChildren();saveAccount.disabled=true;
  for(const a of savedAccounts){
  const kindName=a.provider==='outlook'?'Hotmail':'Gmail';
@@ -641,7 +642,7 @@ from.value=cashOutToday().slice(0,8)+'01';to.value=cashOutToday();
 let rows=[],page=0,busy=false;mail.disabled=true;
 const head=main.querySelector('.xml-inbox-table thead'),body=main.querySelector('.xml-inbox-table tbody');
 const prev=main.querySelector('[data-inbox-prev]'),next=main.querySelector('[data-inbox-next]');
-const hr=window.document.createElement('tr');for(const label of ['Detalle','Estado SQL','Estado Hacienda','Tipo','Emisión','Cédula emisor','Emisor','Tipo de proveedor','Receptor','Clave electrónica','Moneda','Subtotal bruto','Descuento','Subtotal neto','IVA','Otros cargos','Total']){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
+const hr=window.document.createElement('tr');for(const label of ['Detalle','Estado SQL','Estado Hacienda','Tipo','Correo','Emisión','Cédula emisor','Emisor','Tipo de proveedor','Receptor','Clave electrónica','Moneda','Subtotal bruto','Descuento','Subtotal neto','IVA','Otros cargos','Total']){const th=window.document.createElement('th');th.textContent=label;hr.append(th);}head.append(hr);
 async function showSqlLines(d){
  const lines=await api('/api/purchases/inbox/'+encodeURIComponent(d.key)+'/lines');
  // The SQL screen replaced the original module, which built this window; build it here the first time.
@@ -696,7 +697,8 @@ function renderSql(){
  const state={Pending:'Pendiente',Registered:'Ingresado'}[d.status]||d.status;
  const kind={FacturaElectronica:'FE',NotaCreditoElectronica:'NC',NotaDebitoElectronica:'ND',TiqueteElectronico:'TE'}[d.type]||'Otros';
  const money=v=>v==null?'—':Number(v).toFixed(2);
- const cells=[[state],[d.hacienda||'Pendiente',d.haciendaDetail],[kind,d.type],[d.date],[d.supplierId],[d.supplier],[d.supplierKind||'No asignado'],[receptor],[d.key],[d.currency],[money(d.gross)],[money(d.discount)],[money(d.net)],[money(d.vat)],[money(d.other)],[d.total]];
+ // Correo: the mail account the XML was read from (schema 50); older ones get it when loaded again from their mail.
+ const cells=[[state],[d.hacienda||'Pendiente',d.haciendaDetail],[kind,d.type],[d.sourceEmail||'Sin registro',d.sourceEmail?'':'Se guardó antes de registrar el correo; se completa al cargarlo otra vez desde su correo.'],[d.date],[d.supplierId],[d.supplier],[d.supplierKind||'No asignado'],[receptor],[d.key],[d.currency],[money(d.gross)],[money(d.discount)],[money(d.net)],[money(d.vat)],[money(d.other)],[d.total]];
  for(const [v,hint] of cells){const cell=window.document.createElement('td');cell.textContent=v??'';if(hint)cell.title=hint;tr.append(cell);}body.append(tr);
  }
  main.querySelector('[data-inbox-summary]').textContent=rows.length+' comprobantes SQL (máximo 500)';
@@ -1994,7 +1996,11 @@ else:
                  ('revise primero Enviados en Gmail','revise primero Enviados en su correo'),
                  ('Aceptado por Gmail no confirma lectura','Aceptado por el correo no confirma lectura'),
                  ("sent:'Aceptado por Gmail'","sent:'Aceptado por el correo'"),
-                 ('Enviar por Gmail al procesar','Enviar por correo al procesar')]:
+                 ('Enviar por Gmail al procesar','Enviar por correo al procesar'),
+                 # One tidy line: the check beside its words, "Cuenta" beside its list, all centered with the buttons.
+                 ('<div class="actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><label><input type="checkbox" data-mail-enabled> Habilitar envío</label><label>Cuenta<select data-mail-account></select></label>',
+                  '<style>.document-mail-settings .mail-settings-row{display:flex;gap:8px 14px;flex-wrap:wrap;align-items:center}.document-mail-settings .mail-settings-row>label{display:inline-flex!important;flex-direction:row!important;align-items:center;gap:6px;margin:0!important;white-space:nowrap}.document-mail-settings .mail-settings-row>label>input[type=checkbox]{margin:0;width:auto}.document-mail-settings .mail-settings-row>label>select{width:auto;min-width:240px}</style>'
+                  '<div class="actions mail-settings-row"><label><input type="checkbox" data-mail-enabled>Habilitar envío</label><label>Cuenta<select data-mail-account></select></label>')]:
   assert old in s,old
   s=s.replace(old,new)
  out=root/'src/POS365.Local/wwwroot/pos-original.html';out.write_text(s,encoding='utf-8')

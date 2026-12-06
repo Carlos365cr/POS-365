@@ -132,7 +132,7 @@ internal static class MailSyncApi
                     try
                     {
                         foreach(var bytes in PurchaseInboxApi.XmlParts(message))
-                            if(await PurchaseInboxApi.Store(cs,bytes,receiver,ct) is "inserted" or "response")inserted++;
+                            if(await PurchaseInboxApi.Store(cs,bytes,receiver,email,ct) is "inserted" or "response")inserted++;
                     }
                     catch(Exception ex) when(ex is FormatException or XmlException or InvalidDataException or OverflowException)
                     {throw new SyncNotice("Pendiente de revisar, "+where+uid.Id+": "+(ex is FormatException?ex.Message:"XML o ZIP dañado."));}

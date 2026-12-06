@@ -78,7 +78,8 @@ public static class PurchaseInboxApi
     }
     static string Required(string s,int max) =>
         s.Length>0 && s.Length<=max ? s : throw new FormatException("Campo XML requerido o demasiado largo.");
-    internal static async Task<string> Store(string cs,byte[] bytes,string receiver,CancellationToken ct)
+    // source: the mail account the XML came from (empty for a file loaded by hand).
+    internal static async Task<string> Store(string cs,byte[] bytes,string receiver,string source,CancellationToken ct)
     {
         if(bytes.Length>5_000_000) throw new FormatException("XML demasiado grande.");
         using var stream=new MemoryStream(bytes);
@@ -109,9 +110,13 @@ public static class PurchaseInboxApi
         var hash=SHA256.HashData(bytes);
         await using var db=new SqlConnection(cs); await db.OpenAsync(ct);
         await using var cmd=new SqlCommand("""
-          INSERT dbo.POS365_PurchaseInbox(DocumentKey,DocumentType,SupplierId,SupplierName,ReceiverId,ReceiverName,IssuedAt,Currency,Total,XmlContent,ContentHash)
-          SELECT @key,@type,@supplier,@name,@receiver,@receiverName,@date,@currency,@total,@xml,@hash
+          INSERT dbo.POS365_PurchaseInbox(DocumentKey,DocumentType,SupplierId,SupplierName,ReceiverId,ReceiverName,IssuedAt,Currency,Total,XmlContent,ContentHash,SourceEmail)
+          SELECT @key,@type,@supplier,@name,@receiver,@receiverName,@date,@currency,@total,@xml,@hash,NULLIF(@source,N'')
           WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_PurchaseInbox WITH(UPDLOCK,HOLDLOCK) WHERE DocumentKey=@key);
+          DECLARE @inserted int=@@ROWCOUNT;
+          -- An XML saved before schema 50 learns its mail account when it is loaded again from that mail.
+          IF @inserted=0 AND @source<>N'' UPDATE dbo.POS365_PurchaseInbox SET SourceEmail=@source WHERE DocumentKey=@key AND SourceEmail IS NULL;
+          SELECT @inserted;
           """,db);
         cmd.Parameters.Add("@key",SqlDbType.Char,50).Value=key;
         cmd.Parameters.Add("@type",SqlDbType.NVarChar,40).Value=type;
@@ -124,7 +129,8 @@ public static class PurchaseInboxApi
         var p=cmd.Parameters.Add("@total",SqlDbType.Decimal);p.Precision=19;p.Scale=5;p.Value=total;
         cmd.Parameters.Add("@xml",SqlDbType.NVarChar,-1).Value=xml;
         cmd.Parameters.Add("@hash",SqlDbType.Binary,32).Value=hash;
-        return await cmd.ExecuteNonQueryAsync(ct)==1?"inserted":"duplicate";
+        cmd.Parameters.Add("@source",SqlDbType.NVarChar,254).Value=source.Trim().ToLowerInvariant() is {Length:<=254} s?s:"";
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct))==1?"inserted":"duplicate";
     }
     // MensajeHacienda: the answer of Hacienda to an invoice (by its key). A newer answer replaces the older one.
     static async Task<string> StoreResponse(string cs,XElement root,byte[] bytes,string receiver,CancellationToken ct)
@@ -329,20 +335,20 @@ public static class PurchaseInboxApi
         group.MapGet("/",async(CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
             await using var cmd=new SqlCommand("""
-                SELECT TOP(500) i.DocumentKey,i.DocumentType,i.SupplierId,i.SupplierName,i.IssuedAt,i.Currency,i.Total,i.Status,i.ReceiverId,ISNULL(i.ReceiverName,N''),r.Status,r.Detail,i.XmlContent
+                SELECT TOP(500) i.DocumentKey,i.DocumentType,i.SupplierId,i.SupplierName,i.IssuedAt,i.Currency,i.Total,i.Status,i.ReceiverId,ISNULL(i.ReceiverName,N''),r.Status,r.Detail,i.XmlContent,ISNULL(i.SourceEmail,N'')
                 FROM dbo.POS365_PurchaseInbox i LEFT JOIN dbo.POS365_PurchaseInboxResponse r ON r.DocumentKey=i.DocumentKey
                 ORDER BY i.ReceivedAt DESC
                 """,db);
-            var list=new List<(string Key,string Type,string SupplierId,string Supplier,DateTimeOffset Date,string Currency,decimal Total,string Status,string ReceiverId,string ReceiverName,string? Hacienda,string? Detail,InboxAmounts? Amounts)>();
+            var list=new List<(string Key,string Type,string SupplierId,string Supplier,DateTimeOffset Date,string Currency,decimal Total,string Status,string ReceiverId,string ReceiverName,string? Hacienda,string? Detail,InboxAmounts? Amounts,string Source)>();
             await using(var rd=await cmd.ExecuteReaderAsync(ct))
                 while(await rd.ReadAsync(ct))
                     list.Add((rd.GetString(0),rd.GetString(1),rd.GetString(2),rd.GetString(3),rd.GetDateTimeOffset(4),rd.GetString(5),rd.GetDecimal(6),rd.GetString(7),rd.GetString(8),rd.GetString(9),
-                        rd.IsDBNull(10)?null:rd.GetString(10),rd.IsDBNull(11)?null:rd.GetString(11),Amounts(rd.GetString(12),rd.GetDecimal(6))));
+                        rd.IsDBNull(10)?null:rd.GetString(10),rd.IsDBNull(11)?null:rd.GetString(11),Amounts(rd.GetString(12),rd.GetDecimal(6)),rd.GetString(13)));
             var kinds=await SupplierKinds(db,list.Select(x=>x.SupplierId),ct);
             return Results.Ok(list.Select(x=>new {key=x.Key,type=x.Type,supplierId=x.SupplierId,supplier=x.Supplier,date=x.Date,currency=x.Currency,total=x.Total,status=x.Status,
                 receiverId=x.ReceiverId,receiverName=x.ReceiverName,hacienda=x.Hacienda??"Pendiente",haciendaDetail=x.Detail??"",
                 supplierKind=kinds.TryGetValue(Digits(x.SupplierId),out var kind)?kind:"No asignado",
-                gross=x.Amounts?.Gross,discount=x.Amounts?.Discount,net=x.Amounts?.Net,vat=x.Amounts?.Vat,other=x.Amounts?.Other}).ToArray());
+                gross=x.Amounts?.Gross,discount=x.Amounts?.Discount,net=x.Amounts?.Net,vat=x.Amounts?.Vat,other=x.Amounts?.Other,sourceEmail=x.Source}).ToArray());
         });
         group.MapGet("/{key}/xml",async(string key,CancellationToken ct)=>{
             if(!Regex.IsMatch(key,@"^[0-9]{50}$"))return Results.BadRequest(new{error="Clave invalida."});
@@ -477,7 +483,7 @@ public static class PurchaseInboxApi
                         var message=await folder.GetMessageAsync(uid,ct);
                         foreach(var bytes in XmlParts(message))
                         {
-                            try{switch(await Store(cs,bytes,receiver!,ct)){case "inserted":inserted++;break;case "duplicate":duplicate++;break;case "response":responses++;break;default:ignored++;break;}}
+                            try{switch(await Store(cs,bytes,receiver!,box?.Email??user??"",ct)){case "inserted":inserted++;break;case "duplicate":duplicate++;break;case "response":responses++;break;default:ignored++;break;}}
                             catch(Exception ex) when(ex is FormatException or XmlException or InvalidDataException or OverflowException){errors++;}
                         }
                     }
