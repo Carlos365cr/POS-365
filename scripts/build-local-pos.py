@@ -2065,6 +2065,11 @@ replace("function margin(product,cost){const stored=product.details?.prices?.fin
 # Dashboard POS · Resumen tab (scripts/native-dashboard-summary.js): sales, purchases and inventory at a glance.
 replace("function installInventoryDashboard(){",(root/'scripts/native-dashboard-summary.js').read_text(encoding='utf-8')+"\nfunction installInventoryDashboard(){")
 replace(" installWeeklySales(main,tabs);\n"," installWeeklySales(main,tabs);\n installDashboardSummary(main,tabs,panel);\n")
+# Compras on a phone (scripts/native-purchases-phone.css): the screen scrolls and the fields, choices, lines
+# and totals fit a narrow screen.
+_head=s.index('</head>')
+# The screen adds its own styles to <head> while it starts, so once loaded this one moves to <body> to stay last.
+s=s[:_head]+'<style id="pos365-phone-purchases">'+(root/'scripts/native-purchases-phone.css').read_text(encoding='utf-8')+'</style><script>addEventListener("DOMContentLoaded",()=>document.body.append(document.getElementById("pos365-phone-purchases")));</script>'+s[_head:]
 sales_anchor="parent.postMessage({type:'pos365-sales-analysis'},'*',[channel.port2]);"
 if s.count(sales_anchor)!=3: raise RuntimeError('Original POS changed; review sales analysis anchors')
 s=s.replace(sales_anchor,"sqlSalesAnalysis(channel.port2);")
