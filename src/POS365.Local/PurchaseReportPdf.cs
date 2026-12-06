@@ -148,11 +148,12 @@ internal static partial class WhatsappApi
             Text("N.º "+number,Right-12,y+31,11,true,true,"1 1 1");
             Text("Estado: "+state,Right-12,y+45,8,false,true,"0.88 0.95 0.91");
             y+=68;
-            // Supplier, invoice and conditions.
+            // Supplier, invoice and conditions. Orden de compra shows only when the purchase came from one
+            // (Modificación keeps it), under the supplier.
             var boxes=new (string Title,double Width,(string Label,string Value)[] Rows)[]{
-                ("PROVEEDOR",272,[("Nombre",JsText(supplier["name"])),("Cédula",JsText(supplier["cedula"]))]),
+                ("PROVEEDOR",272,[("Nombre",JsText(supplier["name"])),("Cédula",JsText(supplier["cedula"])),("Orden de compra",JsText(d["orderSequence"]))]),
                 ("FACTURA",224,[("Número",JsText(d["invoice"])),("Fecha de factura",Day(JsText(d["invoiceDate"]))),("Fecha de registro",Day(JsText(First(d["systemDate"],d["date"]))))]),
-                ("CONDICIONES",224,[("Condición",JsText(d["credit"])),("Bodega",warehouse),("Moneda",currency=="USD"?"Dólares (USD)":"Colones (CRC)"),("Orden de compra",JsText(d["orderSequence"]))])};
+                ("CONDICIONES",224,[("Condición",JsText(d["credit"])),("Bodega",warehouse),("Moneda",currency=="USD"?"Dólares (USD)":"Colones (CRC)")])};
             var x=M;double tallest=0;
             foreach(var b in boxes)
             {
@@ -245,14 +246,14 @@ internal static partial class WhatsappApi
         Box(M,y,lw,16,Soft);
         Text("DETALLES",M+8,y+4.5,7.5,true,false,Green);
         Text(items.Count+(items.Count==1?" línea":" líneas"),M+lw-8,y+4.5,7.5,true,true,Muted);
-        var fields=new[]{("Vía",Header("compraVia")),("Pedido",Header("compraPedido")),("FOB",Header("compraFOB"))};
+        var fields=new[]{("Vía",Header("compraVia")),("Marchamo",Header("compraPedido")),("FOB",Header("compraFOB"))};
         var colW=lw/3;
         for(var f=0;f<fields.Length;f++)
         {
             var fx=M+8+f*colW;
             Text(fields[f].Item1,fx,y+23,8,false,false,Muted);
             var value=fields[f].Item2;
-            Text(value.Length>0?Fit(value,8.5,colW-58,false):"-",fx+40,y+22.5,8.5,false,false,value.Length>0?Ink:Muted);
+            Text(value.Length>0?Fit(value,8.5,colW-66,false):"-",fx+50,y+22.5,8.5,false,false,value.Length>0?Ink:Muted);
         }
         Rule(y+38,M+8,M+lw-8);
         Text("Comentario",M+8,y+44,8,false,false,Muted);

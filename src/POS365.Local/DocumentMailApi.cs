@@ -230,7 +230,8 @@ internal static partial class DocumentMailApi
                 try{box=await MailLogin.Read(db,protector,account.Id,ct)??throw new MailFailure("La cuenta de envío ya no existe. Revise Cargas XML.",false);}
                 catch(CryptographicException){throw new MailFailure("No se pudo descifrar la cuenta de envío. Quítela y guárdela de nuevo en Cargas XML.",false);}
                 var text="Adjuntamos "+doc.Title.ToLowerInvariant()+" "+doc.Number+".\n\n"+string.Join("\n",doc.Lines.Where(l=>l.Length>0).Take(12));
-                await Send(db,protector,box,key,to,doc.Title+" "+doc.Number,text,doc.Filename,pdf,ct);
+                var subject=kind=="purchase"?WhatsappApi.PurchaseSubject(payload["document"] as JsonObject??new JsonObject(),doc.Number):doc.Title+" "+doc.Number;
+                await Send(db,protector,box,key,to,subject,text,doc.Filename,pdf,ct);
                 finalState="sent";message="Documento guardado. "+MailLogin.Name(box.Provider)+" aceptó el correo para su entrega.";
             }
             catch(MailFailure ex)

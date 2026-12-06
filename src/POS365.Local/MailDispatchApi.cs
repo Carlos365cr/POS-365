@@ -111,14 +111,16 @@ internal static partial class MailDispatchApi
         switch(kind)
         {
             case "purchase":
-                title=Str(d["documentKind"])=="return"?"Devolución de compra":"Compra procesada";
-                Add("Factura ",Str(d["invoice"]));
-                if(Guid.TryParse(documentId,out var purchase))
+            {
+                // Same subject as a purchase sent by hand: Compra C-00002 / Factura … / Proveedor.
+                var number=doc.Number;
+                if(number.Trim().Length==0&&Guid.TryParse(documentId,out var purchase))
                 {
-                    await using var seq=Cmd(db,null,"SELECT [Sequence] FROM dbo.POS365_PurchaseRecord WHERE PurchaseId=@id",("@id",purchase));
-                    if(await seq.ExecuteScalarAsync(ct) is string s)Add("",s);
+                    await using var seq=Cmd(db,null,"SELECT [Sequence] FROM dbo.POS365_PurchaseRecord WHERE PurchaseId=@id UNION ALL SELECT [Sequence] FROM dbo.POS365_PurchaseReturn WHERE ReturnId=@id",("@id",purchase));
+                    if(await seq.ExecuteScalarAsync(ct) is string s)number=s;
                 }
-                break;
+                return WhatsappApi.PurchaseSubject(d,number);
+            }
             case "cash-out":title="Recibo de Control de salidas";Add("Salida ",Str(d["sequence"]));Add("Ref. ",Str(d["reference"]));break;
             case "cxc-receipt":title="Recibo CXC";Add("Recibo ",doc.Number);Add("Ref. ",Str(d["reference"]));break;
             case "cxp-payment":title="Pago CXP";Add("Ref. ",Str(d["document"]));Add("Salida ",Str(d["cashOutNumber"]));break;

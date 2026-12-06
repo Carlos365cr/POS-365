@@ -2294,6 +2294,37 @@ document.addEventListener('DOMContentLoaded',()=>{
  if(purchaseBtn){purchaseBtn.disabled=true;fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(u=>{purchaseBtn.disabled=!u?.admin;}).catch(()=>{purchaseBtn.disabled=true;});}
 });
 </script>'''+s[body_end:]
+# Compras · Total XML and Diferencial beside Total factura, read only: the invoice total exactly as it came in
+# the XML and Total XML − Total factura. Shown only when the purchase was loaded from an XML.
+replace('<label>Total factura<input name="compraTotalFactura" readonly value="0.00"></label></div>',
+ '<label>Total factura<input name="compraTotalFactura" readonly value="0.00"></label><label data-xml-total style="display:none">Total XML<input name="compraTotalXml" readonly tabindex="-1" value=""></label><label data-xml-total style="display:none">Diferencial<input name="compraDiferencial" readonly tabindex="-1" value=""></label></div>')
+replace('function updatePurchaseChargeTotal(){',r"""function paintPurchaseXmlTotal(root,totals){
+ const xmlField=root?.querySelector('[name=compraTotalXml]'),diffField=root?.querySelector('[name=compraDiferencial]');if(!xmlField||!diffField)return;
+ const raw=totals?.total,xmlTotal=Number(raw),show=raw!=null&&String(raw).trim()!==''&&Number.isFinite(xmlTotal);
+ for(const label of root.querySelectorAll('[data-xml-total]'))label.style.display=show?'':'none';
+ if(!show){xmlField.value='';diffField.value='';diffField.style.color='';return;}
+ const invoiceCents=Math.round(Number(root.querySelector('[name=compraTotalFactura]').value||0)*100),xmlCents=Math.round(xmlTotal*100),diff=xmlCents-invoiceCents;
+ xmlField.value=(xmlCents/100).toFixed(2);diffField.value=(diff/100).toFixed(2);diffField.style.color=diff<0?'#c62828':diff>0?'#194632':'';
+}
+// The XML on screen, or the stored one while modifying a purchase (Modificación does not reload the XML).
+function refreshPurchaseXmlTotal(){if(purchasesMain)paintPurchaseXmlTotal(purchasesMain,currentPurchaseXml?currentPurchaseXml.totals:purchaseModification?.record?.xmlDocument?.totals);}
+// Every recalculation of the totals also refreshes Total XML and Diferencial.
+function updatePurchaseChargeTotal(){updatePurchaseChargeTotalBase();refreshPurchaseXmlTotal();}
+function updatePurchaseChargeTotalBase(){""")
+# Consulta shows the stored purchase in its own copy of the screen.
+replace("compraTotalFactura:Number(record.totalCents||0)/100,compraCargos:Number(record.otherChargesCents||0)/100})){put(name,value);}",
+ "compraTotalFactura:Number(record.totalCents||0)/100,compraCargos:Number(record.otherChargesCents||0)/100})){put(name,value);}paintPurchaseXmlTotal(view,record.xmlDocument?.totals);")
+replace('refreshXmlImportStatus=()=>{billing.disabled=','refreshXmlImportStatus=()=>{refreshPurchaseXmlTotal();billing.disabled=')
+# Compras · the Pedido field is shown as Marchamo (the saved field keeps its name compraPedido). On wide
+# screens Vía and Marchamo share their four columns 42/58, so the longer word keeps a usable box.
+replace('<label>Pedido<input name="compraPedido">','<label>Marchamo<input name="compraPedido">')
+replace("['Pedido','compraPedido']","['Marchamo','compraPedido']")
+# The note "Al procesar se actualiza la existencia…" moves to the bottom row, between the operation choices
+# and the buttons, so F6 · Historial de movimientos sits right after F5.
+replace('<small>Al procesar se actualiza la existencia de la bodega seleccionada.</small></div>',
+ '</div><style>@media(min-width:1400px){#articulos-cedi .purchase-view>fieldset .purchase-fields>label:has([name=compraVia]){grid-column:13/17!important;width:calc(42% - 3px);justify-self:start}#articulos-cedi .purchase-view>fieldset .purchase-fields>label:has([name=compraPedido]){grid-column:13/17!important;width:calc(58% - 3px);justify-self:end}}#articulos-cedi .purchase-footer>small{font-size:11px;flex:1;text-align:center;min-width:200px}</style>')
+replace('Exclusión</label></div><div class="actions"><button type="button" class="primary" data-purchase-process>',
+ 'Exclusión</label></div><small>Al procesar se actualiza la existencia de la bodega seleccionada.</small><div class="actions"><button type="button" class="primary" data-purchase-process>')
 # Compras · Plantilla: the Excel the Plantilla button downloads (A Código as text, B Cantidad, C Costo S/IVA,
 # D Costo C/IVA, E Descuento %, F Precio 1, and a short guide in H). Fixed dates, so the file only changes with its content.
 def write_purchase_excel_template(path):
