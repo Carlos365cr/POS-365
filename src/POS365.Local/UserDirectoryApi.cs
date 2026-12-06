@@ -52,8 +52,16 @@ internal static class UserDirectoryApi
         return new JsonObject{["users"]=users,["profiles"]=profiles};
     }
 
-    internal static async Task Save(SqlConnection db,SqlTransaction tx,JsonObject body,Guid actor,string actorName,CancellationToken ct)
+    internal static async Task Save(SqlConnection db,SqlTransaction tx,JsonObject body,Guid actor,string actorName,CancellationToken ct,string? ip=null)
     {
+        // Each user or profile that really changed leaves its row in the log, with what it was before and after.
+        async Task Log(string action,string? document,string? before,string? after)
+        {
+            if(before==after)return;
+            await AuditLog.Write(db,tx,new(){Module=AuditLog.UsersModule,Action=action,Username=actorName,UserId=actor==Guid.Empty?null:actor,Ip=ip,Document=document,Before=before,After=after},ct);
+        }
+        static bool SamePermissions(string? before,string? after)=>JsonNode.DeepEquals(before is null?null:JsonNode.Parse(before)?["permisos"],after is null?null:JsonNode.Parse(after)?["permisos"]);
+        static string? Without(string? json,string key){if(json is null)return null;var o=JsonNode.Parse(json)!.AsObject();o.Remove(key);return o.ToJsonString();}
         var profiles=body["profiles"] as JsonArray??[];var users=body["users"] as JsonArray??[];
         if(profiles.Count+users.Count==0)throw new Rejected("No hay cambios para guardar.");
         if(profiles.Count>200||users.Count>500)throw new Rejected("Demasiados cambios a la vez.");
@@ -76,11 +84,15 @@ internal static class UserDirectoryApi
                     if(Convert.ToInt32(await c.ExecuteScalarAsync(ct))>0)throw new Rejected("Perfil en uso");
             var permissions=p["approvedPermissions"] is JsonObject a?a.ToJsonString():null;
             if(permissions?.Length>200000)throw new Rejected("Los permisos del perfil superan el tamaño permitido.");
+            var beforeProfile=exists?await AuditLog.ProfileSnapshot(db,tx,id,ct):null;
             var sql=exists
                 ?"UPDATE dbo.POS365_Profile SET Name=@n,IsDeleted=@d,PermissionsJson=@j,UpdatedUtc=SYSUTCDATETIME(),UpdatedBy=@u WHERE ProfileId=@id"
                 :"INSERT dbo.POS365_Profile(ProfileId,Number,Name,IsDeleted,PermissionsJson,UpdatedBy) SELECT @id,ISNULL(MAX(Number),0)+1,@n,@d,@j,@u FROM dbo.POS365_Profile";
             await using var save=Cmd(db,tx,sql,("@id",SqlDbType.UniqueIdentifier,id),("@n",SqlDbType.NVarChar,name),("@d",SqlDbType.Bit,deleted),("@j",SqlDbType.NVarChar,permissions),("@u",SqlDbType.NVarChar,actorName));
             await save.ExecuteNonQueryAsync(ct);
+            var afterProfile=await AuditLog.ProfileSnapshot(db,tx,id,ct);
+            await Log(!exists?"Perfil creado":deleted?"Perfil eliminado":Without(beforeProfile,"permisos")==Without(afterProfile,"permisos")?"Permisos del perfil cambiados":"Perfil modificado",
+                "Perfil "+name,beforeProfile,afterProfile);
         }
         foreach(var node in users)
         {
@@ -99,11 +111,15 @@ internal static class UserDirectoryApi
                     if(Convert.ToInt32(await c.ExecuteScalarAsync(ct))==0)throw new Rejected("Debe permanecer al menos un administrador activo.");
             // Bloquear and Eliminar change only the state (as in 1.97), also for users created before schema 39
             // that still have no e-mail or profile.
+            var beforeUser=exists?await AuditLog.UserSnapshot(db,tx,id,ct):null;
+            var who=(first+" "+last).Trim() is {Length:>0} full?full:oldLogin;
             if(exists&&(deleted||(suspended&&wasActive)))
             {
                 await using var state=Cmd(db,tx,"UPDATE dbo.POS365_User SET IsActive=0,IsDeleted=@d,SessionVersion=SessionVersion+1,UpdatedUtc=SYSUTCDATETIME() WHERE UserId=@id",
                     ("@id",SqlDbType.UniqueIdentifier,id),("@d",SqlDbType.Bit,deleted));
-                await state.ExecuteNonQueryAsync(ct);PosAuth.Forget(id);continue;
+                await state.ExecuteNonQueryAsync(ct);
+                await Log(deleted?"Usuario eliminado":"Usuario bloqueado",who,beforeUser,await AuditLog.UserSnapshot(db,tx,id,ct));
+                PosAuth.Forget(id);continue;
             }
             if(first.Length is <1 or >100||last.Length is <1 or >100||email.Length>254||!Mail.IsMatch(email))
                 throw new Rejected("Complete nombre, apellido, perfil y un correo válido para guardar el usuario.");
@@ -138,6 +154,9 @@ internal static class UserDirectoryApi
                 ("@e",SqlDbType.NVarChar,email),("@ph",SqlDbType.NVarChar,phone.Length==0?null:phone),("@p",SqlDbType.UniqueIdentifier,profile),("@lg",SqlDbType.NVarChar,login.Length==0?null:login),
                 ("@d",SqlDbType.Bit,deleted),("@s",SqlDbType.Bit,suspended),("@j",SqlDbType.NVarChar,permissions));
             await save.ExecuteNonQueryAsync(ct);
+            var afterUser=await AuditLog.UserSnapshot(db,tx,id,ct);
+            await Log(!exists?"Usuario creado":Without(beforeUser,"permisos")==Without(afterUser,"permisos")&&!SamePermissions(beforeUser,afterUser)?"Permisos del usuario cambiados":"Usuario modificado",
+                who,beforeUser,afterUser);
             if(login!=oldLogin)PosAuth.Forget(id);
         }
     }
@@ -149,12 +168,12 @@ internal static class UserDirectoryApi
             try{await using var db=new SqlConnection(cs);await db.OpenAsync(ct);return Results.Text((await Read(db,null,ct)).ToJsonString(),"application/json");}
             catch(SqlException ex){app.Logger.LogWarning("UserDirectory GET SQL {Number}",ex.Number);return Results.Json(new {error="No se pudieron consultar los usuarios. Inicialice el esquema 39."},statusCode:503);}
         });
-        group.MapPost("",async Task<IResult> (JsonObject body,ClaimsPrincipal user,CancellationToken ct)=>{
+        group.MapPost("",async Task<IResult> (JsonObject body,ClaimsPrincipal user,HttpContext context,CancellationToken ct)=>{
             var actor=Guid.TryParse(user.FindFirstValue(ClaimTypes.NameIdentifier),out var g)?g:Guid.Empty;
             try{
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
                 await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
-                await Save(db,tx,body,actor,user.Identity?.Name??"",ct);
+                await Save(db,tx,body,actor,user.Identity?.Name??"",ct,AuditLog.Ip(context));
                 var result=await Read(db,tx,ct);
                 await tx.CommitAsync(ct);
                 return Results.Text(result.ToJsonString(),"application/json");

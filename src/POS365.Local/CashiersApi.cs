@@ -90,11 +90,28 @@ internal static partial class CashiersApi
             try{await using var db=new SqlConnection(cs);await db.OpenAsync(ct);return Results.Text((await List(db,null,ct)).ToJsonString(),"application/json");}
             catch(SqlException ex){app.Logger.LogWarning("Cashiers GET SQL {Number}",ex.Number);return Results.Json(new {error="No se pudieron cargar los cajeros. Inicialice el esquema 40."},statusCode:503);}
         });
-        group.MapPost("",async Task<IResult> (JsonObject body,CancellationToken ct)=>{
+        group.MapPost("",async Task<IResult> (JsonObject body,HttpContext context,CancellationToken ct)=>{
             try{
                 await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
                 await using var tx=(SqlTransaction)await db.BeginTransactionAsync(IsolationLevel.Serializable,ct);
+                // The log keeps each box added and each change of name, Activa or clave (never the clave itself).
+                var box=body["box"] is JsonValue bv&&bv.TryGetValue<string>(out var bs)?bs:"";
+                Guid? boxUser=null;
+                if(Box().IsMatch(box))
+                    await using(var c=Cmd(db,tx,"SELECT UserId FROM dbo.POS365_User WHERE CashierBox=@b",("@b",SqlDbType.Char,box)))boxUser=await c.ExecuteScalarAsync(ct) as Guid?;
+                var before=boxUser is Guid b0?await AuditLog.UserSnapshot(db,tx,b0,ct):null;
                 var result=await Change(db,tx,body,ct);
+                if(result["box"] is JsonValue rb&&rb.TryGetValue<string>(out var done))
+                {
+                    if(boxUser is Guid b1)
+                    {
+                        var after=await AuditLog.UserSnapshot(db,tx,b1,ct);
+                        var newClave=body["password"] is JsonValue pv&&pv.TryGetValue<string>(out var pw)&&pw.Length>0;
+                        if(before!=after||newClave)
+                            await AuditLog.Write(db,tx,AuditLog.By(context,AuditLog.UsersModule,"Caja modificada",document:"CAJA"+done,detail:newClave?"Clave nueva; cierra las sesiones de la caja.":null,before:before,after:after),ct);
+                    }
+                    else await AuditLog.Write(db,tx,AuditLog.By(context,AuditLog.UsersModule,"Caja agregada",document:"CAJA"+done),ct);
+                }
                 await tx.CommitAsync(ct);
                 return Results.Text(result.ToJsonString(),"application/json");
             }

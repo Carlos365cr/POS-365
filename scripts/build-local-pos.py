@@ -2085,6 +2085,14 @@ replace("'Sin descontar existencias. Recepciones de Compras como referencia; no 
 _head=s.index('</head>')
 # The screen adds its own styles to <head> while it starts, so once loaded this one moves to <body> to stay last.
 s=s[:_head]+'<style id="pos365-phone-purchases">'+(root/'scripts/native-purchases-phone.css').read_text(encoding='utf-8')+'</style><script>addEventListener("DOMContentLoaded",()=>document.body.append(document.getElementById("pos365-phone-purchases")));</script>'+s[_head:]
+# Usuarios y permisos · Bitácora (schema 55, scripts/native-audit-log.js): a fourth tab with the audit log of
+# /api/audit (entering, wrong claves, locks, changes of users, profiles, permissions and boxes), filters and Excel.
+_head=s.index('</head>')
+s=s[:_head]+'<script>'+(root/'scripts/native-audit-log.js').read_text(encoding='utf-8').rstrip()+'</script>'+s[_head:]
+replace("installEmptyModule('Usuarios y permisos','users-permissions-view',['Usuarios','Permisos','Cajeros'])","installEmptyModule('Usuarios y permisos','users-permissions-view',['Usuarios','Permisos','Cajeros','Bitácora'])")
+replace("if(className==='users-permissions-view')installUserDirectory(entries[0].panel);","if(className==='users-permissions-view'){installUserDirectory(entries[0].panel);window.sqlAuditLogInstall?.(entries[3].panel);}")
+replace("async function buildCediWorkbook(sheets,options={}){","window.buildCediWorkbook=buildCediWorkbook;async function buildCediWorkbook(sheets,options={}){")
+replace("const select=index=>{if(index===2&&refreshCashiers)refreshCashiers();","const select=index=>{if(index===3&&className==='users-permissions-view')window.sqlAuditLogRefresh?.();if(index===2&&refreshCashiers)refreshCashiers();")
 # Facturación interna on a phone or handheld (scripts/native-internal-phone.css/.js): fields to bill first, each
 # line as a card, a bar with Total, Buscar artículo and Cobrar; the style also moves to <body> to stay last.
 s=s[:_head]+'<style id="pos365-phone-internal">'+(root/'scripts/native-internal-phone.css').read_text(encoding='utf-8')+'</style><script>addEventListener("DOMContentLoaded",()=>document.body.append(document.getElementById("pos365-phone-internal")));</script><script>'+(root/'scripts/native-internal-phone.js').read_text(encoding='utf-8').rstrip()+'</script>'+s[_head:]

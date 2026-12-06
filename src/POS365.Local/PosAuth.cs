@@ -200,14 +200,23 @@ public static class PosAuth
             Guid userId; string display;byte[] salt,hash;bool admin,active;int fails;DateTime? locked;int sessionVersion;string? box;
             await using(var rd=await cmd.ExecuteReaderAsync())
             {
-                if(!await rd.ReadAsync()||rd.IsDBNull(2)||rd.IsDBNull(3))return Results.Unauthorized();
+                if(!await rd.ReadAsync()||rd.IsDBNull(2)||rd.IsDBNull(3))
+                {
+                    await AuditLog.TryWrite(cs,new(){Module=AuditLog.UsersModule,Action="Entrada rechazada",Result="denied",Username=name,Ip=AuditLog.Ip(ctx),Detail="Usuario inexistente o sin clave."},app.Logger);
+                    return Results.Unauthorized();
+                }
                 userId=rd.GetGuid(0);display=rd.GetString(1);salt=(byte[])rd[2];hash=(byte[])rd[3];
                 admin=rd.GetBoolean(4);active=rd.GetBoolean(5);fails=rd.GetInt32(6);
                 locked=rd.IsDBNull(7)?null:rd.GetDateTime(7);
                 sessionVersion=rd.GetInt32(8);box=rd.IsDBNull(9)?null:rd.GetString(9);
                 if(rd.GetBoolean(10))active=false;
             }
-            if(!active||locked>DateTime.UtcNow)return Results.Unauthorized();
+            if(!active||locked>DateTime.UtcNow)
+            {
+                await AuditLog.TryWrite(cs,new(){Module=AuditLog.UsersModule,Action="Entrada rechazada",Result="denied",Username=name,UserId=userId,Ip=AuditLog.Ip(ctx),
+                    Detail=!active?"Usuario inactivo, bloqueado o eliminado.":"Usuario bloqueado por claves equivocadas."},app.Logger);
+                return Results.Unauthorized();
+            }
             var accepted=CryptographicOperations.FixedTimeEquals(Hash(input.Password,salt),hash);
             if(!accepted)
             {
@@ -218,10 +227,12 @@ public static class PosAuth
                     """,db);
                 fail.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=userId;
                 await fail.ExecuteNonQueryAsync();
+                await AuditLog.TryWrite(cs,new(){Module=AuditLog.UsersModule,Action="Clave equivocada",Result="denied",Username=name,UserId=userId,Ip=AuditLog.Ip(ctx),
+                    Detail="Intento "+(fails+1)+" de 5."+(fails+1>=5?" Usuario bloqueado 15 minutos.":"")},app.Logger);
                 return Results.Unauthorized();
             }
             await using(var reset=new SqlCommand("""
-                UPDATE dbo.POS365_User SET FailedAttempts=0,LockedUntil=NULL WHERE UserId=@id
+                UPDATE dbo.POS365_User SET FailedAttempts=0,LockedUntil=NULL,LastLoginUtc=SYSUTCDATETIME() WHERE UserId=@id
                 """,db))
             { reset.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=userId;await reset.ExecuteNonQueryAsync(); }
             var claims=new List<Claim>{new(ClaimTypes.NameIdentifier,userId.ToString()),new(ClaimTypes.Name,name),
@@ -231,16 +242,18 @@ public static class PosAuth
             if(admin)claims.Add(new Claim(ClaimTypes.Role,"Admin"));
             await ctx.SignInAsync(CookieAuthenticationDefaults.AuthenticationScheme,
                 new ClaimsPrincipal(new ClaimsIdentity(claims,CookieAuthenticationDefaults.AuthenticationScheme)));
+            await AuditLog.TryWrite(cs,new(){Module=AuditLog.UsersModule,Action="Entrada",Username=name,UserId=userId,Ip=AuditLog.Ip(ctx),Detail=box is null?null:"Caja "+box+"."},app.Logger);
             return Results.Ok(new{username=name,displayName=display,admin});
         }).AllowAnonymous();
 
         app.MapPost("/api/auth/logout",async(HttpContext ctx)=>
         {
+            await AuditLog.TryWrite(cs,AuditLog.By(ctx,AuditLog.UsersModule,"Salida"),app.Logger);
             await ctx.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
             return Results.Ok(new{ok=true});
         }).RequireAuthorization();
 
-        app.MapPost("/api/auth/users",async(NewUser input)=>
+        app.MapPost("/api/auth/users",async(NewUser input,HttpContext ctx)=>
         {
             if(Regex.IsMatch(input.Username??"",@"^(?i:caja)\d{2}$"))
                 return Results.BadRequest(new{error="CAJA01 a CAJA99 están reservados para las cajas (Usuarios y permisos → Cajeros)."});
@@ -251,6 +264,7 @@ public static class PosAuth
             {
                 await using var db=await Connect(cs);
                 await InsertUser(db,null,input.Username,input.DisplayName,input.Password,input.IsAdmin);
+                await AuditLog.Write(db,null,AuditLog.By(ctx,AuditLog.UsersModule,"Usuario creado",document:input.Username!.Trim().ToLowerInvariant(),detail:input.IsAdmin?"Administrador.":null));
                 return Results.Ok(new{created=true});
             }
             catch(SqlException e) when(e.Number is 2601 or 2627)

@@ -173,6 +173,7 @@ CashOutApi.Map(app, cs.ConnectionString);
 ContactsApi.Map(app, cs.ConnectionString);
 UserDirectoryApi.Map(app, cs.ConnectionString);
 CashiersApi.Map(app, cs.ConnectionString);
+AuditLog.Map(app, cs.ConnectionString);
 InternalDocumentsApi.Map(app, cs.ConnectionString);
 CategoriesApi.Map(app, cs.ConnectionString);
 WarehousesApi.Map(app, cs.ConnectionString);
