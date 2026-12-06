@@ -287,6 +287,17 @@ internal static partial class WhatsappApi
             Text("Total XML",tx+10,ty+36,8.5,true,false,Muted);
             Text(Amount(xmlCents),Right-10,ty+36,8.5,true,true,xmlCents<0?"0.78 0.11 0.11":Ink);
         }
+        // NOTA under the totals: the words the Compras screen showed after Procesar (consecutive, stock, cash, XML codes).
+        y+=blockHeight;
+        if(PurchaseNote(d) is {Length:>0} note)
+        {
+            var noteLines=Wrap(note,8.5,Right-M-20,false,10);var noteHeight=22+noteLines.Count*11;
+            if(y+10+noteHeight>566){Finish();Begin();}else y+=10;
+            Box(M,y,Right-M,noteHeight,null,Line);Box(M,y,Right-M,16,Soft);
+            Text("NOTA",M+8,y+4.5,7.5,true,false,Green);
+            var ny=y+21;foreach(var line in noteLines){Text(line,M+8,ny,8.5);ny+=11;}
+            y+=noteHeight;
+        }
         Finish();
 
         var objects=new List<string>{"","<< /Type /Catalog /Pages 2 0 R >>","","<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>","<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding >>"};

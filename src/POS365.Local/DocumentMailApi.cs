@@ -194,6 +194,7 @@ internal static partial class DocumentMailApi
             catch(MailFailure ex){return Results.BadRequest(new{error=ex.Message});}
             if(body["version"] is JsonNode v&&v.GetValueKind()!=JsonValueKind.Null&&v.ToString()!=version)
                 return Results.Conflict(new{error="El documento se modificó. Vuelva a consultarlo antes de enviarlo."});
+            payload=await WhatsappApi.SavedPurchase(db,null,kind,payload,ct);
             var doc=WhatsappApi.Present(kind,payload);var pdf=await WhatsappApi.DocumentPdf(db,null,kind,payload,doc,ct);
             if(action=="pdf")return Results.Ok(new{filename=doc.Filename,pdf=Convert.ToBase64String(pdf)});
             if(!config.Enabled||config.Selected is null)return Results.Ok(new{state="not-configured",message="Documento guardado. Seleccione la cuenta de envío en Cargas XML → Cuentas."});
@@ -234,6 +235,7 @@ internal static partial class DocumentMailApi
                 var subject=kind=="purchase"?WhatsappApi.PurchaseSubject(payload["document"] as JsonObject??new JsonObject(),doc.Number):doc.Title+" "+doc.Number;
                 // A purchase or return also takes the files attached to it (schema 54), as many as fit in one message.
                 var (files,left)=kind=="purchase"?await PurchaseOriginalApi.MailFiles(db,id,PurchaseOriginalApi.MailRoom-pdf.Length,ct):([],[]);
+                if(kind=="purchase"&&payload["document"] is JsonObject pd&&WhatsappApi.PurchaseNote(pd) is {Length:>0} pn)text+="\n\nNOTA: "+pn;
                 text+=PurchaseOriginalApi.MailNote(files.Count,left);
                 await Send(db,protector,box,key,to,subject,text,doc.Filename,pdf,ct,files);
                 finalState="sent";message="Documento guardado. "+MailLogin.Name(box.Provider)+" aceptó el correo para su entrega.";

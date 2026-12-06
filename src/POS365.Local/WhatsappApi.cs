@@ -316,13 +316,60 @@ internal static partial class WhatsappApi
         var subject=string.Join(" · ",parts);
         return subject.Length>300?subject[..300]:subject;
     }
+    // NOTA of a purchase, the same words the Compras screen shows after Procesar: consecutive, stock, cash outflow and
+    // the XML codes saved with the articles. It goes in the report PDF and in the mail.
+    internal static string PurchaseNote(JsonObject d)
+    {
+        var number=JsText(d["sequence"]).Trim();if(number.Length==0)return "";
+        var returning=Str(d["documentKind"])=="return";var annulled=Str(First(d["status"],d["state"]))=="annulled";
+        var note=(returning?"Devolución ":"Compra ")+number+(annulled?" anulada.":JsText(d["modifiedAt"]).Length>0?" modificada.":" registrada.");
+        if(annulled)return note;
+        note+=" Existencias por bodega actualizadas en SQL.";
+        if(JsText(d["cashOutId"]).Length>0&&Str(d["credit"])=="Contado")note+=" Salida de contado registrada en Control de salidas.";
+        var links=(d["codeLinks"] as JsonArray??new JsonArray()).OfType<JsonObject>().Select(l=>JsText(l["code"])+" en "+JsText(l["article"])+" ("+JsText(l["text"])+")").ToList();
+        if(links.Count>0)note+=" Códigos del XML: "+string.Join("; ",links)+".";
+        return note;
+    }
+    // A purchase is queued while it is being saved, with what the purchase tables knew then (the invoice as its number).
+    // At send time it takes the purchase as the Compras screen saved it (C-00003, codes, cash outflow) and the name of
+    // its warehouse in Bodegas (Desamparados → Principal); what only the queued copy had (the user) stays.
+    internal static async Task<JsonObject> SavedPurchase(SqlConnection db,SqlTransaction? tx,string kind,JsonObject payload,CancellationToken ct)
+    {
+        if(kind is not ("purchase" or "purchase-return")||payload["document"] is not JsonObject queued)return payload;
+        var d=queued;
+        try
+        {
+            if(Guid.TryParse(JsText(queued["id"]),out var id))
+            {
+                await using var cmd=new SqlCommand("SELECT Payload,CreatedBy FROM dbo.POS365_PurchaseRecord WHERE PurchaseId=@id UNION ALL SELECT Payload,CreatedBy FROM dbo.POS365_PurchaseReturn WHERE ReturnId=@id",db,tx);
+                cmd.Parameters.AddWithValue("@id",id);
+                string? text=null,author=null;
+                await using(var rd=await cmd.ExecuteReaderAsync(ct))if(await rd.ReadAsync(ct)){text=rd.GetString(0);author=rd.IsDBNull(1)?null:rd.GetString(1);}
+                if(text is not null&&JsonNode.Parse(text) is JsonObject saved)
+                {
+                    if(!saved.ContainsKey("user")&&author is {Length:>0})saved["user"]=author;
+                    foreach(var (key,value) in queued)if(key!="number"&&!saved.ContainsKey(key))saved[key]=value?.DeepClone();
+                    d=saved;
+                }
+            }
+            if(JsText(d["warehouse"]) is {Length:>0} key2)
+            {
+                await using var name=new SqlCommand("SELECT TOP(1) Name FROM dbo.POS365_Warehouse WHERE [Key]=@k",db,tx);
+                name.Parameters.AddWithValue("@k",key2);
+                if(await name.ExecuteScalarAsync(ct) is string n&&n.Trim().Length>0)d["warehouseName"]=n.Trim();
+            }
+        }
+        catch(Exception ex) when(ex is SqlException or JsonException){return payload;}
+        var copy=(JsonObject)payload.DeepClone();copy["document"]=d==queued?d.DeepClone():d;
+        return copy;
+    }
     internal static string PurchaseState(JsonObject d)=>Str(First(d["status"],d["state"]))=="annulled"?"Anulado":JsText(d["modifiedAt"]).Length>0?"Modificación":"Inclusión";
     static Presentation MailPresentation(string kind,JsonObject d,JsonObject company)
     {
         var h=d["header"] as JsonObject??new JsonObject();
         var currency=Currency(First(d["currency"],h["moneda"]));string M(double c)=>Money(c,currency);
         var title=kind=="purchase"?(Str(d["documentKind"])=="return"?"Devolución de compra":"Compra"):kind=="cxc-receipt"?"Recibo de Cuentas por cobrar":kind=="internal-return"?"Devolución interna":"Factura interna";
-        var number=JsText(First(d["number"],d["sequence"],d["id"]));var lines=new List<string>();
+        var number=JsText(kind=="purchase"?First(d["sequence"],d["number"],d["id"]):First(d["number"],d["sequence"],d["id"]));var lines=new List<string>();
         void Put(string label,JsonNode? value){var t=JsText(value);if(value is not null&&t.Length>0)lines.Add(label+": "+t);}
         void PutS(string label,string value){if(value.Length>0)lines.Add(label+": "+value);}
         lines.Add(JsText(First(company["tradeName"],company["legalName"]))is {Length:>0} n?n:"POS 365");
@@ -331,7 +378,7 @@ internal static partial class WhatsappApi
         if(kind=="purchase")
         {
             var s=d["supplier"] as JsonObject??new JsonObject();
-            Put("Proveedor",s["name"]);Put("Cédula",s["cedula"]);Put("Factura",d["invoice"]);Put("Fecha de factura",d["invoiceDate"]);Put("Fecha de registro",First(d["systemDate"],d["date"]));Put("Bodega",d["warehouse"]);PutS("Moneda",currency);Put("Condición",d["credit"]);Put("Comentario",d["comment"]);lines.Add("");lines.Add("Detalle de productos");
+            Put("Proveedor",s["name"]);Put("Cédula",s["cedula"]);Put("Factura",d["invoice"]);Put("Fecha de factura",d["invoiceDate"]);Put("Fecha de registro",First(d["systemDate"],d["date"]));Put("Bodega",First(d["warehouseName"],d["warehouse"]));PutS("Moneda",currency);Put("Condición",d["credit"]);Put("Comentario",d["comment"]);lines.Add("");lines.Add("Detalle de productos");
             var i=0;
             foreach(var l in (d["lines"] as JsonArray??new JsonArray()).OfType<JsonObject>())
             {
@@ -665,7 +712,7 @@ internal static partial class WhatsappApi
                 if(action=="pdf")
                 {
                     if(kind=="test")return Error("La prueba es un mensaje de texto.",400);
-                    var docPayload=JsonNode.Parse(payloadText) as JsonObject??new JsonObject();var doc=Present(kind,docPayload);
+                    var docPayload=await SavedPurchase(db,tx,kind,JsonNode.Parse(payloadText) as JsonObject??new JsonObject(),ct);var doc=Present(kind,docPayload);
                     return await Done(new {filename=doc.Filename,pdf=Convert.ToBase64String(await DocumentPdf(db,tx,kind,docPayload,doc,ct))});
                 }
                 if(!admin)return Error("Solo un administrador puede administrar la cola.",403);
@@ -755,7 +802,7 @@ internal static partial class WhatsappApi
                     foreach(var j in rows)
                     {
                         if(j.Kind!="test"&&!TypeEnabled(setting,j.Kind))continue;
-                        var jobPayload=JsonNode.Parse(j.Payload) as JsonObject??new JsonObject();
+                        var jobPayload=await SavedPurchase(db,tx,j.Kind,JsonNode.Parse(j.Payload) as JsonObject??new JsonObject(),ct);
                         var doc=j.Kind=="test"?null:Present(j.Kind,jobPayload);
                         var pdf=doc is null?null:Convert.ToBase64String(await DocumentPdf(db,tx,j.Kind,jobPayload,doc,ct));
                         if(pdf is not null&&pdf.Length>10000000)

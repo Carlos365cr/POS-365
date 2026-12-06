@@ -315,10 +315,10 @@ internal static partial class MailDispatchApi
             }
             var to=ActiveFor(setting,TypeOf(kind)??"");
             if(to.Count==0){await Finish("cancelled","Ningún correo activo recibe este tipo de envío.");continue;}
-            string subject;WhatsappApi.Presentation doc;byte[] pdf;
+            string subject;WhatsappApi.Presentation doc;byte[] pdf;string note;
             try
             {
-                var payload=JsonNode.Parse(payloadText) as JsonObject??throw new JsonException();
+                var payload=await WhatsappApi.SavedPurchase(db,null,kind,JsonNode.Parse(payloadText) as JsonObject??throw new JsonException(),stop);
                 if(kind==DailyClosing)
                 {
                     doc=DailyClosingPresentation(payload);
@@ -331,6 +331,7 @@ internal static partial class MailDispatchApi
                     subject=await Subject(db,kind,document,payload,doc,stop);
                 }
                 pdf=await WhatsappApi.DocumentPdf(db,null,kind,payload,doc,stop);
+                note=kind=="purchase"&&payload["document"] is JsonObject pd&&WhatsappApi.PurchaseNote(pd) is {Length:>0} pn?"\n\nNOTA: "+pn:"";
             }
             catch(Exception ex) when(ex is JsonException or InvalidOperationException or FormatException or ArgumentException)
             {
@@ -339,7 +340,7 @@ internal static partial class MailDispatchApi
             }
             // A purchase or return also takes the files attached to it (schema 54); WhatsApp keeps only the PDF.
             var (files,left)=kind=="purchase"?await PurchaseOriginalApi.MailFiles(db,document,PurchaseOriginalApi.MailRoom-pdf.Length,stop):([],[]);
-            var text="Adjuntamos "+doc.Title.ToLowerInvariant()+" "+doc.Number+".\n\n"+string.Join("\n",doc.Lines.Where(l=>l.Length>0).Take(12))+PurchaseOriginalApi.MailNote(files.Count,left)+"\n\nEnviado automáticamente por POS 365 (Administración → Envío por correo).";
+            var text="Adjuntamos "+doc.Title.ToLowerInvariant()+" "+doc.Number+".\n\n"+string.Join("\n",doc.Lines.Where(l=>l.Length>0).Take(12))+note+PurchaseOriginalApi.MailNote(files.Count,left)+"\n\nEnviado automáticamente por POS 365 (Administración → Envío por correo).";
             try
             {
                 await Send(db,protector,account,to,subject,text,(doc.Filename,pdf),"pos365-mail-"+id+"-"+attempts+"@pos365.document",stop,files);
