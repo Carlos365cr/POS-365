@@ -197,5 +197,68 @@ internal static class DashboardApi
                 });
             }catch(SqlException ex){app.Logger.LogWarning("Dashboard summary SQL {Number}",ex.Number);return Results.Json(new{error="No se pudo consultar el resumen en SQL Server."},statusCode:503);}
         }).RequireAuthorization();
+        // Análisis de ventas: the invoices of Facturación interna in the same shape as the POS sales (lines with
+        // their total in colones after the invoice discount, with IVA), the suppliers to name them, and the last
+        // purchases of each article for Sugerir compras.
+        app.MapGet("/api/dashboard/analysis",async (CancellationToken ct)=>{
+            try{
+                await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+                var codes=new Dictionary<Guid,(string Code,string Barcode)>();
+                await using(var cmd=new SqlCommand("SELECT DISTINCT p.ProductId,ISNULL(p.Code,N''),ISNULL(p.Barcode,N'') FROM dbo.POS365_InternalDocumentLine l JOIN dbo.POS365_Product p ON p.ProductId=l.ProductId",db){CommandTimeout=60})
+                await using(var rd=await cmd.ExecuteReaderAsync(ct))
+                    while(await rd.ReadAsync(ct))codes[rd.GetGuid(0)]=(rd.GetString(1),rd.GetString(2));
+                var lineProducts=new Dictionary<(Guid,int),Guid>();
+                await using(var cmd=new SqlCommand("SELECT l.DocumentId,l.LineNumber,l.ProductId FROM dbo.POS365_InternalDocumentLine l JOIN dbo.POS365_InternalDocument d ON d.DocumentId=l.DocumentId WHERE d.Kind='F'",db){CommandTimeout=60})
+                await using(var rd=await cmd.ExecuteReaderAsync(ct))
+                    while(await rd.ReadAsync(ct))lineProducts[(rd.GetGuid(0),rd.GetInt32(1))]=rd.GetGuid(2);
+                var internalSales=new List<object>();
+                await using(var cmd=new SqlCommand("SELECT DocumentId,Number,Payload,CreatedAt,CreatedBy,Warehouse,IsCredit,ClientName FROM dbo.POS365_InternalDocument WHERE Kind='F' AND (Status IS NULL OR Status NOT IN('annulled','void')) ORDER BY CreatedAt",db){CommandTimeout=60})
+                await using(var rd=await cmd.ExecuteReaderAsync(ct))
+                    while(await rd.ReadAsync(ct))
+                    {
+                        if(System.Text.Json.Nodes.JsonNode.Parse(rd.GetString(2)) is not System.Text.Json.Nodes.JsonObject bill||bill["lines"] is not System.Text.Json.Nodes.JsonArray lines)continue;
+                        double Num(System.Text.Json.Nodes.JsonNode? n){try{return n is null?0:n.GetValue<double>();}catch{return 0;}}
+                        string Text(System.Text.Json.Nodes.JsonNode? n){try{return n?.GetValue<string>()??"";}catch{return "";}}
+                        var header=bill["header"] as System.Text.Json.Nodes.JsonObject;
+                        var rate=Text(header?["moneda"])=="Dólar"&&Num(bill["rate"])>0?Num(bill["rate"]):1;
+                        var gross=new List<long>();
+                        foreach(var node in lines)
+                        {
+                            var l=node as System.Text.Json.Nodes.JsonObject;var cents=(long)Math.Round(Math.Abs(Num(l?["units"]))*Num(l?["price"])*100,MidpointRounding.AwayFromZero);
+                            var vatIncluded=l?["includesVAT"] is System.Text.Json.Nodes.JsonValue v&&v.GetValueKind()==JsonValueKind.True;
+                            gross.Add(vatIncluded?cents:cents+(long)Math.Round(cents*Num(l?["rate"]),MidpointRounding.AwayFromZero));
+                        }
+                        var sum=gross.Sum();var discount=Math.Abs((long)Num(bill["discount"]));var id=rd.GetGuid(0);var outLines=new List<object>();long given=0;
+                        for(var i=0;i<lines.Count;i++)
+                        {
+                            var l=lines[i] as System.Text.Json.Nodes.JsonObject;
+                            var share=i==lines.Count-1?discount-given:(sum>0?(long)Math.Round((double)discount*gross[i]/sum,MidpointRounding.AwayFromZero):0);given+=share;
+                            var (code,barcode)=lineProducts.TryGetValue((id,i+1),out var pid)&&codes.TryGetValue(pid,out var c)?c:(Text(l?["code"]),"");
+                            outLines.Add(new{code,barcode,name=Text(l?["name"]),quantity=Math.Abs(Num(l?["units"])),totalCents=(long)Math.Round((gross[i]-share)*rate,MidpointRounding.AwayFromZero)});
+                        }
+                        var created=DateTime.SpecifyKind(rd.GetDateTime(3),DateTimeKind.Utc);
+                        internalSales.Add(new{id=id.ToString(),invoiceNumber=rd.GetInt32(1).ToString("D8",CultureInfo.InvariantCulture),
+                            invoiceDate=created.AddHours(-6).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),recordedAt=created.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'",CultureInfo.InvariantCulture),
+                            status="completed",user=rd.GetString(4),userName=Text(bill["user"]) is {Length:>0} u?u:rd.GetString(4),warehouse=rd.IsDBNull(5)?"":rd.GetString(5),
+                            method=rd.GetBoolean(6)?"Crédito":"Contado",client=rd.IsDBNull(7)?"":rd.GetString(7),lines=outLines});
+                    }
+                var suppliers=new List<object>();
+                await using(var cmd=new SqlCommand("SELECT ContactId,ISNULL(Code,N''),ISNULL(Name,N'') FROM dbo.POS365_Contact WHERE IsSupplier=1",db){CommandTimeout=60})
+                await using(var rd=await cmd.ExecuteReaderAsync(ct))
+                    while(await rd.ReadAsync(ct))suppliers.Add(new{id=rd.GetString(0),code=rd.GetString(1),name=rd.GetString(2)});
+                // Per article: last purchase day, its quantity and supplier, and how many purchases and units in 180 days.
+                var purchases=new List<object?[]>();
+                await using(var cmd=new SqlCommand("""
+                    WITH l AS(SELECT pl.ProductId,CAST(DATEADD(hour,-6,p.CreatedAt) AS date) Day,pl.Quantity,p.SupplierName,ROW_NUMBER() OVER(PARTITION BY pl.ProductId ORDER BY p.CreatedAt DESC) n
+                      FROM dbo.POS365_PurchaseLine pl JOIN dbo.POS365_Purchase p ON p.PurchaseId=pl.PurchaseId WHERE p.Status<>'annulled' AND pl.Quantity>0)
+                    SELECT ProductId,MAX(CASE WHEN n=1 THEN Day END),MAX(CASE WHEN n=1 THEN Quantity END),MAX(CASE WHEN n=1 THEN SupplierName END),
+                      SUM(CASE WHEN Day>=DATEADD(day,-180,CAST(SYSUTCDATETIME() AS date)) THEN 1 ELSE 0 END),SUM(CASE WHEN Day>=DATEADD(day,-180,CAST(SYSUTCDATETIME() AS date)) THEN Quantity ELSE 0 END)
+                    FROM l GROUP BY ProductId
+                    """,db){CommandTimeout=60})
+                await using(var rd=await cmd.ExecuteReaderAsync(ct))
+                    while(await rd.ReadAsync(ct))purchases.Add([rd.GetGuid(0).ToString(),rd.GetDateTime(1).ToString("yyyy-MM-dd",CultureInfo.InvariantCulture),rd.GetDecimal(2),rd.IsDBNull(3)?"":rd.GetString(3),rd.GetInt32(4),rd.GetDecimal(5)]);
+                return Results.Json(new{internalSales,suppliers,purchases});
+            }catch(SqlException ex){app.Logger.LogWarning("Dashboard analysis SQL {Number}",ex.Number);return Results.Json(new{error="No se pudo consultar Facturación interna en SQL Server."},statusCode:503);}
+        }).RequireAuthorization();
     }
 }

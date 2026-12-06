@@ -2065,13 +2065,22 @@ replace("function margin(product,cost){const stored=product.details?.prices?.fin
 # Dashboard POS · Resumen tab (scripts/native-dashboard-summary.js): sales, purchases and inventory at a glance.
 replace("function installInventoryDashboard(){",(root/'scripts/native-dashboard-summary.js').read_text(encoding='utf-8')+"\nfunction installInventoryDashboard(){")
 replace(" installWeeklySales(main,tabs);\n"," installWeeklySales(main,tabs);\n installDashboardSummary(main,tabs,panel);\n")
+# Dashboard POS · Análisis de ventas (scripts/native-sales-analysis.js): Tipo de facturación (POS, interna o
+# ambas), filters from the whole catalog, profit and comparison, and Sugerir compras with stock, trend,
+# delivery days and safety stock. It replaces the original tab.
+_a=s.index("function installSalesAnalysis(main,tabs,inventoryPanel){");_b=s.index("\nfunction depositDistributionColumns(",_a)
+s=s[:_a]+(root/'scripts/native-sales-analysis.js').read_text(encoding='utf-8').rstrip()+s[_b:]
+replace("['Origen','Facturación POS']","['Origen',report.originLabel||'Facturación POS']")
+replace("' | Facturación POS | CRC'","' | '+(report.originLabel||'Facturación POS')+' | CRC'")
+replace("'Sin descontar existencias. Recepciones de Compras como referencia; no crea órdenes.'","(report.note||'Sin descontar existencias. Recepciones de Compras como referencia; no crea órdenes.')")
 # Compras on a phone (scripts/native-purchases-phone.css): the screen scrolls and the fields, choices, lines
 # and totals fit a narrow screen.
 _head=s.index('</head>')
 # The screen adds its own styles to <head> while it starts, so once loaded this one moves to <body> to stay last.
 s=s[:_head]+'<style id="pos365-phone-purchases">'+(root/'scripts/native-purchases-phone.css').read_text(encoding='utf-8')+'</style><script>addEventListener("DOMContentLoaded",()=>document.body.append(document.getElementById("pos365-phone-purchases")));</script>'+s[_head:]
+# Análisis de ventas has its own loader now; Distribución de flujos and Venta semanal keep this one.
 sales_anchor="parent.postMessage({type:'pos365-sales-analysis'},'*',[channel.port2]);"
-if s.count(sales_anchor)!=3: raise RuntimeError('Original POS changed; review sales analysis anchors')
+if s.count(sales_anchor)!=2: raise RuntimeError('Original POS changed; review sales analysis anchors')
 s=s.replace(sales_anchor,"sqlSalesAnalysis(channel.port2);")
 # Riesgo de hurto from SQL Server (schema 23): the list searches the SQL catalog (/api/theft-risk) and
 # the classifications and annulments are saved in POS365_TheftRisk instead of inside the trial products.
