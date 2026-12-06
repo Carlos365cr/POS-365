@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Data.SqlClient;
 using static CxcApi;
 
 // The PDF of a purchase or a purchase return (WhatsApp copy, Envío por correo and the PDF button of Compras):
@@ -9,11 +10,29 @@ using static CxcApi;
 // The other documents keep the text PDF of Pdf(lines).
 internal static partial class WhatsappApi
 {
-    internal static byte[] DocumentPdf(string kind,JsonObject payload,Presentation doc)
+    internal static byte[] DocumentPdf(string kind,JsonObject payload,Presentation doc,IReadOnlyDictionary<string,string>? warehouses=null)
     {
         if(kind is "purchase" or "purchase-return")
-            try{return PurchasePdf(payload);}catch(Exception ex) when(ex is InvalidOperationException or FormatException or JsonException or ArgumentException){}
+            try{return PurchasePdf(payload,warehouses);}catch(Exception ex) when(ex is InvalidOperationException or FormatException or JsonException or ArgumentException){}
         return Pdf(doc.Lines);
+    }
+
+    // The purchase keeps the warehouse key (Desamparados); the report shows its name in Bodegas (Principal).
+    internal static async Task<byte[]> DocumentPdf(SqlConnection db,SqlTransaction? tx,string kind,JsonObject payload,Presentation doc,CancellationToken ct)
+    {
+        Dictionary<string,string>? names=null;
+        if(kind is "purchase" or "purchase-return")
+        {
+            names=new(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                await using var cmd=new SqlCommand("SELECT [Key],Name FROM dbo.POS365_Warehouse",db,tx);
+                await using var rd=await cmd.ExecuteReaderAsync(ct);
+                while(await rd.ReadAsync(ct))if(!rd.IsDBNull(0)&&!rd.IsDBNull(1))names[rd.GetString(0)]=rd.GetString(1);
+            }
+            catch(SqlException){names=null;}
+        }
+        return DocumentPdf(kind,payload,doc,names);
     }
 
     // Helvetica widths (1/1000 em) of the characters 32 to 126.
@@ -21,7 +40,7 @@ internal static partial class WhatsappApi
         1015,667,667,722,722,667,611,778,722,278,500,667,556,833,722,778,667,778,722,667,611,722,667,944,667,667,611,278,278,278,469,556,
         333,556,556,500,556,556,278,556,556,222,222,500,222,833,556,556,556,556,333,500,278,556,500,722,500,500,500,334,260,334,584];
 
-    static byte[] PurchasePdf(JsonObject p)
+    static byte[] PurchasePdf(JsonObject p,IReadOnlyDictionary<string,string>? warehouses)
     {
         var d=p["document"] as JsonObject??new JsonObject();var company=p["companyHeader"] as JsonObject??new JsonObject();
         const double W=792,H=612,M=28,Right=W-M;
@@ -92,6 +111,10 @@ internal static partial class WhatsappApi
         var companyName=JsText(First(company["tradeName"],company["legalName"])) is {Length:>0} cn?cn:"POS 365";
         var title=returning?"DEVOLUCIÓN DE COMPRA":"COMPRA";
         var supplier=d["supplier"] as JsonObject??new JsonObject();
+        // Vía, Pedido and FOB are only in the screen fields saved with the purchase.
+        string Header(string name)=>(d["header"] as JsonArray??[]).OfType<JsonArray>().Where(h=>h.Count>1&&JsText(h[0])==name).Select(h=>JsText(h[1])).FirstOrDefault()??"";
+        var warehouseKey=JsText(d["warehouse"]);
+        var warehouse=warehouses is not null&&warehouses.TryGetValue(warehouseKey,out var wn)&&wn.Length>0?wn:warehouseKey;
         var state=JsText(First(d["state"],d["status"]));
         state=state switch{"active"=>"Procesado","annulled"=>"Anulado",""=>"Procesado",_=>state};
 
@@ -129,7 +152,7 @@ internal static partial class WhatsappApi
             var boxes=new (string Title,double Width,(string Label,string Value)[] Rows)[]{
                 ("PROVEEDOR",272,[("Nombre",JsText(supplier["name"])),("Cédula",JsText(supplier["cedula"]))]),
                 ("FACTURA",224,[("Número",JsText(d["invoice"])),("Fecha de factura",Day(JsText(d["invoiceDate"]))),("Fecha de registro",Day(JsText(First(d["systemDate"],d["date"]))))]),
-                ("CONDICIONES",224,[("Condición",JsText(d["credit"])),("Bodega",JsText(d["warehouse"])),("Moneda",currency=="USD"?"Dólares (USD)":"Colones (CRC)"),("Orden de compra",JsText(d["orderSequence"]))])};
+                ("CONDICIONES",224,[("Condición",JsText(d["credit"])),("Bodega",warehouse),("Moneda",currency=="USD"?"Dólares (USD)":"Colones (CRC)"),("Orden de compra",JsText(d["orderSequence"]))])};
             var x=M;double tallest=0;
             foreach(var b in boxes)
             {
@@ -198,23 +221,62 @@ internal static partial class WhatsappApi
         var totals=new List<(string Label,double Cents)>{("Subtotal",Num(d["subtotalCents"])),("Descuento",Num(d["discountCents"]))};
         var charges=Num(First(d["otherChargesCents"],d["chargesCents"]));
         totals.Add(("Impuesto (IVA)",Num(d["vatCents"])));
-        if(charges!=0)totals.Add(("Otros cargos",charges));
-        var totalHeight=totals.Count*15+30;
-        var comment=JsText(d["comment"]);
-        var commentLines=comment.Length>0?Wrap(comment,8,330,false,6):new List<string>();
-        if(y+12+Math.Max(totalHeight,commentLines.Count*11+24)>566){Finish();Begin();}
+        totals.Add(("Otros cargos",charges));
+        // Total XML: the invoice total exactly as it came in the XML; only for purchases loaded from an XML.
+        double? xmlTotal=d["xmlDocument"] is JsonObject xd&&xd["totals"] is JsonObject xt&&decimal.TryParse(JsText(xt["total"]),NumberStyles.Number,CultureInfo.InvariantCulture,out var xmlValue)?(double)Math.Round(xmlValue*100,0,MidpointRounding.AwayFromZero):null;
+        var totalHeight=totals.Count*15+30+(xmlTotal is null?0:20);
+        // Left box: Vía, Pedido, FOB and the comment, always shown (empty when not filled).
+        const double tw=250;var lw=Right-M-tw-12;
+        var comment=JsText(d["comment"]) is {Length:>0} cm?cm:Header("compraComentario");
+        var commentLines=comment.Length>0?Wrap(comment,8,lw-20,false,8):new List<string>();
+        var leftHeight=Math.Max(totalHeight,58+Math.Max(2,commentLines.Count)*11+8);
+        // Sum of the line totals of the fund and credit articles, usually negative (shown in red).
+        string[] specialCodes=["FMG","FMV","FMB","NC","D","UTC","TABLA","CE"];
+        var specials=specialCodes.Select(code=>(Code:code,Cents:items.Where(l=>new[]{JsText(l["code"]),JsText(l["barcode"])}.Any(c=>string.Equals(c.Trim(),code,StringComparison.OrdinalIgnoreCase))).Sum(l=>Num(l["totalCents"])))).ToList();
+        const double specialHeight=48;
+        if(y+12+Math.Max(totalHeight,leftHeight)+8+specialHeight>566){Finish();Begin();}
         y+=12;
-        const double tw=250;var tx=Right-tw;var ty=y;
+        var tx=Right-tw;var ty=y;
+        Box(M,y,lw,leftHeight,null,Line);
+        Box(M,y,lw,16,Soft);
+        Text("DETALLES",M+8,y+4.5,7.5,true,false,Green);
+        Text(items.Count+(items.Count==1?" línea":" líneas"),M+lw-8,y+4.5,7.5,true,true,Muted);
+        var fields=new[]{("Vía",Header("compraVia")),("Pedido",Header("compraPedido")),("FOB",Header("compraFOB"))};
+        var colW=lw/3;
+        for(var f=0;f<fields.Length;f++)
+        {
+            var fx=M+8+f*colW;
+            Text(fields[f].Item1,fx,y+23,8,false,false,Muted);
+            var value=fields[f].Item2;
+            Text(value.Length>0?Fit(value,8.5,colW-58,false):"-",fx+40,y+22.5,8.5,false,false,value.Length>0?Ink:Muted);
+        }
+        Rule(y+38,M+8,M+lw-8);
+        Text("Comentario",M+8,y+44,8,false,false,Muted);
+        var cy=y+57;foreach(var c in commentLines){Text(c,M+8,cy,8.5);cy+=11;}
+        var sy=y+Math.Max(totalHeight,leftHeight)+8;
+        Box(M,sy,lw,specialHeight,null,Line);
+        Box(M,sy,lw,16,Soft);
+        Text("SUMATORIA "+string.Join(" · ",specialCodes),M+8,sy+4.5,7.5,true,false,Green);
+        var sw=lw/specials.Count;
+        for(var k=0;k<specials.Count;k++)
+        {
+            var sx=M+k*sw;
+            if(k>0)ops.Append(Line).Append(" RG 0.5 w ").Append(F(sx)).Append(' ').Append(F(H-sy-20)).Append(" m ").Append(F(sx)).Append(' ').Append(F(H-sy-specialHeight+4)).Append(" l S\n");
+            // Code on top, amount below, both centered in the cell so eight fit across.
+            var label=specials[k].Code;var amount=Amount(specials[k].Cents);
+            Text(label,sx+(sw-Width(label,7.5,true))/2,sy+21,7.5,true,false,Muted);
+            var size=Width(amount,8.5,true)<=sw-6?8.5:7.5;
+            Text(amount,sx+(sw-Width(amount,size,true))/2,sy+32,size,true,false,specials[k].Cents<0?"0.78 0.11 0.11":Ink);
+        }
         Box(tx,ty,tw,totalHeight,null,Line);
         foreach(var (label,cents) in totals){Text(label,tx+10,ty+6,8.5,false,false,Muted);Text(Amount(cents),Right-10,ty+6,8.5,false,true);ty+=15;}
         Box(tx,ty+6,tw,24,Green);
         Text("TOTAL "+currency,tx+10,ty+13,10,true,false,"1 1 1");
         Text(Amount(Num(d["totalCents"])),Right-10,ty+13,11,true,true,"1 1 1");
-        Text(items.Count+(items.Count==1?" línea":" líneas"),M,y,8,true,false,Muted);
-        if(commentLines.Count>0)
+        if(xmlTotal is double xmlCents)
         {
-            Text("Comentario",M,y+16,8,true,false,Green);
-            var cy=y+28;foreach(var c in commentLines){Text(c,M,cy,8);cy+=11;}
+            Text("Total XML",tx+10,ty+36,8.5,true,false,Muted);
+            Text(Amount(xmlCents),Right-10,ty+36,8.5,true,true,xmlCents<0?"0.78 0.11 0.11":Ink);
         }
         Finish();
 

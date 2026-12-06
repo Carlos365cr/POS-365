@@ -327,7 +327,7 @@ internal static partial class MailDispatchApi
                     doc=WhatsappApi.Present(kind,payload);
                     subject=await Subject(db,kind,document,payload,doc,stop);
                 }
-                pdf=WhatsappApi.DocumentPdf(kind,payload,doc);
+                pdf=await WhatsappApi.DocumentPdf(db,null,kind,payload,doc,stop);
             }
             catch(Exception ex) when(ex is JsonException or InvalidOperationException or FormatException or ArgumentException)
             {

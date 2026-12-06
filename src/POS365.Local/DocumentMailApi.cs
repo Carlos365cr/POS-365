@@ -193,7 +193,7 @@ internal static partial class DocumentMailApi
             catch(MailFailure ex){return Results.BadRequest(new{error=ex.Message});}
             if(body["version"] is JsonNode v&&v.GetValueKind()!=JsonValueKind.Null&&v.ToString()!=version)
                 return Results.Conflict(new{error="El documento se modificó. Vuelva a consultarlo antes de enviarlo."});
-            var doc=WhatsappApi.Present(kind,payload);var pdf=WhatsappApi.DocumentPdf(kind,payload,doc);
+            var doc=WhatsappApi.Present(kind,payload);var pdf=await WhatsappApi.DocumentPdf(db,null,kind,payload,doc,ct);
             if(action=="pdf")return Results.Ok(new{filename=doc.Filename,pdf=Convert.ToBase64String(pdf)});
             if(!config.Enabled||config.Selected is null)return Results.Ok(new{state="not-configured",message="Documento guardado. Seleccione la cuenta de envío en Cargas XML → Cuentas."});
             List<string> to;
