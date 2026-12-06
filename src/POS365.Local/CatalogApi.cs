@@ -265,6 +265,27 @@ public static class CatalogApi
             }
             return Results.Ok(new {items=items.Take(s),hasMore=items.Count>s});
         })).RequireAuthorization(p=>p.RequireRole("Admin"));
+        // Código proveedor: only what that screen shows (codes, name, supplier and manufacturer ids) for the
+        // articles with a Código proveedor, in one query instead of the full catalog pages.
+        app.MapGet("/api/catalog/provider-codes",()=>Guard(async()=>
+        {
+            await using var db=new SqlConnection(connectionString);await db.OpenAsync();
+            await using var cmd=Cmd(db,null,"""
+                SELECT p.Code,p.Barcode,p.Name,LTRIM(RTRIM(ref.FieldValue)),ISNULL(sup.FieldValue,N''),ISNULL(fab.FieldValue,N''),
+                       CAST((SELECT i.Identifier AS c FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId ORDER BY i.Identifier FOR XML PATH(''),TYPE) AS nvarchar(max))
+                FROM dbo.POS365_Product p
+                CROSS APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'referencia' ORDER BY f.FieldIndex) ref
+                OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'proveedor' ORDER BY f.FieldIndex) sup
+                OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'fabricante' ORDER BY f.FieldIndex) fab
+                WHERE p.DeletedAt IS NULL AND LTRIM(RTRIM(ref.FieldValue))<>N''
+                ORDER BY LTRIM(RTRIM(ref.FieldValue)),p.Name,p.Code
+                """);
+            await using var rd=await cmd.ExecuteReaderAsync();var items=new List<object>();
+            while(await rd.ReadAsync())
+                items.Add(new {code=rd.GetString(0),barcode=rd.GetString(1),name=rd.GetString(2),reference=rd.GetString(3),supplier=rd.GetString(4),manufacturer=rd.GetString(5),
+                    codes=rd.IsDBNull(6)?Array.Empty<string>():System.Xml.Linq.XElement.Parse("<r>"+rd.GetString(6)+"</r>").Elements("c").Select(x=>x.Value).ToArray()});
+            return Results.Ok(new {items});
+        })).RequireAuthorization(p=>p.RequireRole("Admin"));
 
         // A dynamics edit updates only the promotion fields, with optimistic concurrency.
         app.MapPut("/api/catalog/modules/{id:guid}/promotion",(Guid id,PromotionEdit input)=>Guard(async()=>{
