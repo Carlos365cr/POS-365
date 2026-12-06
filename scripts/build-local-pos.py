@@ -2444,6 +2444,12 @@ else:
                   '<div class="actions mail-settings-row"><label><input type="checkbox" data-mail-enabled>Habilitar envío</label><label>Cuenta<select data-mail-account></select></label>')]:
   assert old in s,old
   s=s.replace(old,new)
+ # Some suppliers (MOLINOS DE COSTA RICA) write amounts without the zero before the point (.165, .00), which the XML
+ # decimal type of Hacienda allows; read them as 0.165 instead of refusing the XML as "Importe XML inválido".
+ for old,new in [("function xmlFixed(value){if(/^-\d/.test(String(value)))return -xmlFixed(String(value).slice(1));const text=String(value??'0').trim();if(text.length>40||!/^\d+(?:\.\d+)?$/.test(text)){throw new Error('Importe XML inválido.');}",
+                  "function xmlFixed(value){if(/^-[\d.]/.test(String(value)))return -xmlFixed(String(value).slice(1));let text=String(value??'0').trim();if(/^\.\d/.test(text))text='0'+text;if(/^\d+\.$/.test(text))text=text.slice(0,-1);if(text.length>40||!/^\d+(?:\.\d+)?$/.test(text)){throw new Error('Importe XML inválido.');}")]:
+  assert s.count(old)==1,(s.count(old),old)
+  s=s.replace(old,new)
  # Suppliers and manufacturers show only their name in every list and filter, never the consecutive of Contactos
  # (00001 · ...). The code is still typed in "Proveedor · Código" and kept in Contactos.
  for old,new in [("return c?c.code+' · '+c.name:id||'Sin asignar'","return c?c.name:id||'Sin asignar'"),
