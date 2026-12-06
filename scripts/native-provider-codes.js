@@ -15,7 +15,7 @@ const q=s=>main.querySelector(s),count=q('[data-twin-count]');
 const plain=v=>String(v??'').normalize('NFD').replace(/[̀-ͯ]/g,'').toLocaleLowerCase('es').trim();
 const none=v=>!v||v==='Sin asignar';
 let twinRows=[],twinParties=new Map(),twinLoading=false,twinLoaded=false;
-const party=id=>{if(none(id))return '';const c=twinParties.get(id);return c?(c.code?c.code+' · ':'')+c.name:id;};
+const party=id=>{if(none(id))return '';const c=twinParties.get(id);return c?c.name||c.code:id;};
 async function refreshTwin(){
  if(twinLoading)return;twinLoading=true;if(!twinLoaded)count.textContent='Consultando SQL…';
  try{

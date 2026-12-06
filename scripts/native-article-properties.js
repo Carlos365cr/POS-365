@@ -12,7 +12,7 @@ function propMessage(msg){propStatus.textContent=msg;}
 let propContacts=new Map();
 const propNone=v=>!v||v==='Sin asignar';
 const propPartyName=id=>propNone(id)?'':propContacts.get(id)?.name||Array.from(form.elements.proveedor?.options||[]).concat(Array.from(form.elements.fabricante?.options||[])).find(o=>o.value===id)?.textContent||id;
-const propPartyLabel=id=>{const c=propContacts.get(id);return c?(c.code?c.code+' · ':'')+c.name:propPartyName(id);};
+const propPartyLabel=id=>{const c=propContacts.get(id);return c?c.name||c.code:propPartyName(id);};
 function propPartyOptions(name,first,assign){
  const flag=name==='proveedor'?'supplier':'manufacturer',ids=new Set();
  for(const [id,c] of propContacts)if(c[flag]&&(!assign||c.active))ids.add(id);

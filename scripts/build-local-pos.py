@@ -2444,6 +2444,21 @@ else:
                   '<div class="actions mail-settings-row"><label><input type="checkbox" data-mail-enabled>Habilitar envío</label><label>Cuenta<select data-mail-account></select></label>')]:
   assert old in s,old
   s=s.replace(old,new)
+ # Suppliers and manufacturers show only their name in every list and filter, never the consecutive of Contactos
+ # (00001 · ...). The code is still typed in "Proveedor · Código" and kept in Contactos.
+ for old,new in [("return c?c.code+' · '+c.name:id||'Sin asignar'","return c?c.name:id||'Sin asignar'"),
+                 ("contact?(nameOnly?contact.name:contact.code+' · '+contact.name):","contact?contact.name:"),
+                 ("manufacturerSearch.add(new Option(c.code+' · '+c.name,c.id))","manufacturerSearch.add(new Option(c.name,c.id))"),
+                 ("supplier:contact?contact.code+' · '+contact.name:","supplier:contact?contact.name:"),
+                 ("supplier:contact?[contact.code,contact.name].filter(Boolean).join(' · '):","supplier:contact?contact.name||contact.code:"),
+                 ("select.append(new Option(supplier.code+' · '+supplier.name,id))","select.append(new Option(supplier.name,id))"),
+                 ("manufacturer.add(new Option(c.code+' · '+c.name,c.id))","manufacturer.add(new Option(c.name,c.id))"),
+                 ("manufacturer.add(new Option(c?c.code+' · '+c.name:manufacturerValue","manufacturer.add(new Option(c?c.name:manufacturerValue"),
+                 ("option.textContent=contact.code+' · '+contact.name;articleSupplier","option.textContent=contact.name;articleSupplier"),
+                 ("option.textContent=contact.code+' · '+contact.name;supplierSelect","option.textContent=contact.name;supplierSelect"),
+                 ("input.add(new Option(c?c.code+' · '+c.name:String(value)","input.add(new Option(c?c.name:String(value)")]:
+  assert s.count(old)==1,(s.count(old),old)
+  s=s.replace(old,new)
  out=root/'src/POS365.Local/wwwroot/pos-original.html';out.write_text(s,encoding='utf-8')
  write_purchase_excel_template(root/'src/POS365.Local/wwwroot/plantillas/Plantilla-compras-POS365.xlsx')
 print('POS original conectado a consulta SQL:',out)
