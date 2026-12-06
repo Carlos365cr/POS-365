@@ -746,6 +746,16 @@ public static class CatalogApi
         }
     }
     // checkSupplierCode=false: the caller already checked the supplier codes of all its articles in one query.
+    // A GS1 bar code that cannot be a supplier's own code: UPC-A (12 digits), EAN-13 (13) or DUN-14/ITF-14 (14), with a
+    // valid check digit. EAN-8 and UPC-E (8 digits) are left out: one supplier code of 8 digits in ten would pass by chance.
+    internal static bool IsBarcode(string? code)
+    {
+        code=(code??"").Trim();
+        if(code.Length is not (12 or 13 or 14)||!code.All(char.IsAsciiDigit))return false;
+        var sum=0;
+        for(int i=code.Length-2,weight=3;i>=0;i--,weight=4-weight)sum+=(code[i]-'0')*weight;
+        return (10-sum%10)%10==code[^1]-'0';
+    }
     internal static async Task SaveNative(SqlConnection db,SqlTransaction tx,NativeArticle article,bool checkSupplierCode=true)
     {
         var id=article.Product.Id;
@@ -811,6 +821,17 @@ public static class CatalogApi
         if(supplier=="Sin asignar")supplier="";
         if(supplierCode.Length>0&&supplier.Length==0)
             throw new ArgumentException("Seleccioná un proveedor porque ingresaste un Código proveedor.");
+        // A bar code (UPC-A, EAN-13, DUN-14/ITF-14) is not a Código proveedor: that field keeps the code the supplier
+        // prints on its invoices and XML, and bar codes go in Código de barras or Otros códigos. The codes saved before
+        // this rule stay until someone changes them.
+        if(IsBarcode(supplierCode))
+        {
+            string? before;
+            await using(var read=Cmd(db,tx,"SELECT TOP(1) LTRIM(RTRIM(FieldValue)) FROM dbo.POS365_ProductField WHERE ProductId=@id AND Section=N'General' AND FieldName=N'referencia' ORDER BY FieldIndex",("@id",id)))
+                before=await read.ExecuteScalarAsync() as string;
+            if(!string.Equals(before,supplierCode,StringComparison.OrdinalIgnoreCase))
+                throw new ArgumentException("El Código proveedor "+supplierCode+" es un código de barras (UPC-A, EAN-13 o DUN-14/ITF-14). Ese campo es para el código que el proveedor usa en su factura o XML; ponga el código de barras en Código de barras u Otros códigos.");
+        }
         // The Código proveedor is not repeated as an extra code of the same article (the catalog import copied it
         // there); it stays only when it is also the Código interno or the Código de barras.
         if(supplierCode.Length>0)

@@ -2444,6 +2444,21 @@ else:
                   '<div class="actions mail-settings-row"><label><input type="checkbox" data-mail-enabled>Habilitar envío</label><label>Cuenta<select data-mail-account></select></label>')]:
   assert old in s,old
   s=s.replace(old,new)
+ # Compras · Código: any code of the article selects it, and the code as typed (or the code of the XML line, or the
+ # code of the Excel row) is what the line shows and keeps as enteredCode for Consulta, Modificación and the PDF report.
+ # When the purchase is processed the server keeps that code with the article (Código proveedor when it has none, never
+ # a bar code; Código de barras or Otros códigos for the XML ones) and the message lists what it saved.
+ for old,new in [("code:product.code || product.barcode,barcode:product.barcode,name:product.name",
+                  "enteredCode:String(xmlSource?.providerCode||code||'').trim().slice(0,100),code:product.code || product.barcode,barcode:product.barcode,name:product.name"),
+                 ("'Código':line.barcode||line.code,'Nombre':line.name","'Código':line.enteredCode||line.barcode||line.code,'Nombre':line.name"),
+                 ("['Código',line.barcode||line.code]","['Código',line.enteredCode||line.barcode||line.code]"),
+                 ("field('Código').value=row.dataset.xmlMatch!==undefined&&product?.code?product.code:source.providerCode;",
+                  "field('Código').value=source.providerCode||(row.dataset.xmlMatch!==undefined&&product?.code?product.code:'');"),
+                 ("const row=addPurchaseRow();row.querySelector('[aria-label=\"Código\"]').value=product.barcode||product.code;fillPurchaseProduct(row,false,product);row.dataset.quantitySource='units';",
+                  "const row=addPurchaseRow();row.querySelector('[aria-label=\"Código\"]').value=String(source.code||product.barcode||product.code);fillPurchaseProduct(row,false,product);row.dataset.quantitySource='units';"),
+                 ("' Códigos del XML: '","' Códigos: '")]:
+  assert s.count(old)==1,(s.count(old),old[:80])
+  s=s.replace(old,new)
  # Cargas XML · Buscar: emisor, receptor (name or cédula), consecutivo or clave; Enter or the Buscar button filters
  # the SQL list, and "Con fechas" also keeps only the documents whose Fecha is between the two dates. Limpiar
  # shows the most recent ones again.

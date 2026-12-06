@@ -90,15 +90,27 @@ internal static partial class PurchaseOriginalApi
             general=(JsonArray)general.DeepClone();
             string Field(string name)=>general.OfType<JsonArray>().Where(f=>f.Count>=2&&Str(f[0])==name).Select(f=>Str(f[1]).Trim()).FirstOrDefault()??"";
             var name=Str(a["name"]).Trim();var cabys=Str(a["cabys"]).Trim();var browserCode=Field("codigo");
-            if(name.Length is 0 or >250||!Regex.IsMatch(cabys,@"^\d{13}$")||Field("referencia").Length==0)throw new ArgumentException("El artículo nuevo "+name+" necesita nombre, CABYS y código de proveedor.");
-            if(supplierCodes.TryGetValue(Field("referencia"),out var owner))
-                throw new ArgumentException("Producto repetido: este proveedor ya utiliza el código "+Field("referencia")+" en el artículo "+owner+".");
+            var reference=Field("referencia");
+            if(name.Length is 0 or >250||!Regex.IsMatch(cabys,@"^\d{13}$")||reference.Length==0)throw new ArgumentException("El artículo nuevo "+name+" necesita nombre, CABYS y código de proveedor.");
             // Código de barras typed on the Compras line (optional): it must not belong to another article.
             var barcode=Str(a["barcode"]).Trim();
             if(barcode.Length>100)throw new ArgumentException("El código de barras de "+name+" es demasiado largo.");
-            if(barcode.Length>0&&(usedBarcodes.Contains(barcode)||await CodeUsed(db,tx,barcode,ct)))
-                throw new ArgumentException("El código de barras "+barcode+" de "+name+" ya está en otro artículo.");
+            // An XML code that is a bar code (UPC-A, EAN-13, DUN-14/ITF-14) is not kept as Código proveedor: it is the
+            // article's Código de barras when none was typed, otherwise one of its Otros códigos.
+            string? extraBarcode=null;
+            if(CatalogApi.IsBarcode(reference))
+            {
+                SetGeneral(general,"referencia","");
+                if(barcode.Length==0)barcode=reference;else if(!barcode.Equals(reference,StringComparison.OrdinalIgnoreCase))extraBarcode=reference;
+                reference="";
+            }
+            else if(supplierCodes.TryGetValue(reference,out var owner))
+                throw new ArgumentException("Producto repetido: este proveedor ya utiliza el código "+reference+" en el artículo "+owner+".");
+            foreach(var taken in new[]{barcode,extraBarcode??""})
+                if(taken.Length>0&&(usedBarcodes.Contains(taken)||await CodeUsed(db,tx,taken,ct)))
+                    throw new ArgumentException("El código de barras "+taken+" de "+name+" ya está en otro artículo.");
             if(barcode.Length>0)usedBarcodes.Add(barcode);
+            if(extraBarcode is not null)usedBarcodes.Add(extraBarcode);
             // Schema 56: the system never invents a Código interno. The article is saved without it, with the code of
             // the XML as its Código proveedor; the person assigns the internal code later in Artículos.
             const string code="";
@@ -106,6 +118,7 @@ internal static partial class PurchaseOriginalApi
             // The other commercial codes of the XML line go as extra codes, unless another article already has them.
             var codes=new List<string>();
             if(barcode.Length>0)codes.Add(barcode);
+            if(extraBarcode is not null)codes.Add(extraBarcode);
             foreach(var c in (a["codes"] as JsonArray)?.Select(Str)??[])
                 if(c.Trim() is {Length:>0 and <=100} extra&&extra!=browserCode&&!codes.Contains(extra,StringComparer.OrdinalIgnoreCase)&&!await CodeUsed(db,tx,extra,ct))codes.Add(extra);
             var id=Guid.NewGuid();
@@ -113,7 +126,7 @@ internal static partial class PurchaseOriginalApi
             var other=new JsonObject{["promotions"]=a["promotions"]?.DeepClone()??new JsonObject{["scannerEnabled"]=false,["scaleEnabled"]=false},["origin"]="xml"};
             await CatalogApi.SaveNative(db,tx,new(new CatalogProduct(id,code,barcode,name,cabys,true,codes.ToArray(),[new CatalogPrice(0,null,"Colón")],null,null),
                 El(general),El(costs),El(prices),El(other),row.Rate),checkSupplierCode:false);
-            supplierCodes.TryAdd(Field("referencia"),name);
+            if(reference.Length>0)supplierCodes.TryAdd(reference,name);
             created[key]=(id,code);
         }
         return created;
@@ -146,9 +159,8 @@ internal static partial class PurchaseOriginalApi
         await save.ExecuteNonQueryAsync(ct);
     }
     // Compras "Buscar coincidencia": an XML line linked by hand to an article that already exists in SQL. The XML code
-    // stays with that article, so the next purchase of this supplier finds it by itself: as its Código proveedor (with
-    // this supplier) when it has none, otherwise as another code (Otros códigos). A code that already belongs to another
-    // article is not moved: the purchase is saved anyway and the screen says which code was not kept.
+    // stays with that article (KeepCode), so the next purchase of this supplier finds it by itself. A code that already
+    // belongs to another article is not moved: the purchase is saved anyway and the screen says which code was not kept.
     static async Task CodeLinks(SqlConnection db,SqlTransaction tx,JsonObject record,string supplierId,CancellationToken ct)
     {
         var list=record["sqlCodeLinks"] as JsonArray;record.Remove("sqlCodeLinks");record.Remove("codeLinks");
@@ -164,63 +176,134 @@ internal static partial class PurchaseOriginalApi
             if(!lines.Any(l=>Guid.TryParse(Str(l["xmlProductId"]) is {Length:>0} x?x:Str(l["lotProductKey"]),out var g)&&g==product&&Str((l["xmlSource"] as JsonObject)?["providerCode"]).Trim()==code))
                 throw new ArgumentException("La coincidencia elegida para el código "+code+" no corresponde a una línea del XML. Vuelva a cargar el XML.");
             if(!done.Add(product+"|"+code))continue;
-            string articleCode,articleName,reference,supplier;
-            await using(var read=Cmd(db,tx,"""
-                SELECT p.Code,p.Name,
-                    ISNULL((SELECT TOP(1) LTRIM(RTRIM(FieldValue)) FROM dbo.POS365_ProductField WHERE ProductId=p.ProductId AND Section=N'General' AND FieldName=N'referencia'),N''),
-                    ISNULL((SELECT TOP(1) LTRIM(RTRIM(FieldValue)) FROM dbo.POS365_ProductField WHERE ProductId=p.ProductId AND Section=N'General' AND FieldName=N'proveedor'),N'')
-                FROM dbo.POS365_Product p WITH(UPDLOCK,HOLDLOCK) WHERE p.ProductId=@id AND p.DeletedAt IS NULL
-                """,("@id",product)))
-            await using(var rd=await read.ExecuteReaderAsync(ct))
-            {
-                if(!await rd.ReadAsync(ct))throw new ArgumentException("El artículo elegido para el código "+code+" ya no existe en SQL.");
-                articleCode=rd.GetString(0);articleName=rd.GetString(1);reference=rd.GetString(2);supplier=rd.GetString(3);
-            }
-            var article=articleCode+" · "+articleName;
-            void Note(string savedAs,string text)=>result.Add(new JsonObject{["code"]=code,["product"]=product.ToString(),["article"]=article,["savedAs"]=savedAs,["text"]=text});
-            var freeSupplier=supplier.Length==0||supplier=="Sin asignar"||supplier==supplierId;
-            if(reference.Equals(code,StringComparison.OrdinalIgnoreCase)&&supplier==supplierId){Note("kept","ya era su código proveedor");continue;}
-            if(reference.Length==0&&freeSupplier)
-            {
-                // The supplier keeps one article per Código proveedor (the same rule as Artículos).
-                string? owner=null;
-                await using(var other=Cmd(db,tx,"""
-                    SELECT TOP(1) p.Code COLLATE DATABASE_DEFAULT+N' · '+p.Name COLLATE DATABASE_DEFAULT FROM dbo.POS365_ProductField r WITH(UPDLOCK,HOLDLOCK)
-                    JOIN dbo.POS365_ProductField s ON s.ProductId=r.ProductId AND s.Section=N'General' AND s.FieldName=N'proveedor' AND LTRIM(RTRIM(s.FieldValue))=@supplier
-                    JOIN dbo.POS365_Product p ON p.ProductId=r.ProductId AND p.DeletedAt IS NULL
-                    WHERE r.Section=N'General' AND r.FieldName=N'referencia' AND LTRIM(RTRIM(r.FieldValue))=@code AND r.ProductId<>@id
-                    """,("@supplier",supplierId),("@code",code),("@id",product)))
-                    owner=await other.ExecuteScalarAsync(ct) as string;
-                if(owner is null)
-                {
-                    await SetProductGeneral(db,tx,product,"referencia",code,ct);
-                    await SetProductGeneral(db,tx,product,"proveedor",supplierId,ct);
-                    Note("reference","guardado como código proveedor");
-                    continue;
-                }
-            }
-            // Otros códigos: one article per code in all the system.
-            Guid? holder=null;
-            await using(var find=Cmd(db,tx,"""
-                SELECT TOP(1) x.ProductId FROM(
-                    SELECT ProductId FROM dbo.POS365_ProductIdentifier WITH(UPDLOCK,HOLDLOCK) WHERE Identifier=@code
-                    UNION ALL SELECT ProductId FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE (Code=@code OR Barcode=@code) AND DeletedAt IS NULL) x
-                ORDER BY CASE WHEN x.ProductId=@id THEN 0 ELSE 1 END
-                """,("@code",code),("@id",product)))
-                if(await find.ExecuteScalarAsync(ct) is Guid g)holder=g;
-            if(holder==product){Note("kept","ya estaba en sus códigos");continue;}
-            if(holder is not null)
-            {
-                string other="";
-                await using(var name=Cmd(db,tx,"SELECT Code COLLATE DATABASE_DEFAULT+N' · '+Name COLLATE DATABASE_DEFAULT FROM dbo.POS365_Product WHERE ProductId=@id",("@id",holder.Value)))other=await name.ExecuteScalarAsync(ct) as string??"";
-                Note("skipped","no se guardó: ya es del artículo "+other);
-                continue;
-            }
-            await using(var add=Cmd(db,tx,"INSERT dbo.POS365_ProductIdentifier(Identifier,ProductId) VALUES(@code,@id); UPDATE dbo.POS365_Product SET UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;",("@code",code),("@id",product)))
-                await add.ExecuteNonQueryAsync(ct);
-            Note("identifier","guardado en otros códigos");
+            if(await KeepCode(db,tx,product,code,supplierId,true,ct) is {} note)result.Add(note);
         }
         record["codeLinks"]=result;
+    }
+
+    // The code of every line of a purchase (Inclusión or Modificación, typed, from Excel or from XML) stays with its
+    // article so the supplier's code finds it next time: the code typed in Código (any code of the article selects it)
+    // or the code of the XML line. Lines already handled by "Buscar coincidencia" and the articles created by this XML
+    // are left out. Only what was saved is listed for the screen.
+    static async Task LineCodes(SqlConnection db,SqlTransaction tx,JsonObject record,string supplierId,bool xmlPurchase,CancellationToken ct)
+    {
+        var lines=(record["lines"] as JsonArray)?.OfType<JsonObject>().ToList()??[];
+        var result=record["codeLinks"] as JsonArray??new JsonArray();
+        var done=new HashSet<string>(result.OfType<JsonObject>().Select(n=>Str(n["product"])+"|"+Str(n["code"])),StringComparer.OrdinalIgnoreCase);
+        var added=false;
+        foreach(var l in lines)
+        {
+            if(!Guid.TryParse(Str(l["lotProductKey"]),out var product)||Str(l["xmlProductId"]).StartsWith("xml-",StringComparison.Ordinal))continue;
+            // The XML code counts as such only in a purchase entered from its XML; anything else must already be a code of
+            // the article (that is how the screen found it).
+            var fromXml=xmlPurchase&&l["xmlSource"] is JsonObject;
+            var code=(fromXml?Str((l["xmlSource"] as JsonObject)?["providerCode"]):Str(l["enteredCode"])).Trim();
+            if(code.Length is 0 or >100||!done.Add(product+"|"+code))continue;
+            if(!fromXml)
+            {
+                await using var own=Cmd(db,tx,"""
+                    SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.POS365_Product WHERE ProductId=@id AND (Code=@c OR Barcode=@c))
+                      OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier WHERE ProductId=@id AND Identifier=@c)
+                      OR EXISTS(SELECT 1 FROM dbo.POS365_ProductField WHERE ProductId=@id AND Section=N'General' AND FieldName=N'referencia' AND LTRIM(RTRIM(FieldValue))=@c)
+                    THEN 1 ELSE 0 END
+                    """,("@id",product),("@c",code));
+                if(Convert.ToInt32(await own.ExecuteScalarAsync(ct))!=1)continue;
+            }
+            if(await KeepCode(db,tx,product,code,supplierId,fromXml,ct) is {} note&&Str(note["savedAs"]) is not ("kept" or "skipped"))
+            {result.Add(note);added=true;}
+        }
+        if(added||result.Count>0)record["codeLinks"]=result;
+    }
+
+    // Where the code of a purchase line is kept in its article (rules of 2026-12-06):
+    // · already this supplier's Código proveedor → nothing changes;
+    // · a bar code (UPC-A, EAN-13, DUN-14/ITF-14) never goes to Código proveedor: from an XML it becomes the article's
+    //   Código de barras when it has none, otherwise one of its Otros códigos;
+    // · otherwise, when the article has no Código proveedor (and no other supplier), it becomes its Código proveedor
+    //   with this supplier, unless this supplier already uses it on another article; this holds for its own Código
+    //   interno too (the user's decision);
+    // · otherwise, its own Código interno or Código de barras stays as it is;
+    // · otherwise, a code from an XML goes to Otros códigos (one article per code in all the system). A typed code is
+    //   already one of the article's codes, so it stays where it is.
+    static async Task<JsonObject?> KeepCode(SqlConnection db,SqlTransaction tx,Guid product,string code,string supplierId,bool fromXml,CancellationToken ct)
+    {
+        string articleCode,articleBarcode,articleName,reference,supplier;
+        await using(var read=Cmd(db,tx,"""
+            SELECT p.Code,ISNULL(p.Barcode,N''),p.Name,
+                ISNULL((SELECT TOP(1) LTRIM(RTRIM(FieldValue)) FROM dbo.POS365_ProductField WHERE ProductId=p.ProductId AND Section=N'General' AND FieldName=N'referencia'),N''),
+                ISNULL((SELECT TOP(1) LTRIM(RTRIM(FieldValue)) FROM dbo.POS365_ProductField WHERE ProductId=p.ProductId AND Section=N'General' AND FieldName=N'proveedor'),N'')
+            FROM dbo.POS365_Product p WITH(UPDLOCK,HOLDLOCK) WHERE p.ProductId=@id AND p.DeletedAt IS NULL
+            """,("@id",product)))
+        await using(var rd=await read.ExecuteReaderAsync(ct))
+        {
+            if(!await rd.ReadAsync(ct))throw new ArgumentException("El artículo del código "+code+" ya no existe en SQL.");
+            articleCode=rd.GetString(0);articleBarcode=rd.GetString(1);articleName=rd.GetString(2);reference=rd.GetString(3);supplier=rd.GetString(4);
+        }
+        var article=articleCode.Length>0?articleCode+" · "+articleName:articleName;
+        JsonObject Note(string savedAs,string text)=>new(){["code"]=code,["product"]=product.ToString(),["article"]=article,["savedAs"]=savedAs,["text"]=text};
+        if(reference.Equals(code,StringComparison.OrdinalIgnoreCase)&&supplier==supplierId)return Note("kept","ya era su código proveedor");
+        if(CatalogApi.IsBarcode(code))
+        {
+            if(fromXml&&articleBarcode.Length==0)
+            {
+                bool other;
+                await using(var find=Cmd(db,tx,"""
+                    SELECT CASE WHEN EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier WITH(UPDLOCK,HOLDLOCK) WHERE Identifier=@c AND ProductId<>@id)
+                      OR EXISTS(SELECT 1 FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE (Code=@c OR Barcode=@c) AND ProductId<>@id AND DeletedAt IS NULL) THEN 1 ELSE 0 END
+                    """,("@c",code),("@id",product)))
+                    other=Convert.ToInt32(await find.ExecuteScalarAsync(ct))==1;
+                if(!other)
+                {
+                    await using(var save=Cmd(db,tx,"""
+                        UPDATE dbo.POS365_Product SET Barcode=@c,UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;
+                        IF NOT EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier WHERE Identifier=@c) INSERT dbo.POS365_ProductIdentifier(Identifier,ProductId) VALUES(@c,@id);
+                        """,("@c",code),("@id",product)))
+                        await save.ExecuteNonQueryAsync(ct);
+                    await SetProductGeneral(db,tx,product,"barras",code,ct);
+                    return Note("barcode","guardado como código de barras");
+                }
+            }
+        }
+        else if(reference.Length==0&&(supplier.Length==0||supplier=="Sin asignar"||supplier==supplierId))
+        {
+            // The supplier keeps one article per Código proveedor (the same rule as Artículos).
+            string? owner=null;
+            await using(var other=Cmd(db,tx,"""
+                SELECT TOP(1) CASE WHEN p.Code=N'' THEN p.Name ELSE p.Code COLLATE DATABASE_DEFAULT+N' · '+p.Name COLLATE DATABASE_DEFAULT END FROM dbo.POS365_ProductField r WITH(UPDLOCK,HOLDLOCK)
+                JOIN dbo.POS365_ProductField s ON s.ProductId=r.ProductId AND s.Section=N'General' AND s.FieldName=N'proveedor' AND LTRIM(RTRIM(s.FieldValue))=@supplier
+                JOIN dbo.POS365_Product p ON p.ProductId=r.ProductId AND p.DeletedAt IS NULL
+                WHERE r.Section=N'General' AND r.FieldName=N'referencia' AND LTRIM(RTRIM(r.FieldValue))=@code AND r.ProductId<>@id
+                """,("@supplier",supplierId),("@code",code),("@id",product)))
+                owner=await other.ExecuteScalarAsync(ct) as string;
+            if(owner is null)
+            {
+                await SetProductGeneral(db,tx,product,"referencia",code,ct);
+                await SetProductGeneral(db,tx,product,"proveedor",supplierId,ct);
+                return Note("reference","guardado como código proveedor");
+            }
+        }
+        if(code.Equals(articleCode,StringComparison.OrdinalIgnoreCase))return Note("kept","ya es su código interno");
+        if(code.Equals(articleBarcode,StringComparison.OrdinalIgnoreCase))return Note("kept","ya es su código de barras");
+        if(!fromXml)return null;
+        // Otros códigos: one article per code in all the system.
+        Guid? holder=null;
+        await using(var find=Cmd(db,tx,"""
+            SELECT TOP(1) x.ProductId FROM(
+                SELECT ProductId FROM dbo.POS365_ProductIdentifier WITH(UPDLOCK,HOLDLOCK) WHERE Identifier=@code
+                UNION ALL SELECT ProductId FROM dbo.POS365_Product WITH(UPDLOCK,HOLDLOCK) WHERE (Code=@code OR Barcode=@code) AND DeletedAt IS NULL) x
+            ORDER BY CASE WHEN x.ProductId=@id THEN 0 ELSE 1 END
+            """,("@code",code),("@id",product)))
+            if(await find.ExecuteScalarAsync(ct) is Guid g)holder=g;
+        if(holder==product)return Note("kept","ya estaba en sus códigos");
+        if(holder is not null)
+        {
+            string other="";
+            await using(var name=Cmd(db,tx,"SELECT CASE WHEN Code=N'' THEN Name ELSE Code COLLATE DATABASE_DEFAULT+N' · '+Name COLLATE DATABASE_DEFAULT END FROM dbo.POS365_Product WHERE ProductId=@id",("@id",holder.Value)))other=await name.ExecuteScalarAsync(ct) as string??"";
+            return Note("skipped","no se guardó: ya es del artículo "+other);
+        }
+        await using(var add=Cmd(db,tx,"INSERT dbo.POS365_ProductIdentifier(Identifier,ProductId) VALUES(@code,@id); UPDATE dbo.POS365_Product SET UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id;",("@code",code),("@id",product)))
+            await add.ExecuteNonQueryAsync(ct);
+        return Note("identifier","guardado en otros códigos");
     }
 
     static async Task<(PurchasePosting.Item[] Items,decimal Charges,decimal Total,string Key,Dictionary<string,(Guid Id,string Code)> Created)> XmlLines(SqlConnection db,SqlTransaction tx,JsonObject record,string supplierKey,string supplierId,CancellationToken ct)

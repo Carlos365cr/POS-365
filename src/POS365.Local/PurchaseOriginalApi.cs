@@ -443,6 +443,8 @@ internal static partial class PurchaseOriginalApi
             foreach(var entry in price1?.OfType<JsonObject>()??[])if(created.TryGetValue(Str(entry["product"]),out var made))entry["product"]=made.Id.ToString();
         }
         else{record.Remove("sqlCodeLinks");(items,total)=await Lines(db,tx,record,returning?-1:1,ct);amount=total/100m;}
+        // The code of each line stays with its article (Código proveedor, Código de barras or Otros códigos).
+        if(!returning)await LineCodes(db,tx,record,Str(supplier["id"]),xml is not null&&!editing,ct);
         var supplierName=Str(supplier["name"]) is {Length:>250} longName?longName[..250]:Str(supplier["name"]);
         var issued=new DateTimeOffset(DateOnly.ParseExact(invoiceDate,"yyyy-MM-dd").ToDateTime(TimeOnly.MinValue),TimeSpan.FromHours(-6));
         var h=new PurchasePosting.Header(documentKey,supplierKey,supplierName,invoice,issued,"CRC",1,days==0?"Cash":"Credit",days,warehouse,charges,amount);

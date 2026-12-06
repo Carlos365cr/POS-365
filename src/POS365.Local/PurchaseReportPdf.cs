@@ -152,7 +152,7 @@ internal static partial class WhatsappApi
 
         // Columns of the lines (736 pt): label, width, right aligned.
         // Código interno, Código de barras and Código proveedor each in its own column; a code it lacks prints as a dash.
-        var cols=new (string Title,double Width,bool Right)[]{("#",18,true),("Cód. interno",62,false),("Cód. barras",56,false),("Cód. proveedor",60,false),("Descripción",106,false),("Cant.",30,true),("Cajas",28,true),("Costo unit.",52,true),("Costo C/IVA",54,true),("Desc. %",34,true),("Descuento",50,true),("Subtotal neto",58,true),("IVA %",26,true),("IVA",46,true),("Total",56,true)};
+        var cols=new (string Title,double Width,bool Right)[]{("#",18,true),("Código",62,false),("Cód. barras",56,false),("Cód. proveedor",60,false),("Descripción",106,false),("Cant.",30,true),("Cajas",28,true),("Costo unit.",52,true),("Costo C/IVA",54,true),("Desc. %",34,true),("Descuento",50,true),("Subtotal neto",58,true),("IVA %",26,true),("IVA",46,true),("Total",56,true)};
         const int Last=14;
         void TableHead()
         {
@@ -231,7 +231,9 @@ internal static partial class WhatsappApi
             var d1=Num(l["discount1"]);var d2=Num(l["discount2"]);
             var description=JsText(l["name"]);
             if(JsText(l["lot"]) is {Length:>0} lot)description+=" · Lote "+lot;
-            var internalCode=JsText(l["code"]).Trim();var barcode=JsText(l["barcode"]).Trim();
+            // Código: the code typed on the line (or the one of the XML), as the person wrote it; older purchases, which did
+            // not keep it, show the code of the XML line or the article's.
+            var internalCode=new[]{JsText(l["enteredCode"]),JsText((l["xmlSource"] as JsonObject)?["providerCode"]),JsText(l["code"])}.Select(c=>c.Trim()).FirstOrDefault(c=>c.Length>0)??"";var barcode=JsText(l["barcode"]).Trim();
             var providerCode=supplierCodes is not null&&Guid.TryParse(JsText(l["lotProductKey"]),out var article)&&supplierCodes.TryGetValue(article.ToString(),out var pc)?pc:"";
             static string Dash(string v)=>v.Length>0?v:"—";
             var cells=new[]{(i+1).ToString(CultureInfo.InvariantCulture),Dash(internalCode),Dash(barcode),Dash(providerCode),description,Qty(Num(l["quantity"])),Num(l["boxes"]) is var bx&&bx>0?Qty(bx):"",
