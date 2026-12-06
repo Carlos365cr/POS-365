@@ -158,6 +158,8 @@ internal static class PurchasePosting
     {
         foreach(var g in items.GroupBy(x=>x.ProductId).OrderBy(x=>x.Key))
         {
+            // Only a Servicio can add up to zero or less (negative lines); it has no stock or cost to move.
+            if(g.Sum(x=>x.Quantity)<=0&&g.Any(x=>x.Quantity<0))continue;
             var qty=Positive(g.Sum(x=>x.Quantity));
             yield return (g.Key,qty,Money(R(g.Sum(x=>x.Net)*rate/qty)),Money(R(g.Sum(x=>x.Total)*rate/qty)));
         }

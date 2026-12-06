@@ -836,7 +836,9 @@ function sqlHookPurchaseCodes(){
   try{await sqlPurchaseProducts({code});sqlPurchaseFetched.add(code);}catch(error){sqlPurchaseStatus(error.message);return;}
   const replay=event.type==='keydown'?new KeyboardEvent('keydown',{key:'Enter',bubbles:true,cancelable:true}):new Event('change',{bubbles:true});replay.sqlReplay=true;input.dispatchEvent(replay);
  };
- body.addEventListener('keydown',prefetch,true);body.addEventListener('change',prefetch,true);
+ // On the table, not the tbody: the tbody's own Enter handler (capture) would otherwise run first, move to the
+ // next line and stop the event before the article is fetched from SQL.
+ const table=body.closest('table')||body;table.addEventListener('keydown',prefetch,true);table.addEventListener('change',prefetch,true);
 }
 window.sqlPurchasesLoad=async()=>{
  sqlHookPurchaseCodes();sqlPurchaseFetched.clear();
@@ -2315,6 +2317,14 @@ function updatePurchaseChargeTotalBase(){""")
 replace("compraTotalFactura:Number(record.totalCents||0)/100,compraCargos:Number(record.otherChargesCents||0)/100})){put(name,value);}",
  "compraTotalFactura:Number(record.totalCents||0)/100,compraCargos:Number(record.otherChargesCents||0)/100})){put(name,value);}paintPurchaseXmlTotal(view,record.xmlDocument?.totals);")
 replace('refreshXmlImportStatus=()=>{billing.disabled=','refreshXmlImportStatus=()=>{refreshPurchaseXmlTotal();billing.disabled=')
+# Compras · an article marked Servicio (FMG, FMV, D, NC…) may go with a negative quantity in a purchase; the server
+# checks the same rule and keeps the purchase total from going negative.
+replace("if(!Number.isFinite(qty) || qty*direction<=0){throw new Error('L",
+ "const serviceLine=!returning&&qty<0&&(product.details?.general||[]).some(f=>f[0]==='tipo'&&f[1]==='Servicio'&&f[2]===true);\nif(!Number.isFinite(qty) || qty===0 || (qty*direction<0&&!serviceLine)){throw new Error('L")
+# Compras · a code typed on a line matches whatever its letter case ("d" finds D, "fmg" finds FMG), like the SQL search.
+replace("if([product.code,product.barcode,...(product.codes || [])].includes(code)){return true;}",
+ "const wanted=String(code).toLocaleUpperCase('es');if([product.code,product.barcode,...(product.codes || [])].some(c=>String(c??'').toLocaleUpperCase('es')===wanted)){return true;}")
+replace("return providerCode===code && (!supplier","return providerCode.toLocaleUpperCase('es')===wanted && (!supplier")
 # Compras · the Pedido field is shown as Marchamo (the saved field keeps its name compraPedido). On wide
 # screens Vía and Marchamo share their four columns 42/58, so the longer word keeps a usable box.
 replace('<label>Pedido<input name="compraPedido">','<label>Marchamo<input name="compraPedido">')

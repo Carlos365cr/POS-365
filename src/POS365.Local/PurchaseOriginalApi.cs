@@ -292,14 +292,22 @@ internal static partial class PurchaseOriginalApi
             await using(var exists=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_Product WHERE ProductId=@id AND DeletedAt IS NULL",("@id",product)))
                 if((int)(await exists.ExecuteScalarAsync(ct))! == 0)throw new ArgumentException("Línea "+number+": el artículo ya no existe en SQL.");
             var qty=Number(line["quantity"])*direction;var cost=Number(line["cost"]);var d1=Number(line["discount1"])??0;var d2=Number(line["discount2"])??0;var rate=Number(line["vatRate"]);
-            if(qty is not > 0||qty>1_000_000_000||cost is not >= 0||d1 is < 0 or > 100||d2 is < 0 or > 100||rate is not (>= 0 and <= 1))
+            // A purchase line of an article marked Servicio (FMG, D, NC…) may be negative; its amounts then are negative too.
+            var sign=1;
+            if(direction>0&&qty<0)
+            {
+                await using var service=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_Product p WHERE p.ProductId=@id AND "+PurchasePosting.ServiceSql,("@id",product));
+                if((int)(await service.ExecuteScalarAsync(ct))! == 0)throw new ArgumentException("Línea "+number+": ingresá una cantidad mayor que cero. Solo los artículos de tipo Servicio admiten cantidad negativa.");
+                sign=-1;
+            }
+            if(qty*sign is not > 0||qty*sign>1_000_000_000||cost is not >= 0||d1 is < 0 or > 100||d2 is < 0 or > 100||rate is not (>= 0 and <= 1))
                 throw new ArgumentException("Línea "+number+": revisá cantidad"+(direction<0?" (negativa para devolver)":"")+", costo, descuentos y tarifa de IVA.");
             long s=direction*Cents(line["subtotalCents"],"subtotal"),dc=direction*Cents(line["discountCents"],"de descuento"),oc=direction*Cents(line["otherChargesCents"],"de otros cargos"),tax=direction*Cents(line["vatCents"],"de IVA"),t=direction*Cents(line["totalCents"],"total");
             // Same formula as calculatePurchaseLine; one cent of margin for the browser's rounding.
             var es=Math.Round((decimal)qty!.Value*(decimal)cost!.Value*100m,MidpointRounding.AwayFromZero);
             var e1=Math.Round(s*(decimal)d1/100m,MidpointRounding.AwayFromZero);var e2=Math.Round((s-e1)*(decimal)d2/100m,MidpointRounding.AwayFromZero);
             var et=Math.Round((s-dc+oc)*(decimal)rate!.Value,MidpointRounding.AwayFromZero);
-            if(s<0||dc<0||oc<0||tax<0||Math.Abs(es-s)>1||Math.Abs(e1+e2-dc)>1||Math.Abs(et-tax)>1||t!=s-dc+oc+tax||s-dc<0)
+            if(s*sign<0||dc*sign<0||oc*sign<0||tax*sign<0||Math.Abs(es-s)>1||Math.Abs(e1+e2-dc)>1||Math.Abs(et-tax)>1||t!=s-dc+oc+tax||(s-dc)*sign<0)
                 throw new ArgumentException("Línea "+number+": los montos no coinciden. Revisá costo sin IVA, descuentos, OC y tarifa.");
             var lot=Str(line["lot"]).Trim();if(lot.Length>100)throw new ArgumentException("El lote debe tener como máximo 100 caracteres.");
             var q=Math.Round((decimal)qty.Value,5);
@@ -309,6 +317,7 @@ internal static partial class PurchaseOriginalApi
         if(direction*Cents(record["totalCents"],"total del documento")!=total||direction*Cents(record["subtotalCents"],"subtotal")!=subtotal||direction*Cents(record["discountCents"],"de descuento")!=discount
            ||direction*Cents(record["otherChargesCents"],"de otros cargos")!=charges||direction*Cents(record["vatCents"],"de IVA")!=vat)
             throw new ArgumentException("Los totales del documento no coinciden con sus líneas.");
+        if(total<0)throw new ArgumentException("El total "+(direction<0?"de la devolución":"de la compra")+" no puede quedar negativo. Revisá las líneas de servicios negativas.");
         return (items.ToArray(),total);
     }
     static async Task<string> NextSequence(SqlConnection db,SqlTransaction tx,bool returning,CancellationToken ct)
