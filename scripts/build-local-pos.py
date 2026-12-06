@@ -58,7 +58,11 @@ handheld_compact_css = """<style>
 #articulos-cedi dialog.handheld-lookup [data-price-matches] td:last-child button{min-height:34px;padding:4px 12px;font-size:14px}
 </style>"""
 if '<head>' not in s: raise RuntimeError('No se encontro head')
-s=s.replace('<head>','<head>'+compat+handheld_compact_css,1)
+# The page is large and its markup is the old screen (title "Vista de prueba", the old Menú); the new menu is built
+# near the end. Until then only "Cargando POS 365…" shows, so the old menu never flashes after signing in. The
+# page shows once every script of the page has run (DOMContentLoaded), or at the latest after 20 seconds.
+boot_css="""<style id="pos365-boot">html:not(.pos365-ready) body>*{visibility:hidden!important}html:not(.pos365-ready) body::before{content:'Cargando POS 365…';position:fixed;inset:0;z-index:2147483647;display:grid;place-items:center;font:600 18px system-ui,sans-serif;color:#23633f;background:#f6f8f5;visibility:visible}</style><script>(()=>{const ready=()=>document.documentElement.classList.add('pos365-ready');addEventListener('DOMContentLoaded',()=>setTimeout(ready),{once:true});addEventListener('load',ready,{once:true});setTimeout(ready,20000);})();</script>"""
+s=s.replace('<head>','<head>'+boot_css+compat+handheld_compact_css,1)
 s=s.replace('__CODEX_VISUALIZATION_WIDGET_STATE__','{}')
 def replace(old,new):
  global s
