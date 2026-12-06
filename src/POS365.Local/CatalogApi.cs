@@ -27,6 +27,42 @@ public static class CatalogApi
     public sealed record PromotionSwitch(string Version,string Type,bool Enabled);
     public sealed record PropertyVersion(Guid Id,string Version);
     public sealed record PropertyBatch(string Field,string? Value,PropertyVersion[] Items);
+    public sealed record ArticleDeletion(string Version);
+    // Rows that only describe the article: the exclusion keeps them in its record and deletes them.
+    static readonly string[] ArticleOwnTables=["POS365_ProductField","POS365_ProductIdentifier","POS365_ProductPrice","POS365_ProductStock",
+        "POS365_ProductTax","POS365_ProductExtended","POS365_FmgProduct","POS365_PerishableProduct","POS365_TheftRisk"];
+    // Movements that point to the article: with any of them its POS365_Product row stays for that history.
+    static readonly string[] ArticleHistoryTables=["POS365_PosSaleLine","POS365_PosReturnLine","POS365_SaleLine","POS365_InternalDocumentLine",
+        "POS365_PurchaseLine","POS365_PurchasePriceChange","POS365_PurchaseReturnStock","POS365_PurchaseStockMovement","POS365_TheftRiskHistory"];
+    // Every column of the rows a query returns, as JSON (SQL Server 2014 has no FOR JSON).
+    static async Task<System.Text.Json.Nodes.JsonArray> Rows(SqlConnection db,SqlTransaction tx,string sql,params (string,object?)[] values)
+    {
+        var rows=new System.Text.Json.Nodes.JsonArray();
+        await using var cmd=Cmd(db,tx,sql,values);
+        await using var rd=await cmd.ExecuteReaderAsync();
+        while(await rd.ReadAsync())
+        {
+            var row=new System.Text.Json.Nodes.JsonObject();
+            for(int i=0;i<rd.FieldCount;i++)
+                row[rd.GetName(i)]=rd.GetValue(i) switch
+                {
+                    DBNull => null,
+                    byte[] b => System.Text.Json.Nodes.JsonValue.Create(Convert.ToBase64String(b)),
+                    DateTime d => System.Text.Json.Nodes.JsonValue.Create(d.ToString("o",System.Globalization.CultureInfo.InvariantCulture)),
+                    DateTimeOffset o => System.Text.Json.Nodes.JsonValue.Create(o.ToString("o",System.Globalization.CultureInfo.InvariantCulture)),
+                    bool x => System.Text.Json.Nodes.JsonValue.Create(x),
+                    decimal m => System.Text.Json.Nodes.JsonValue.Create(m),
+                    int n => System.Text.Json.Nodes.JsonValue.Create(n),
+                    long l => System.Text.Json.Nodes.JsonValue.Create(l),
+                    short s => System.Text.Json.Nodes.JsonValue.Create(s),
+                    byte y => System.Text.Json.Nodes.JsonValue.Create(y),
+                    double f => System.Text.Json.Nodes.JsonValue.Create(f),
+                    var other => System.Text.Json.Nodes.JsonValue.Create(Convert.ToString(other,System.Globalization.CultureInfo.InvariantCulture))
+                };
+            rows.Add(row);
+        }
+        return rows;
+    }
     public sealed record NativeArticle(CatalogProduct Product, JsonElement General, JsonElement Costs,
         JsonElement Prices, JsonElement Other, decimal? TaxRate);
 
@@ -177,14 +213,14 @@ public static class CatalogApi
             // Precios), so Dinámicas does not download the whole catalog; id: one product (Agregar producto);
             // scope=providerCodes: only the products with a Código proveedor (the Código proveedor screen).
             if(scope is not (null or "" or "dynamics" or "providerCodes"))throw new ArgumentException("Consulta inválida.");
-            var where=id is not null?"WHERE p.ProductId=@id":scope=="providerCodes"?"""
-                WHERE EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General'
+            var where=id is not null?"WHERE p.DeletedAt IS NULL AND p.ProductId=@id":scope=="providerCodes"?"""
+                WHERE p.DeletedAt IS NULL AND EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General'
                    AND f.FieldName=N'referencia' AND LTRIM(RTRIM(f.FieldValue))<>N'')
                 """:scope=="dynamics"?"""
-                WHERE CHARINDEX(N'"scannerEnabled":true',e.OtherJson)>0 OR CHARINDEX(N'"scaleEnabled":true',e.OtherJson)>0
+                WHERE p.DeletedAt IS NULL AND (CHARINDEX(N'"scannerEnabled":true',e.OtherJson)>0 OR CHARINDEX(N'"scaleEnabled":true',e.OtherJson)>0
                    OR EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'Precios'
-                      AND f.FieldName IN(N'scannerInicio',N'scannerFin',N'escalaInicio',N'escalaFin') AND LTRIM(RTRIM(f.FieldValue))<>N'')
-                """:"";
+                      AND f.FieldName IN(N'scannerInicio',N'scannerFin',N'escalaInicio',N'escalaFin') AND LTRIM(RTRIM(f.FieldValue))<>N''))
+                """:"WHERE p.DeletedAt IS NULL";
             await using var db=new SqlConnection(connectionString);await db.OpenAsync();
             // SQL Server 2014 has no JSON functions: identifiers come back as FOR XML and the
             // promotions object is extracted in C#. OtherJson is only sent when it holds promotions,
@@ -357,6 +393,7 @@ public static class CatalogApi
                 LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId
                 LEFT JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
                 LEFT JOIN dbo.POS365_ProductTax t ON t.ProductId=p.ProductId
+                WHERE p.DeletedAt IS NULL
                 ORDER BY p.Code,p.ProductId OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
                 """,("@offset",(n-1)*take),("@take",take+1));
             await using var rd=await cmd.ExecuteReaderAsync();var items=new List<object>();
@@ -459,6 +496,51 @@ public static class CatalogApi
             await tx.CommitAsync();
             return Results.Ok(new {product=saved,extendedSaved=true,fields=new[]{"General","Costos","Precios"}});
         }));
+        // Artículos › Exclusión: only an article with no stock in any warehouse. Its full record goes to
+        // POS365_ProductDeleted and it leaves every screen; adding it again later creates a new article.
+        app.MapPost("/api/catalog/native/{id:guid}/delete",(Guid id,ArticleDeletion input,HttpContext context)=>Guard(async()=>
+        {
+            byte[] version;
+            try{version=Convert.FromBase64String(input?.Version??"");}catch(FormatException){throw new ArgumentException("Versión de artículo inválida.");}
+            if(version.Length!=8)throw new ArgumentException("Versión de artículo inválida.");
+            var key=id.ToString();
+            await using var db=new SqlConnection(connectionString);await db.OpenAsync();
+            await using var tx=(SqlTransaction)await db.BeginTransactionAsync();
+            await using(var touch=Cmd(db,tx,"UPDATE dbo.POS365_Product SET UpdatedAt=SYSUTCDATETIME() WHERE ProductId=@id AND Version=@v AND DeletedAt IS NULL",("@id",id),("@v",version)))
+                if(await touch.ExecuteNonQueryAsync()!=1)throw new CatalogConflict("El artículo cambió o ya fue excluido. Vuelva a buscarlo antes de excluirlo.");
+            var stocked=new List<string>();
+            await using(var stock=Cmd(db,tx,"SELECT Warehouse,Quantity FROM dbo.POS365_ProductStock WITH(UPDLOCK,HOLDLOCK) WHERE ProductId=@id AND Quantity<>0 ORDER BY Warehouse",("@id",id)))
+            await using(var rd=await stock.ExecuteReaderAsync())
+                while(await rd.ReadAsync())stocked.Add("bodega "+rd.GetString(0)+": "+rd.GetDecimal(1).ToString("0.####",System.Globalization.CultureInfo.InvariantCulture));
+            if(stocked.Count>0)throw new ArgumentException("No se puede excluir: el artículo tiene inventario ("+string.Join(", ",stocked)+"). Déjelo en 0 antes de excluirlo.");
+            string code,barcode,name;
+            await using(var read=Cmd(db,tx,"SELECT Code,Barcode,Name FROM dbo.POS365_Product WHERE ProductId=@id",("@id",id)))
+            await using(var rd=await read.ExecuteReaderAsync()){await rd.ReadAsync();code=rd.GetString(0);barcode=rd.GetString(1);name=rd.GetString(2);}
+            var snapshot=new System.Text.Json.Nodes.JsonObject{["POS365_Product"]=await Rows(db,tx,"SELECT * FROM dbo.POS365_Product WHERE ProductId=@id",("@id",id))};
+            foreach(var table in ArticleOwnTables)
+                snapshot[table]=await Rows(db,tx,"SELECT * FROM dbo."+table+" WHERE ProductId=@id",("@id",id));
+            snapshot["POS365_ProductRestriction"]=await Rows(db,tx,"SELECT * FROM dbo.POS365_ProductRestriction WHERE Product=@key",("@key",key));
+            bool history;
+            await using(var check=Cmd(db,tx,"SELECT CASE WHEN "+string.Join(" OR ",ArticleHistoryTables.Select(t=>"EXISTS(SELECT 1 FROM dbo."+t+" WHERE ProductId=@id)"))+
+                " OR EXISTS(SELECT 1 FROM dbo.POS365_LotMovement WHERE ProductKey=@key) OR EXISTS(SELECT 1 FROM dbo.POS365_LotMovementEntry WHERE ProductKey=@key) THEN 1 ELSE 0 END",("@id",id),("@key",key)))
+                history=(int)(await check.ExecuteScalarAsync())! == 1;
+            await using(var archive=Cmd(db,tx,"""
+                INSERT dbo.POS365_ProductDeleted(DeletionId,ProductId,Code,Barcode,Name,SnapshotJson,KeptForHistory,DeletedBy)
+                VALUES(NEWID(),@id,@code,@barcode,@name,@snapshot,@history,@user)
+                """,("@id",id),("@code",code),("@barcode",barcode),("@name",name),("@snapshot",snapshot.ToJsonString()),("@history",history),("@user",context.User.Identity?.Name??"")))
+                await archive.ExecuteNonQueryAsync();
+            await using(var clear=Cmd(db,tx,string.Join(";",ArticleOwnTables.Select(t=>"DELETE dbo."+t+" WHERE ProductId=@id"))+";DELETE dbo.POS365_ProductRestriction WHERE Product=@key;",("@id",id),("@key",key)))
+                await clear.ExecuteNonQueryAsync();
+            // Sales, purchases and other movements point to the article, so its row stays for them, marked as
+            // excluded, with a code that frees the old ones and still says which article it was.
+            var placeholder=(code.Length>120?code[..120]:code)+" · excluido "+id.ToString("N");
+            await using(var remove=Cmd(db,tx,history
+                ?"UPDATE dbo.POS365_Product SET DeletedAt=SYSUTCDATETIME(),Code=@placeholder,Barcode=@placeholder WHERE ProductId=@id"
+                :"DELETE dbo.POS365_Product WHERE ProductId=@id",("@id",id),("@placeholder",placeholder)))
+                if(await remove.ExecuteNonQueryAsync()!=1)throw new CatalogConflict("El artículo cambió. Vuelva a buscarlo antes de excluirlo.");
+            await tx.CommitAsync();
+            return Results.Ok(new {deleted=true,code,name,keptForHistory=history});
+        }));
 
         app.MapGet("/api/catalog/products",(string? q,int? page)=>Guard(async()=>
         {
@@ -474,7 +556,7 @@ public static class CatalogApi
                     OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier=@q)
                     OR EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'referencia' AND f.FieldValue=@q))
                     THEN 1 ELSE 0 END AS Exact) x
-                WHERE @q=N'' OR CHARINDEX(@q,p.Name)>0 OR x.Exact=1
+                WHERE p.DeletedAt IS NULL AND (@q=N'' OR CHARINDEX(@q,p.Name)>0 OR x.Exact=1)
                 ORDER BY x.Exact DESC,p.Code OFFSET @offset ROWS FETCH NEXT 51 ROWS ONLY
                 """,("@q",query),("@offset",(p-1)*50));
             var rows=new List<object>();await using var reader=await cmd.ExecuteReaderAsync();
@@ -506,7 +588,7 @@ public static class CatalogApi
                 OUTER APPLY (SELECT TOP(1) f.FieldValue FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'fabricante' ORDER BY f.FieldIndex) fab
                 CROSS APPLY (SELECT CASE WHEN @q<>N'' AND (p.Code=@q OR p.Barcode=@q OR ref.FieldValue=@q
                     OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier=@q)) THEN 1 ELSE 0 END AS Exact) x
-                WHERE (@maker=N'' OR (@maker=N'__none__' AND ISNULL(fab.FieldValue,N'')=N'') OR fab.FieldValue=@maker) AND (@q=N'' OR ({name}) OR CHARINDEX(@q,p.Code)>0 OR CHARINDEX(@q,p.Barcode)>0 OR CHARINDEX(@q,ref.FieldValue)>0
+                WHERE p.DeletedAt IS NULL AND (@maker=N'' OR (@maker=N'__none__' AND ISNULL(fab.FieldValue,N'')=N'') OR fab.FieldValue=@maker) AND (@q=N'' OR ({name}) OR CHARINDEX(@q,p.Code)>0 OR CHARINDEX(@q,p.Barcode)>0 OR CHARINDEX(@q,ref.FieldValue)>0
                     OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND CHARINDEX(@q,i.Identifier)>0))
                 ORDER BY x.Exact DESC,p.Name,p.Code OFFSET @offset ROWS FETCH NEXT 20 ROWS ONLY
                 """,values.ToArray());
@@ -750,7 +832,7 @@ public static class CatalogApi
             VALUES(@id,@code,@barcode,@name,@cabys,@vat,@source)
             """:"""
             UPDATE dbo.POS365_Product SET Code=@code,Barcode=@barcode,Name=@name,Cabys=@cabys,IncludesVAT=@vat,UpdatedAt=SYSUTCDATETIME()
-            WHERE ProductId=@id AND Version=@version
+            WHERE ProductId=@id AND Version=@version AND DeletedAt IS NULL
             """;
         // SourceJson is an immutable copy of the imported original; edits affect relational columns.
         await using(var cmd=Cmd(db,tx,sql,("@id",p.Id),("@code",p.Code),("@barcode",p.Barcode),("@name",p.Name),("@cabys",p.Cabys),("@vat",p.IncludesVAT),("@source",p.Source?.GetRawText()??"{}"),("@version",p.Version is null?null:Convert.FromBase64String(p.Version))))
@@ -771,7 +853,7 @@ public static class CatalogApi
     static async Task<CatalogProduct?> Read(SqlConnection db,SqlTransaction tx,Guid id)
     {
         CatalogProduct p;
-        await using(var cmd=Cmd(db,tx,"SELECT Code,Barcode,Name,Cabys,IncludesVAT,Version,SourceJson FROM dbo.POS365_Product WHERE ProductId=@id",("@id",id)))
+        await using(var cmd=Cmd(db,tx,"SELECT Code,Barcode,Name,Cabys,IncludesVAT,Version,SourceJson FROM dbo.POS365_Product WHERE ProductId=@id AND DeletedAt IS NULL",("@id",id)))
         await using(var r=await cmd.ExecuteReaderAsync())
         {
             if(!await r.ReadAsync()) return null;

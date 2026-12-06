@@ -113,7 +113,7 @@ internal static partial class PosSalesApi
                     var key=Str(l["barcode"]);
                     await using var find=Cmd(db,tx,"""
                         SELECT TOP(1) ProductId,ISNULL(Barcode,N''),ISNULL(Code,N'') FROM dbo.POS365_Product
-                        WHERE ProductId=TRY_CONVERT(uniqueidentifier,@key) OR Barcode=@key OR Code=@key
+                        WHERE DeletedAt IS NULL AND (ProductId=TRY_CONVERT(uniqueidentifier,@key) OR Barcode=@key OR Code=@key)
                         ORDER BY CASE WHEN ProductId=TRY_CONVERT(uniqueidentifier,@key) THEN 0 WHEN Barcode=@key THEN 1 ELSE 2 END
                         """,("@key",SqlDbType.NVarChar,200,key));
                     await using var rd=await find.ExecuteReaderAsync(ct);

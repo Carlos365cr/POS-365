@@ -41,7 +41,7 @@ public static class ProductTaxApi
                     WHERE ProductId=@id;
                     IF @@ROWCOUNT=0
                       INSERT dbo.POS365_ProductTax(ProductId,TaxRate)
-                      SELECT ProductId,@rate FROM dbo.POS365_Product WHERE ProductId=@id;
+                      SELECT ProductId,@rate FROM dbo.POS365_Product WHERE ProductId=@id AND DeletedAt IS NULL;
                     """,db);
                 cmd.Parameters.Add("@id",SqlDbType.UniqueIdentifier).Value=id;
                 var rate=cmd.Parameters.Add("@rate",SqlDbType.Decimal);rate.Precision=7;rate.Scale=4;rate.Value=tax.Rate;

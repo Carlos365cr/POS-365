@@ -35,8 +35,8 @@ internal static class PurchaseRegistrationApi
                     await using var lookup = new SqlCommand("""
                         SELECT TOP(51) p.ProductId,p.Code,p.Barcode,p.Name,p.Cabys
                         FROM dbo.POS365_Product p
-                        WHERE p.Code=@code OR p.Barcode=@code OR EXISTS
-                        (SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier=@code)
+                        WHERE p.DeletedAt IS NULL AND (p.Code=@code OR p.Barcode=@code OR EXISTS
+                        (SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier=@code))
                         ORDER BY p.ProductId
                         """, db);
                     lookup.Parameters.Add("@code",SqlDbType.NVarChar,100).Value=code;

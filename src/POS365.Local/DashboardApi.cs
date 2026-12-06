@@ -38,6 +38,7 @@ internal static class DashboardApi
                     FROM dbo.POS365_Product p
                     LEFT JOIN dbo.POS365_ProductPrice pr ON pr.ProductId=p.ProductId AND pr.ListNumber=0
                     LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=p.ProductId
+                    WHERE p.DeletedAt IS NULL
                     ORDER BY p.Name
                     """,db){CommandTimeout=120})
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))

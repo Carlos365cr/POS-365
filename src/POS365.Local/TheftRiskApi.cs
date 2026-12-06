@@ -40,6 +40,7 @@ internal static class TheftRiskApi
                 await using(var cmd=new SqlCommand("""
                     SELECT p.ProductId,p.Code,p.Barcode,p.Name,r.[Level],r.Note,r.ReviewedAt,r.Active,r.AnnulledAt
                     FROM dbo.POS365_Product p LEFT JOIN dbo.POS365_TheftRisk r ON r.ProductId=p.ProductId
+                    WHERE p.DeletedAt IS NULL
                     ORDER BY p.Name
                     """,db){CommandTimeout=120})
                 await using(var rd=await cmd.ExecuteReaderAsync(ct))
@@ -77,7 +78,7 @@ internal static class TheftRiskApi
                 using(var bulk=new SqlBulkCopy(db,SqlBulkCopyOptions.Default,tx){DestinationTableName="#u"})
                     await bulk.WriteToServerAsync(rows,ct);
                 await using var cmd=new SqlCommand("""
-                    IF EXISTS(SELECT 1 FROM #u u WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_Product p WHERE p.ProductId=u.ProductId)) THROW 51023,'Producto inexistente',1;
+                    IF EXISTS(SELECT 1 FROM #u u WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_Product p WHERE p.ProductId=u.ProductId AND p.DeletedAt IS NULL)) THROW 51023,'Producto inexistente',1;
                     DECLARE @now datetime2=SYSUTCDATETIME();
                     UPDATE r SET [Level]=CASE WHEN u.Active=1 THEN u.[Level] ELSE r.[Level] END,Note=CASE WHEN u.Active=1 THEN u.Note ELSE r.Note END,
                            ReviewedAt=CASE WHEN u.Active=1 THEN @now ELSE r.ReviewedAt END,Active=u.Active,AnnulledAt=CASE WHEN u.Active=1 THEN NULL ELSE @now END,

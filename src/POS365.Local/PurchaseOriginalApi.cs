@@ -119,7 +119,7 @@ internal static partial class PurchaseOriginalApi
                 await db.OpenAsync(ct);
                 var found=new List<JsonObject>();
                 foreach(var chunk in list.Chunk(100))
-                    found.AddRange(await Products(db,"WHERE p.ProductId IN("+string.Join(",",chunk.Select((_,i)=>"@g"+i))+")",chunk.Select((g,i)=>("@g"+i,(object?)g)).ToArray(),ct));
+                    found.AddRange(await Products(db,"WHERE p.DeletedAt IS NULL AND p.ProductId IN("+string.Join(",",chunk.Select((_,i)=>"@g"+i))+")",chunk.Select((g,i)=>("@g"+i,(object?)g)).ToArray(),ct));
                 return Results.Ok(new{items=found});
             }
             if(code.Length==0&&q.Length==0)return Results.Ok(new{items=System.Array.Empty<object>()});
@@ -131,8 +131,8 @@ internal static partial class PurchaseOriginalApi
                  UNION SELECT ProductId FROM dbo.POS365_ProductField WHERE Section=N'General' AND FieldName=N'referencia' AND FieldValue=@v)
                 """;
             var items=code.Length>0
-                ?await Products(db,"WHERE "+exact+" ORDER BY p.Code",[("@v",code)],ct)
-                :await Products(db,"WHERE CHARINDEX(@v,p.Name)>0 OR "+exact+" ORDER BY CASE WHEN "+exact+" THEN 0 ELSE 1 END,p.Name",[("@v",q)],ct);
+                ?await Products(db,"WHERE p.DeletedAt IS NULL AND "+exact+" ORDER BY p.Code",[("@v",code)],ct)
+                :await Products(db,"WHERE p.DeletedAt IS NULL AND (CHARINDEX(@v,p.Name)>0 OR "+exact+") ORDER BY CASE WHEN "+exact+" THEN 0 ELSE 1 END,p.Name",[("@v",q)],ct);
             return Results.Ok(new{items});
         });
         // Archivo… (Excel): the articles of every code of the sheet in one request, before the rows are matched.
@@ -145,7 +145,7 @@ internal static partial class PurchaseOriginalApi
             {
                 var names=string.Join(",",chunk.Select((_,i)=>"@c"+i));
                 // UNION of indexed searches instead of OR across tables: about 0.3 s instead of 5 s per 50 codes.
-                var filter="WHERE p.ProductId IN(SELECT ProductId FROM dbo.POS365_Product WHERE Code IN("+names+") UNION SELECT ProductId FROM dbo.POS365_Product WHERE Barcode IN("+names+")"+
+                var filter="WHERE p.DeletedAt IS NULL AND p.ProductId IN(SELECT ProductId FROM dbo.POS365_Product WHERE Code IN("+names+") UNION SELECT ProductId FROM dbo.POS365_Product WHERE Barcode IN("+names+")"+
                     " UNION SELECT ProductId FROM dbo.POS365_ProductIdentifier WHERE Identifier IN("+names+")"+
                     " UNION SELECT ProductId FROM dbo.POS365_ProductField WHERE Section=N'General' AND FieldName=N'referencia' AND FieldValue IN("+names+"))";
                 foreach(var item in await Products(db,filter,chunk.Select((c,i)=>("@c"+i,(object?)c)).ToArray(),ct,1000))
@@ -289,7 +289,7 @@ internal static partial class PurchaseOriginalApi
             number++;
             if(node is not JsonObject line)throw new ArgumentException("Línea "+number+" inválida.");
             if(!Guid.TryParse(Str(line["lotProductKey"]),out var product))throw new ArgumentException("Línea "+number+": el código no corresponde a un artículo de SQL.");
-            await using(var exists=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_Product WHERE ProductId=@id",("@id",product)))
+            await using(var exists=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_Product WHERE ProductId=@id AND DeletedAt IS NULL",("@id",product)))
                 if((int)(await exists.ExecuteScalarAsync(ct))! == 0)throw new ArgumentException("Línea "+number+": el artículo ya no existe en SQL.");
             var qty=Number(line["quantity"])*direction;var cost=Number(line["cost"]);var d1=Number(line["discount1"])??0;var d2=Number(line["discount2"])??0;var rate=Number(line["vatRate"]);
             if(qty is not > 0||qty>1_000_000_000||cost is not >= 0||d1 is < 0 or > 100||d2 is < 0 or > 100||rate is not (>= 0 and <= 1))

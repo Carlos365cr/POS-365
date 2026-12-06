@@ -74,7 +74,7 @@ public static class PosDraftApi
                         FROM dbo.POS365_Product p WITH (HOLDLOCK)
                         INNER JOIN dbo.POS365_ProductPrice r ON r.ProductId=p.ProductId AND r.ListNumber=0
                         LEFT JOIN dbo.POS365_ProductTax t ON t.ProductId=p.ProductId
-                        WHERE p.ProductId=@id
+                        WHERE p.ProductId=@id AND p.DeletedAt IS NULL
                         """, db, tx);
                     lookup.Parameters.Add("@id", SqlDbType.UniqueIdentifier).Value = line.ProductId;
                     await using var reader = await lookup.ExecuteReaderAsync(ct);

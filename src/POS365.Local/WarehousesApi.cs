@@ -56,7 +56,7 @@ internal static class WarehousesApi
                 }
                 // The new warehouse starts with its inventory: one row with 0 units for every article.
                 int rows0;
-                await using(var stock=new SqlCommand("INSERT dbo.POS365_ProductStock(ProductId,Warehouse,Quantity) SELECT p.ProductId,@code,0 FROM dbo.POS365_Product p WHERE NOT EXISTS(SELECT 1 FROM dbo.POS365_ProductStock s WHERE s.ProductId=p.ProductId AND s.Warehouse=@code)",db,tx){CommandTimeout=120})
+                await using(var stock=new SqlCommand("INSERT dbo.POS365_ProductStock(ProductId,Warehouse,Quantity) SELECT p.ProductId,@code,0 FROM dbo.POS365_Product p WHERE p.DeletedAt IS NULL AND NOT EXISTS(SELECT 1 FROM dbo.POS365_ProductStock s WHERE s.ProductId=p.ProductId AND s.Warehouse=@code)",db,tx){CommandTimeout=120})
                 {
                     stock.Parameters.Add("@code",SqlDbType.NVarChar,200).Value=code;
                     rows0=await stock.ExecuteNonQueryAsync(ct);

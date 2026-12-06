@@ -46,7 +46,7 @@ internal static class FmgApi
                 foreach(var id in add.Distinct())
                 {
                     await using var cmd=new SqlCommand("""
-                        IF NOT EXISTS(SELECT 1 FROM dbo.POS365_Product WHERE ProductId=@id) THROW 51020,'Producto inexistente',1;
+                        IF NOT EXISTS(SELECT 1 FROM dbo.POS365_Product WHERE ProductId=@id AND DeletedAt IS NULL) THROW 51020,'Producto inexistente',1;
                         IF NOT EXISTS(SELECT 1 FROM dbo.POS365_FmgProduct WITH (UPDLOCK,HOLDLOCK) WHERE ProductId=@id)
                          INSERT dbo.POS365_FmgProduct(ProductId,AddedAt,AddedBy) VALUES(@id,SYSUTCDATETIME(),@user);
                         """,db,tx);
@@ -71,7 +71,7 @@ internal static class FmgApi
             code=(code??"").Trim();name=(name??"").Trim();
             if(code.Length>100||name.Length>250)return Results.BadRequest(new {error="Búsqueda demasiado larga."});
             const string where="""
-                WHERE (@code=N'' OR p.Code LIKE @codeLike OR p.Barcode LIKE @codeLike OR p.Cabys LIKE @codeLike
+                WHERE p.DeletedAt IS NULL AND (@code=N'' OR p.Code LIKE @codeLike OR p.Barcode LIKE @codeLike OR p.Cabys LIKE @codeLike
                        OR EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i WHERE i.ProductId=p.ProductId AND i.Identifier LIKE @codeLike)
                        OR EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=p.ProductId AND f.Section=N'General' AND f.FieldName=N'referencia' AND f.FieldValue LIKE @codeLike))
                   AND (@name=N'' OR p.Name COLLATE Latin1_General_CI_AI LIKE @nameLike COLLATE Latin1_General_CI_AI)

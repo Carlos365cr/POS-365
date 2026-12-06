@@ -74,6 +74,7 @@ internal static class RestrictionsApi
                     FROM dbo.POS365_Product p
                     LEFT JOIN dbo.POS365_ProductField f ON f.ProductId=p.ProductId AND f.Section=N'General'
                         AND f.FieldName IN(N'proveedor',N'fabricante',N'categoria1',N'categoria2',N'categoria3',N'categoria4')
+                    WHERE p.DeletedAt IS NULL
                     GROUP BY p.ProductId,p.Barcode,p.Code,p.Name
                     ORDER BY p.Name
                     """,db){CommandTimeout=120})
@@ -132,7 +133,7 @@ internal static class RestrictionsApi
                 {
                     var ids=chunk.Select(x=>Guid.TryParse(x,out var g)?g:Guid.Empty).Where(g=>g!=Guid.Empty).ToArray();
                     if(ids.Length==0)continue;
-                    await using var cmd=new SqlCommand("SELECT ProductId,CASE WHEN Barcode<>N'' THEN Barcode ELSE Code END,Name FROM dbo.POS365_Product WHERE ProductId IN ("+
+                    await using var cmd=new SqlCommand("SELECT ProductId,CASE WHEN Barcode<>N'' THEN Barcode ELSE Code END,Name FROM dbo.POS365_Product WHERE DeletedAt IS NULL AND ProductId IN ("+
                         string.Join(',',ids.Select((_,i)=>"@p"+i))+")",db,tx);
                     for(var i=0;i<ids.Length;i++)cmd.Parameters.Add("@p"+i,SqlDbType.UniqueIdentifier).Value=ids[i];
                     await using var rd=await cmd.ExecuteReaderAsync(ct);

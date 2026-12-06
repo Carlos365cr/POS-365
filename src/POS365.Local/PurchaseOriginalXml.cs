@@ -189,7 +189,7 @@ internal static partial class PurchaseOriginalApi
                 keyText=made.Id.ToString();line["xmlProductId"]=keyText;line["lotProductKey"]=keyText;line["code"]=made.Code;
             }
             if(!Guid.TryParse(keyText,out var product))throw new ArgumentException("Línea "+n+": "+Str(source["providerCode"])+" no tiene artículo. Vuelva a cargar el XML y créelo cuando la pantalla lo pregunte.");
-            await using(var exists=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_Product WHERE ProductId=@id",("@id",product)))
+            await using(var exists=Cmd(db,tx,"SELECT COUNT(*) FROM dbo.POS365_Product WHERE ProductId=@id AND DeletedAt IS NULL",("@id",product)))
                 if((int)(await exists.ExecuteScalarAsync(ct))! == 0)throw new ArgumentException("Línea "+n+": el artículo ya no existe en SQL.");
             var factorValue=Number(line["xmlBoxFactor"])??1;
             if(factorValue is < 1 or > 100000||factorValue!=Math.Floor(factorValue))throw new ArgumentException("Línea "+n+": configurá la cantidad por caja del artículo.");

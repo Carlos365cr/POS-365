@@ -188,6 +188,11 @@ async function sqlArticleLoad(id){
  sqlNativeCurrent=data;
  if(priceForm.elements.sqlTaxRate)
    priceForm.elements.sqlTaxRate.value=t.rate??'';
+ // Searched with Exclusión selected: it stays selected, ready to exclude this article.
+ if(getArticleOperation()==='exclusion'){
+  sqlArticleStatus('Artículo '+p.code+' cargado. Pulse Procesar para excluirlo.');
+  return;
+ }
  setArticleOperation('modificacion');
  sqlArticleStatus('Artículo '+p.code+' cargado desde SQL. Edite y pulse Procesar.');
 }
@@ -287,7 +292,24 @@ async function saveSqlArticle(event){
  try{
   const mode=getArticleOperation();
   if(mode==='consulta')throw Error('Modo Consulta: use Buscar artículo.');
-  if(mode==='exclusion')throw Error('La exclusión SQL aún no está habilitada.');
+  // Exclusión: only an article with no stock (the server checks it). It leaves every screen, its full
+  // record stays in SQL, and including it again later creates a new article.
+  if(mode==='exclusion'){
+   if(!sqlNativeCurrent)throw Error('Primero busque el artículo que desea excluir.');
+   const current=sqlNativeCurrent.product;
+   if(!await pos365Confirm('¿Excluir el artículo '+current.code+' · '+current.name+'? Se quitará del sistema y no aparecerá en ninguna pantalla. Si después lo vuelve a incluir, se crea como un artículo nuevo.'))return;
+   const result=await sqlArticleRequest(sqlCatalogUrl+'native/'+current.id+'/delete',{
+     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({version:current.version})});
+   document.dispatchEvent(new CustomEvent('pos365:product-changed',{detail:{id:current.id,source:'articulos',deleted:true}}));
+   clearTrialArticle();
+   applyCategoryDefaults();
+   sqlNativeCurrent=null;
+   setArticleOperation('exclusion');
+   root.querySelector('#art-buscar').value='';
+   focusArticleSearch();
+   sqlArticleStatus('Artículo '+result.code+' excluido. Ya no aparece en el sistema; su información queda guardada en SQL.');
+   return;
+  }
   if(mode==='modificacion'&&!sqlNativeCurrent)
     throw Error('Primero busque el artículo en SQL para obtener su versión de edición.');
   if(mode==='inclusion'&&sqlNativeCurrent)

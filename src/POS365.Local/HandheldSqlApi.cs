@@ -24,11 +24,11 @@ public static class HandheldSqlApi
                     FROM dbo.POS365_Product x
                     LEFT JOIN dbo.POS365_ProductPrice r ON x.ProductId=r.ProductId AND r.ListNumber=0
                     LEFT JOIN dbo.POS365_ProductExtended e ON e.ProductId=x.ProductId
-                    WHERE @q=N'' OR x.Code=@q OR x.Barcode=@q OR
+                    WHERE x.DeletedAt IS NULL AND (@q=N'' OR x.Code=@q OR x.Barcode=@q OR
                           EXISTS(SELECT 1 FROM dbo.POS365_ProductField f WHERE f.ProductId=x.ProductId AND f.Section=N'General' AND f.FieldName IN(N'referencia',N'proveedor',N'sku') AND CHARINDEX(@q,f.FieldValue)>0) OR
                           CHARINDEX(@q,x.Name)>0 OR
                           EXISTS(SELECT 1 FROM dbo.POS365_ProductIdentifier i
-                                 WHERE i.ProductId=x.ProductId AND i.Identifier=@q)
+                                 WHERE i.ProductId=x.ProductId AND i.Identifier=@q))
                     ORDER BY x.Name,x.Code
                     OFFSET @offset ROWS FETCH NEXT @take ROWS ONLY
                     """;
