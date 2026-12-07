@@ -78,6 +78,8 @@ def replace(old,new):
  if s.count(old)!=1: raise RuntimeError('Original POS changed; review integration anchor: '+old[:90])
  s=s.replace(old,new)
 replace('connect-src blob: data:;',"connect-src 'self' blob: data:;")
+# Imprimir · Vista previa shows the document's PDF (a blob: made by the page itself) in a frame; nothing else may be framed.
+replace("frame-src 'none';","frame-src blob:;")
 replace('globalThis.cediEntryModule = initialGlobals.entryModule;',"globalThis.cediEntryModule = null;")
 replace('function initializePos(){', '''function initializePos(){
 let sqlBusy=false, sqlSearchSequence=0;
@@ -2103,7 +2105,7 @@ s=s[:_head]+'<script>'+(root/'scripts/native-purchase-attachments.js').read_text
 replace('<input name="compraAdjunto" type="file">','<input name="compraAdjunto" type="file" multiple>')
 replace("function discardPurchaseDraft(persist=true){","function discardPurchaseDraft(persist=true){window.sqlPurchaseAttachmentsReset?.();")
 replace(" purchasesMain.querySelector('[data-purchase-status]').textContent='Modificando compra '+record.sequence"," window.sqlPurchaseAttachmentsLoad?.(record);\n purchasesMain.querySelector('[data-purchase-status]').textContent='Modificando compra '+record.sequence")
-replace("modes[0].onchange=returnToInclusion;modes[1].onclick=()=>openSelector('consult');","modes[0].onchange=returnToInclusion;modes[1].onclick=()=>openSelector('consult');window.sqlPurchaseAttachmentsView?.(view,record);if(!excluding){const resend=view.querySelector('[data-purchase-process]');resend.disabled=false;resend.textContent='Reenviar al correo';resend.onclick=()=>purchasesMain.dispatchEvent(new CustomEvent('purchase-request-resend',{detail:{record,view}}));}")
+replace("modes[0].onchange=returnToInclusion;modes[1].onclick=()=>openSelector('consult');","modes[0].onchange=returnToInclusion;modes[1].onclick=()=>openSelector('consult');window.sqlPurchaseAttachmentsView?.(view,record);if(!excluding){const resend=view.querySelector('[data-purchase-process]');resend.disabled=false;resend.textContent='Reenviar al correo';resend.onclick=()=>purchasesMain.dispatchEvent(new CustomEvent('purchase-request-resend',{detail:{record,view}}));if(!view.querySelector('[data-doc-print-group]'))documentPrintControls(resend,()=>({descriptor:{kind:'purchase',id:record.id},title:record.sequence+' · '+(record.supplier?.name||'')}));}")
 # Consulta · Reenviar (in place of Procesar): the same window as after Procesar (moved into the visible Consulta
 # copy while open, since the Compras screen is hidden), with the document's PDF, XML and
 # the mail panel; nothing is sent until Enviar / Reenviar is pressed there.
@@ -2510,8 +2512,42 @@ else:
  # Reenviar al correo in Consultar of Control de salidas, CXP and CXC (Compras and Devoluciones already have it in
  # place of Procesar): the mail panel in its own window, with the correos of Administración → Envío por correo for that
  # kind of document already written (CXC: the client's Correo). Nothing is sent until Enviar is pressed there.
+ # Beside it, Imprimir with Vista previa (remembered in this browser): the same PDF, shown first in a window with
+ # Imprimir when Vista previa is marked, or sent straight to the print window when it is not.
  for old,new in [("function documentMailPanel(parent,descriptor,address='',automatic=false){",
-                  """async function documentMailResend(descriptor,title,address=''){
+                  """async function documentPrint(descriptor,title,preview,group){
+ const button=group?.querySelector('[data-doc-print]'),status=group?.querySelector('[data-doc-print-status]');if(button?.disabled)return;
+ if(button)button.disabled=true;if(status)status.textContent='Preparando PDF…';
+ try{
+  const result=await documentServiceRequest('pos365-document-mail',{action:'pdf',...descriptor});
+  const bytes=Uint8Array.from(atob(result.pdf),c=>c.charCodeAt(0)),url=URL.createObjectURL(new Blob([bytes],{type:'application/pdf'}));
+  const printFrame=frame=>{try{frame.contentWindow.focus();frame.contentWindow.print();}catch{window.open(url,'_blank');}};
+  if(preview){
+   let d=document.getElementById('pos365-print-preview');
+   if(!d){d=document.createElement('dialog');d.id='pos365-print-preview';d.className='cabys-dialog';d.style.cssText='width:min(900px,96vw);max-width:96vw;height:92vh;max-height:92vh;padding:12px;box-sizing:border-box;flex-direction:column;gap:8px';d.setAttribute('aria-labelledby','pos365-print-preview-title');
+    d.innerHTML='<header style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3 id="pos365-print-preview-title" style="margin:0">Vista previa</h3><div style="display:flex;gap:6px"><button type="button" class="primary" data-preview-print>Imprimir</button><button type="button" data-preview-close>Cerrar</button></div></header><p data-preview-title style="margin:0;font-weight:600"></p><iframe data-preview-frame title="Vista previa del documento" style="flex:1;min-height:0;width:100%;border:1px solid #ccd8d0;border-radius:6px;background:#fff"></iframe>';
+    d.querySelector('[data-preview-close]').onclick=()=>d.close();d.querySelector('[data-preview-print]').onclick=()=>printFrame(d.querySelector('[data-preview-frame]'));
+    d.addEventListener('close',()=>{d.style.display='';const frame=d.querySelector('[data-preview-frame]'),old=frame.src;frame.src='about:blank';if(old.startsWith('blob:'))setTimeout(()=>URL.revokeObjectURL(old),1000);});
+    (document.getElementById('articulos-cedi')||document.body).append(d);}
+   d.querySelector('[data-preview-title]').textContent=title;d.querySelector('[data-preview-frame]').src=url;
+   if(!d.open)d.showModal();d.style.display='flex';d.querySelector('[data-preview-print]').focus();if(status)status.textContent='';
+  }else{
+   const paper=document.createElement('iframe');paper.title='Impresión';paper.style.cssText='position:fixed;right:0;bottom:0;width:1px;height:1px;border:0;opacity:0';
+   paper.onload=()=>setTimeout(()=>printFrame(paper),500);paper.src=url;document.body.append(paper);
+   setTimeout(()=>{paper.remove();URL.revokeObjectURL(url);},600000);if(status)status.textContent='';
+  }
+ }catch(error){if(status)status.textContent=error.message||'No se pudo preparar el PDF.';}
+ finally{if(button)button.disabled=false;}
+}
+function documentPrintControls(anchor,current){
+ const box=document.createElement('span');box.dataset.docPrintGroup='';box.style.cssText='display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap';
+ box.innerHTML='<button type="button" data-doc-print>Imprimir</button><label style="display:inline-flex;flex-direction:row;align-items:center;gap:4px;margin:0;font-weight:normal;white-space:nowrap"><input type="checkbox" data-doc-print-preview style="width:auto;min-height:0;margin:0;display:inline-block">Vista previa</label><span data-doc-print-status role="status" style="font-size:12px"></span>';
+ const check=box.querySelector('[data-doc-print-preview]');try{check.checked=localStorage.getItem('pos365.printPreview')==='1';}catch{}
+ check.onchange=()=>{try{localStorage.setItem('pos365.printPreview',check.checked?'1':'0');}catch{}};
+ box.querySelector('[data-doc-print]').onclick=()=>{const c=current();if(c)documentPrint(c.descriptor,c.title,check.checked,box);};
+ anchor.after(box);return box;
+}
+async function documentMailResend(descriptor,title,address=''){
  let d=document.getElementById('pos365-mail-resend');
  if(!d){d=document.createElement('dialog');d.id='pos365-mail-resend';d.className='cabys-dialog';d.style.cssText='max-width:min(560px,94vw);width:560px';d.setAttribute('aria-labelledby','pos365-mail-resend-title');
   d.innerHTML='<header style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3 id="pos365-mail-resend-title" style="margin:0">Reenviar al correo</h3><button type="button" data-mail-resend-close>Cerrar</button></header><p data-mail-resend-detail style="margin:10px 0 0;font-weight:600"></p><div data-mail-resend-body></div>';
@@ -2527,20 +2563,23 @@ function documentMailPanel(parent,descriptor,address='',automatic=false){"""),
                   """installCashOutExports(panel);
 {const clear=panel.querySelector('[data-cash-clear]'),resend=document.createElement('button');resend.type='button';resend.textContent='Reenviar al correo';resend.hidden=true;resend.dataset.cashResend='';clear.after(resend);
  const current=()=>{const seq=panel.querySelector('[data-cash-sequence]').value.trim();return panel.querySelector('[name=cash-operation][value=consultar]').checked&&seq?cashOutEntries.find(r=>r.sequence===seq):null;};
- const sync=()=>{resend.hidden=!current();};for(const type of ['change','input'])panel.addEventListener(type,sync);panel.addEventListener('click',()=>setTimeout(sync,0));
+ const print=documentPrintControls(resend,()=>{const r=current();return r&&{descriptor:{kind:'cash-out',id:r.sequence},title:'Salida '+r.sequence+' · '+(r.contactName||'')};});
+ const sync=()=>{resend.hidden=print.hidden=!current();};sync();for(const type of ['change','input'])panel.addEventListener(type,sync);panel.addEventListener('click',()=>setTimeout(sync,0));
  resend.onclick=()=>{const r=current();if(r)documentMailResend({kind:'cash-out',id:r.sequence},'Salida '+r.sequence+' · '+(r.contactName||''));};}
 """),
                  ("recordSelect.onchange=()=>loadRecord(recordSelect.value);",
                   """recordSelect.onchange=()=>loadRecord(recordSelect.value);
 {const reset=root.querySelector('[data-reset]'),resend=document.createElement('button');resend.type='button';resend.className='cursor-interaction';resend.textContent='Reenviar al correo';resend.hidden=true;resend.dataset.cxpResend='';reset.after(resend);
  const current=()=>mode==='consult'&&editingId?payments.find(p=>p.id===editingId):null;
- const sync=()=>{resend.hidden=!current();};root.addEventListener('change',sync);root.addEventListener('click',()=>setTimeout(sync,0));
+ const print=documentPrintControls(resend,()=>{const p=current();return p&&{descriptor:{kind:'cxp-payment',id:p.id},title:'Pago CXP '+p.id+' · '+providerName(p.supplier)};});
+ const sync=()=>{resend.hidden=print.hidden=!current();};sync();root.addEventListener('change',sync);root.addEventListener('click',()=>setTimeout(sync,0));
  resend.onclick=()=>{const p=current();if(p)documentMailResend({kind:'cxp-payment',id:p.id},'Pago CXP '+p.id+' · '+providerName(p.supplier));};}
 """),
                  (" q('[data-rx-preview]').onclick=()=>{if(chosen)preview(chosen);};",
                   """ q('[data-rx-preview]').onclick=()=>{if(chosen)preview(chosen);};
  {const clear=q('[data-rx-clear]'),resend=document.createElement('button');resend.type='button';resend.textContent='Reenviar al correo';resend.hidden=true;resend.dataset.rxResend='';clear.after(resend);
-  const sync=()=>{resend.hidden=!(mode==='consulta'&&chosen);};form.addEventListener('change',sync);main.addEventListener('click',()=>setTimeout(sync,0));
+  const print=documentPrintControls(resend,()=>mode==='consulta'&&chosen?{descriptor:{kind:'cxc-receipt',id:chosen.id,version:chosen.version},title:'Recibo '+chosen.id+' · '+(chosen.clientName||'')}:null);
+  const sync=()=>{resend.hidden=print.hidden=!(mode==='consulta'&&chosen);};sync();form.addEventListener('change',sync);main.addEventListener('click',()=>setTimeout(sync,0));
   resend.onclick=()=>{if(mode==='consulta'&&chosen)documentMailResend({kind:'cxc-receipt',id:chosen.id,version:chosen.version},'Recibo '+chosen.id+' · '+(chosen.clientName||''),chosen.email||'');};}""")]:
   assert s.count(old)==1,(s.count(old),old[:80])
   s=s.replace(old,new)
