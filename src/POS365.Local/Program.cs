@@ -34,8 +34,14 @@ var raw = builder.Configuration.GetConnectionString("Pos365");
 if (string.IsNullOrWhiteSpace(raw))
     throw new InvalidOperationException("Configure ConnectionStrings__Pos365 mediante scripts/Iniciar-Local.ps1.");
 var cs = new SqlConnectionStringBuilder(raw);
-if (!string.Equals(cs.InitialCatalog, "POS365_DEV", StringComparison.OrdinalIgnoreCase))
-    throw new InvalidOperationException("Esta fase solo permite la base POS365_DEV.");
+var isDevelopmentDatabase = string.Equals(cs.InitialCatalog, "POS365_DEV", StringComparison.OrdinalIgnoreCase);
+// Existing supermarket databases are supported in IIS only. Development and administrative
+// initialization commands remain isolated from supermarket data.
+var isSupermarketDatabase = System.Text.RegularExpressions.Regex.IsMatch(
+    cs.InitialCatalog, @"\A[\p{L}\p{N}][\p{L}\p{N}_-]*_365\z",
+    System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+if (!isDevelopmentDatabase && (!iisStaging || initialize || setupAdmin || resetAdmin || !isSupermarketDatabase))
+    throw new InvalidOperationException("Use POS365_DEV para desarrollo e inicializacion, o una base existente NOMBRE_365 para IIS.");
 cs.ConnectTimeout = 5;
 if (resetAdmin)
 {
@@ -149,7 +155,7 @@ app.MapGet("/health/ready", async (CancellationToken ct) =>
         await using var command = new SqlCommand("SELECT MAX(Version) FROM dbo.POS365_SchemaVersion", connection);
         var version = await command.ExecuteScalarAsync(ct);
         return version is int n && n >= 12
-            ? Results.Ok(new { status = "ok", database = "POS365_DEV", schemaVersion = n })
+            ? Results.Ok(new { status = "ok", database = connection.Database, schemaVersion = n })
             : Results.Json(new { status = "pending", message = "Inicialice el esquema." }, statusCode: 503);
     }
     catch (SqlException ex)
