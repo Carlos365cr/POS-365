@@ -7,13 +7,16 @@ using static CxcApi;
 
 // The PDF of a purchase or a purchase return (WhatsApp copy, Envío por correo and the PDF button of Compras):
 // landscape letter page with the company band, supplier and invoice boxes, the lines in a table and the totals.
-// The other documents keep the text PDF of Pdf(lines).
+// Control de salidas and Pago CXP use VoucherPdf.cs; the other documents keep the text PDF of Pdf(lines).
 internal static partial class WhatsappApi
 {
     internal static byte[] DocumentPdf(string kind,JsonObject payload,Presentation doc,IReadOnlyDictionary<string,string>? warehouses=null,IReadOnlyDictionary<string,string>? supplierCodes=null)
     {
         if(kind is "purchase" or "purchase-return")
             try{return PurchasePdf(payload,warehouses,supplierCodes);}catch(Exception ex) when(ex is InvalidOperationException or FormatException or JsonException or ArgumentException){}
+        // Control de salidas and Pago CXP have their own vouchers (VoucherPdf.cs).
+        if(kind is "cash-out" or "cxp-payment")
+            try{return kind=="cash-out"?CashOutPdf(payload):CxpPaymentPdf(payload);}catch(Exception ex) when(ex is InvalidOperationException or FormatException or JsonException or ArgumentException or IndexOutOfRangeException){}
         return Pdf(doc.Lines);
     }
 
