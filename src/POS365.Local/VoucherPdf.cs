@@ -315,16 +315,20 @@ internal static partial class WhatsappApi
             c.Text(VoucherCanvas.Fit(Dash(data[i].Value),8.5,cw-120,true),px+cw-14,ry,8.5,true,Ink,1);
         }
 
-        // Invoices paid.
+        // Invoices paid: Monto original, Abonos anteriores (active payments made before this one), Este abono and Saldo.
+        // Copies saved before these amounts were kept show a dash for them.
         var y=cy+ch+26.0;
-        const double cNum=34,cAmount=150;var cDoc=CW-cNum-cAmount;
+        const double cNum=26,cMoney=94;var cDoc=CW-cNum-4*cMoney;
+        string[] heads=["MONTO ORIGINAL","ABONOS ANTERIORES","ESTE ABONO","SALDO"];
+        static string Plain(double cents)=>Money(cents,"CRC").Replace("CRC ","");
+        double Col(int k)=>M+cNum+cDoc+(k+1)*cMoney-10;
         void Head()
         {
-            c.Round(M,y,CW,22,5,Navy);
-            c.Text("#",M+cNum-10,y+7,8,true,White,1);
-            c.Text("FACTURA / DOCUMENTO",M+cNum+8,y+7,8,true,White);
-            c.Text("MONTO ABONADO",Right-12,y+7,8,true,White,1);
-            y+=22;
+            c.Round(M,y,CW,24,5,Navy);
+            c.Text("#",M+cNum-8,y+8.5,7.5,true,White,1);
+            c.Text("FACTURA / DOCUMENTO",M+cNum+6,y+8.5,7.5,true,White);
+            for(var k=0;k<heads.Length;k++)c.Text(heads[k],Col(k),y+8.5,k==2?7.5:6.8,true,k==2?TealLight:White,1);
+            y+=24;
         }
         void Footer()
         {
@@ -341,20 +345,43 @@ internal static partial class WhatsappApi
             c.Text("Pago a proveedor N.º "+number+" (continuación)",Right,17,10,true,White,1);
             y=70;
         }
-        c.Text("FACTURAS ABONADAS",M,y,8,true,Navy);
+        c.Text("FACTURAS ABONADAS · "+(currency=="USD"?"DÓLARES (USD)":"COLONES (CRC)"),M,y,8,true,Navy);
         c.Text(invoices.Count==1?"1 factura":invoices.Count+" facturas",Right,y,8,false,Muted,1);
         y+=16;Head();
         const double rowH=21;
+        double sumOriginal=0,sumPrevious=0,sumPaid=0,sumBalance=0;var complete=true;
         for(var i=0;i<invoices.Count;i++)
         {
             if(y+rowH>Bottom){Continue();Head();}
+            var inv=invoices[i];
+            var paid=Math.Round(Num(inv["amount"])*100,MidpointRounding.AwayFromZero);
+            var hasOriginal=inv["original"] is not null;
+            var original=Math.Round(Num(inv["original"])*100,MidpointRounding.AwayFromZero);
+            var previous=Math.Round(Num(inv["previous"])*100,MidpointRounding.AwayFromZero);
+            var balance=original-previous-paid;
+            if(hasOriginal){sumOriginal+=original;sumPrevious+=previous;sumBalance+=balance;}else complete=false;
+            sumPaid+=paid;
             if(i%2==1)c.Box(M,y,CW,rowH,Stripe);
-            c.Text((i+1).ToString(CultureInfo.InvariantCulture),M+cNum-10,y+6.5,9,false,Muted,1);
-            c.Text(VoucherCanvas.Fit(Dash(JsText(invoices[i]["number"])),9,cDoc-16),M+cNum+8,y+6.5,9,false,Ink);
-            c.Text(Money(Math.Round(Num(invoices[i]["amount"])*100,MidpointRounding.AwayFromZero),currency),Right-12,y+6.5,9,true,Ink,1);
+            c.Text((i+1).ToString(CultureInfo.InvariantCulture),M+cNum-8,y+6.5,8.5,false,Muted,1);
+            c.Text(VoucherCanvas.Fit(Dash(JsText(inv["number"])),8.5,cDoc-10),M+cNum+6,y+6.5,8.5,false,Ink);
+            c.Text(hasOriginal?Plain(original):"-",Col(0),y+6.5,8.5,false,Ink,1);
+            c.Text(hasOriginal?Plain(previous):"-",Col(1),y+6.5,8.5,false,Ink,1);
+            c.Text(Plain(paid),Col(2),y+6.5,8.5,true,Navy,1);
+            c.Text(hasOriginal?Plain(balance):"-",Col(3),y+6.5,8.5,true,Ink,1);
             y+=rowH;c.Line(M,y,Right,y,Rule,0.4);
         }
-        if(invoices.Count==0){c.Text("Sin facturas registradas.",M+cNum+8,y+6.5,9,false,Muted);y+=rowH;c.Line(M,y,Right,y,Rule,0.4);}
+        if(invoices.Count==0){c.Text("Sin facturas registradas.",M+cNum+6,y+6.5,9,false,Muted);y+=rowH;c.Line(M,y,Right,y,Rule,0.4);}
+        else
+        {
+            if(y+rowH>Bottom){Continue();Head();}
+            c.Box(M,y,CW,rowH,Soft);
+            c.Text("TOTALES",M+cNum+6,y+6.5,8,true,Navy);
+            c.Text(complete?Plain(sumOriginal):"-",Col(0),y+6.5,8.5,true,Ink,1);
+            c.Text(complete?Plain(sumPrevious):"-",Col(1),y+6.5,8.5,true,Ink,1);
+            c.Text(Plain(sumPaid),Col(2),y+6.5,8.5,true,Navy,1);
+            c.Text(complete?Plain(sumBalance):"-",Col(3),y+6.5,8.5,true,Ink,1);
+            y+=rowH;c.Line(M,y,Right,y,Navy,0.8);
+        }
 
         // Total and amount in words.
         if(y+70>Bottom)Continue();

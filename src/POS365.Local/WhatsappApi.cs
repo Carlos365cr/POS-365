@@ -237,9 +237,23 @@ internal static partial class WhatsappApi
             }
         if(d is null)return null;
         var references=new JsonArray();
-        await using(var read=Cmd(db,tx,"SELECT ISNULL(p.Reference,CONVERT(varchar(36),a.PurchaseId)),a.AmountCents FROM dbo.POS365_CxpPaymentAllocation a LEFT JOIN dbo.POS365_Purchase p ON p.PurchaseId=a.PurchaseId WHERE a.PaymentId=@id ORDER BY 1",("@id",id)))
+        // Each invoice also takes its original amount (Cuentas por pagar) and the active payments made to it before this one,
+        // so the voucher shows Monto original, Abonos anteriores, Este abono and Saldo.
+        await using(var read=Cmd(db,tx,"""
+            SELECT ISNULL(p.Reference,CONVERT(varchar(36),a.PurchaseId)),a.AmountCents,pp.OriginalAmount,
+             (SELECT ISNULL(SUM(o.AmountCents),0) FROM dbo.POS365_CxpPaymentAllocation o JOIN dbo.POS365_CxpPayment op ON op.PaymentId=o.PaymentId
+              WHERE o.PurchaseId=a.PurchaseId AND o.PaymentId<>a.PaymentId AND op.Status='active' AND (op.CreatedAt<me.CreatedAt OR op.CreatedAt=me.CreatedAt AND op.PaymentId<me.PaymentId))
+            FROM dbo.POS365_CxpPaymentAllocation a JOIN dbo.POS365_CxpPayment me ON me.PaymentId=a.PaymentId
+            LEFT JOIN dbo.POS365_Purchase p ON p.PurchaseId=a.PurchaseId LEFT JOIN dbo.POS365_PurchasePayable pp ON pp.PurchaseId=a.PurchaseId
+            WHERE a.PaymentId=@id ORDER BY 1
+            """,("@id",id)))
         await using(var rd=await read.ExecuteReaderAsync(ct))
-            while(await rd.ReadAsync(ct))references.Add(new JsonObject{["number"]=rd.GetString(0),["amount"]=rd.GetInt64(1)/100m});
+            while(await rd.ReadAsync(ct))
+            {
+                var line=new JsonObject{["number"]=rd.GetString(0),["amount"]=rd.GetInt64(1)/100m,["previous"]=rd.GetInt64(3)/100m};
+                if(!rd.IsDBNull(2))line["original"]=decimal.Round(rd.GetDecimal(2),2);
+                references.Add(line);
+            }
         d["invoiceReferences"]=references;
         return (d,supplier,name,cashOut);
     }
