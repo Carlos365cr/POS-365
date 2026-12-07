@@ -35,13 +35,15 @@ if (string.IsNullOrWhiteSpace(raw))
     throw new InvalidOperationException("Configure ConnectionStrings__Pos365 mediante scripts/Iniciar-Local.ps1.");
 var cs = new SqlConnectionStringBuilder(raw);
 var isDevelopmentDatabase = string.Equals(cs.InitialCatalog, "POS365_DEV", StringComparison.OrdinalIgnoreCase);
-// Existing supermarket databases are supported in IIS only. Development and administrative
-// initialization commands remain isolated from supermarket data.
-var isSupermarketDatabase = System.Text.RegularExpressions.Regex.IsMatch(
-    cs.InitialCatalog, @"\A[\p{L}\p{N}][\p{L}\p{N}_-]*_365\z",
-    System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-if (!isDevelopmentDatabase && (!iisStaging || initialize || setupAdmin || resetAdmin || !isSupermarketDatabase))
-    throw new InvalidOperationException("Use POS365_DEV para desarrollo e inicializacion, o una base existente NOMBRE_365 para IIS.");
+// IIS uses the explicitly configured database, regardless of the customer's naming convention.
+// Development and administrative initialization commands remain isolated from customer data.
+var databaseName = cs.InitialCatalog;
+var isSystemDatabase = new[] { "master", "model", "msdb", "tempdb", "distribution", "mssqlsystemresource" }
+    .Contains(databaseName, StringComparer.OrdinalIgnoreCase);
+if (string.IsNullOrWhiteSpace(databaseName) || isSystemDatabase)
+    throw new InvalidOperationException("Configure una base de datos POS365 de usuario en ConnectionStrings:Pos365.");
+if (!isDevelopmentDatabase && (!iisStaging || initialize || setupAdmin || resetAdmin))
+    throw new InvalidOperationException("Use POS365_DEV para desarrollo e inicializacion; IIS admite la base configurada.");
 cs.ConnectTimeout = 5;
 if (resetAdmin)
 {
