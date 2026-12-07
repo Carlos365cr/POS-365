@@ -283,13 +283,18 @@ internal static partial class WhatsappApi
         if(d is null)return (null,"","","");
         static long C(decimal v)=>(long)Math.Round(v*100m,MidpointRounding.AwayFromZero);
         var lines=new JsonArray();long subtotal=0,discount=0,vat=0;
-        await using(var read=Cmd(db,tx,"SELECT ISNULL(p.Code,N''),ISNULL(p.Barcode,N''),ISNULL(p.Name,N''),l.Quantity,l.UnitCost,l.Discount,l.Tax,l.Total,l.NetAmount,l.GrossAmount,l.Lot FROM dbo.POS365_PurchaseLine l LEFT JOIN dbo.POS365_Product p ON p.ProductId=l.ProductId WHERE l.PurchaseId=@id ORDER BY l.LineNumber",("@id",id)))
+        await using(var read=Cmd(db,tx,"SELECT ISNULL(p.Code,N''),ISNULL(p.Barcode,N''),ISNULL(p.Name,N''),l.Quantity,l.UnitCost,l.Discount,l.Tax,l.Total,l.NetAmount,l.GrossAmount,l.Lot,l.InvoiceQuantity,l.ConversionFactor FROM dbo.POS365_PurchaseLine l LEFT JOIN dbo.POS365_Product p ON p.ProductId=l.ProductId WHERE l.PurchaseId=@id ORDER BY l.LineNumber",("@id",id)))
         await using(var rd=await read.ExecuteReaderAsync(ct))
             while(await rd.ReadAsync(ct))
             {
                 var gross=rd.GetDecimal(9);var disc=rd.GetDecimal(5);var tax=rd.GetDecimal(6);
                 subtotal+=C(gross);discount+=C(disc);vat+=C(tax);
-                lines.Add(new JsonObject{["code"]=rd.GetString(0),["barcode"]=rd.GetString(1),["name"]=rd.GetString(2),["quantity"]=rd.GetDecimal(3),["cost"]=rd.GetDecimal(4),
+                // Bonif.: the line's stock quantity includes free units beyond what the invoice charges (paid = invoice
+                // quantity × factor); the copy shows the paid quantity, the Bonif. and the cost per paid unit.
+                // An XML line in boxes keeps its invoice quantity rounded to 5 decimals, so a gap smaller than that rounding is not a Bonif.
+                var stock=rd.GetDecimal(3);var factor=rd.IsDBNull(12)?1m:rd.GetDecimal(12);var paid=rd.IsDBNull(11)?stock:rd.GetDecimal(11)*factor;
+                var bonus=paid>0&&stock-paid>Math.Max(0.0005m,factor*0.00001m)?Math.Round(stock-paid,3):0m;paid=stock-bonus;
+                lines.Add(new JsonObject{["code"]=rd.GetString(0),["barcode"]=rd.GetString(1),["name"]=rd.GetString(2),["quantity"]=bonus>0?paid:stock,["cost"]=bonus>0?Math.Round(gross/paid,5):rd.GetDecimal(4),["bonus"]=bonus>0?bonus:null,
                     ["lot"]=rd.IsDBNull(10)?null:rd.GetString(10),["discountCents"]=C(disc),["netSubtotalCents"]=C(rd.GetDecimal(8)),["vatCents"]=C(tax),["totalCents"]=C(rd.GetDecimal(7))});
             }
         d["lines"]=lines;d["subtotalCents"]=subtotal;d["discountCents"]=discount;d["vatCents"]=vat;
@@ -415,7 +420,7 @@ internal static partial class WhatsappApi
             foreach(var l in (d["lines"] as JsonArray??new JsonArray()).OfType<JsonObject>())
             {
                 lines.Add(++i+". "+JsText(First(l["code"],l["barcode"]))+" · "+JsText(l["name"]));
-                foreach(var (label,key) in new[]{("Cantidad","quantity"),("Cajas","boxes"),("Cant. por caja","unitsPerBox"),("Lote","lot"),("Costo sin IVA","cost"),("Desc. 1 (%)","discount1"),("Desc. 2 (%)","discount2"),("Tarifa IVA (fracción)","vatRate")})Put(label,l[key]);
+                foreach(var (label,key) in new[]{("Cantidad","quantity"),("Bonif.","bonus"),("Cajas","boxes"),("Cant. por caja","unitsPerBox"),("Lote","lot"),("Costo sin IVA","cost"),("Desc. 1 (%)","discount1"),("Desc. 2 (%)","discount2"),("Tarifa IVA (fracción)","vatRate")})Put(label,l[key]);
                 PutS("Descuento de la línea",M(Num(l["discountCents"])));PutS("Otros cargos de la línea",M(Num(l["otherChargesCents"])));PutS("Subtotal neto",M(Num(l["netSubtotalCents"]??l["subtotalCents"])));PutS("Impuesto de la línea",M(Num(l["vatCents"])));PutS("Total de la línea",M(Num(l["totalCents"])));
             }
             PutS("Subtotal",M(Num(d["subtotalCents"])));PutS("Descuento",M(Num(d["discountCents"])));PutS("Impuesto",M(Num(d["vatCents"])));PutS("Otros cargos",M(Num(First(d["otherChargesCents"],d["chargesCents"]))));PutS("Total",M(Num(d["totalCents"])));

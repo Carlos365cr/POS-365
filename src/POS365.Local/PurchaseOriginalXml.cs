@@ -402,7 +402,7 @@ internal static partial class PurchaseOriginalApi
                 throw new ArgumentException("Línea "+n+": los montos no coinciden con el XML. Vuelva a cargar el XML.");
             var lot=Str(line["lot"]).Trim();if(lot.Length>100)throw new ArgumentException("El lote debe tener como máximo 100 caracteres.");
             var units=R5((decimal)qty.Value);
-            items[number-1]=new(number,product,R5(units/factor),factor,units,R5(gross),R5(discount),R5(net+oc),R5(tax),R5(total),lot);
+            items[number-1]=new(number,product,R5(units/factor),factor,units+Bonus(line,n),R5(gross),R5(discount),R5(net+oc),R5(tax),R5(total),lot);
             sumCents+=Cents(line["totalCents"],"total");
         }
         var grand=R5(items.Sum(i=>i.Total)+charges);

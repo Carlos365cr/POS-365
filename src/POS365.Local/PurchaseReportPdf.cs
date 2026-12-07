@@ -234,15 +234,18 @@ internal static partial class WhatsappApi
             var d1=Num(l["discount1"]);var d2=Num(l["discount2"]);
             var description=JsText(l["name"]);
             if(JsText(l["lot"]) is {Length:>0} lot)description+=" · Lote "+lot;
+            // Bonif.: free units that enter stock with the paid ones; both costs are per unit received (paid + Bonif.).
+            var bonus=Num(l["bonus"]);var paid=Num(l["quantity"]);var units=paid+bonus;
+            if(bonus>0)description+=" · Bonif. "+Qty(bonus);
             // Código: the code typed on the line (or the one of the XML), as the person wrote it; older purchases, which did
             // not keep it, show the code of the XML line or the article's.
             var internalCode=new[]{JsText(l["enteredCode"]),JsText((l["xmlSource"] as JsonObject)?["providerCode"]),JsText(l["code"])}.Select(c=>c.Trim()).FirstOrDefault(c=>c.Length>0)??"";var barcode=JsText(l["barcode"]).Trim();
             var providerCode=supplierCodes is not null&&Guid.TryParse(JsText(l["lotProductKey"]),out var article)&&supplierCodes.TryGetValue(article.ToString(),out var pc)?pc:"";
             static string Dash(string v)=>v.Length>0?v:"—";
             var cells=new[]{(i+1).ToString(CultureInfo.InvariantCulture),Dash(internalCode),Dash(barcode),Dash(providerCode),description,Qty(Num(l["quantity"])),Num(l["boxes"]) is var bx&&bx>0?Qty(bx):"",
-                Num(l["cost"]).ToString("#,##0.00",CultureInfo.InvariantCulture),
+                (bonus>0&&units!=0?Num(l["cost"])*paid/units:Num(l["cost"])).ToString("#,##0.00",CultureInfo.InvariantCulture),
                 // Costo C/IVA as in the Compras screen: line total with VAT divided by the quantity.
-                Num(l["quantity"]) is var qn&&qn!=0?(Num(l["totalCents"])/100/qn).ToString("#,##0.00",CultureInfo.InvariantCulture):"",d1>0||d2>0?F(d1)+(d2>0?"+"+F(d2):""):"",Num(l["discountCents"])!=0?Amount(Num(l["discountCents"])):"",
+                units is var qn&&qn!=0?(Num(l["totalCents"])/100/qn).ToString("#,##0.00",CultureInfo.InvariantCulture):"",d1>0||d2>0?F(d1)+(d2>0?"+"+F(d2):""):"",Num(l["discountCents"])!=0?Amount(Num(l["discountCents"])):"",
                 Amount(net),F(rate),Amount(vat),Amount(Num(l["totalCents"]))};
             var described=Wrap(cells[4],7.5,cols[4].Width-8,false,4);
             var height=described.Count*9.5+7;

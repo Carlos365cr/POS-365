@@ -2586,6 +2586,59 @@ if(!document.getElementById('pos365-cash-phone')){const st=document.createElemen
   resend.onclick=()=>{if(mode==='consulta'&&chosen)documentMailResend({kind:'cxc-receipt',id:chosen.id,version:chosen.version},'Recibo '+chosen.id+' · '+(chosen.clientName||''),chosen.email||'');};}""")]:
   assert s.count(old)==1,(s.count(old),old[:80])
   s=s.replace(old,new)
+ # Compras · Bonif.: free units the supplier gives with a line. They enter stock with Cantidad and lower Costo S/IVA and
+ # Costo C/IVA (line amounts / (Cantidad + Bonif.)); Subtotal, IVA and Total línea stay as the invoice charges them.
+ # Saved as "bonus" in the line of the purchase or order (no new SQL column); the server adds it to the stock quantity.
+ for old,new in [
+  ('<col style="width:85px"><col style="width:70px"><col style="width:75px"><col style="width:90px">',
+   '<col style="width:85px"><col style="width:70px"><col style="width:75px"><col style="width:90px"><col style="width:75px">'),
+  ('<th>Cajas</th><th>Cantidad</th>',
+   '<th>Cajas</th><th>Cantidad</th><th data-tooltip="Unidades de regalo del proveedor: entran al inventario con la cantidad y bajan el costo; el total de la línea no cambia">Bonif.</th>'),
+  ("['Cantidad','number',false],","['Cantidad','number',false],['Bonif.','number',false],"),
+  ("if(label==='Cantidad'){input.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();syncPurchaseQuantities(row,'units');const cost=row.querySelector('[aria-label=\"Costo C/IVA\"]');cost.focus();cost.select();}});}",
+   # Enter in the grid moves down the same column (tbody handler); Bonif. only recalculates the line as it is typed.
+   "if(label==='Cantidad'){input.addEventListener('keydown',event=>{if(event.key==='Enter'){event.preventDefault();syncPurchaseQuantities(row,'units');const cost=row.querySelector('[aria-label=\"Costo C/IVA\"]');cost.focus();cost.select();}});"
+   "const bonusInput=row.querySelector('[aria-label=\"Bonif.\"]');bonusInput.setAttribute('data-tooltip','Bonif.: unidades de regalo. Entran al inventario y bajan el costo; el total de la línea no cambia');"
+   "bonusInput.addEventListener('input',()=>updatePurchaseSubtotal(row));"
+   # With Bonif., the cost cells show the lowered cost; while one is being edited it shows the invoice cost (per paid
+   # unit), which is what is typed there, and leaving it shows the lowered cost again.
+   "for(const label of ['Costo C/IVA','Costo S/IVA']){const editor=row.querySelector('[aria-label=\"'+label+'\"]');"
+   "editor.addEventListener('focus',()=>{const q=Number(purchaseInputValue(row,'Cantidad')),b=Number(purchaseInputRaw(bonusInput))||0;if(purchaseDocumentKind==='return'||!(b>0)||!(q>0))return;const amount=Number(purchaseInputValue(row,label==='Costo C/IVA'?'Total línea':'Subtotal'));if(purchaseInputValue(row,'Total línea')===''||!Number.isFinite(amount))return;formatPurchaseNumber(editor,amount/q);editor.select();});"
+   "editor.addEventListener('blur',()=>{if(Number(purchaseInputRaw(bonusInput))>0)updatePurchaseSubtotal(row);});}}"),
+  ("const displayed=purchaseNetAmounts(result,quantity);",
+   "const bonusInput=row.querySelector('[aria-label=\"Bonif.\"]');if(bonusInput){if(purchaseDocumentKind==='return'){if(!bonusInput.readOnly){bonusInput.readOnly=true;bonusInput.dataset.bonusLocked='1';}bonusInput.value='';}else if(bonusInput.dataset.bonusLocked){bonusInput.readOnly=false;delete bonusInput.dataset.bonusLocked;}}"
+   "const units=Number(quantity)+(purchaseDocumentKind==='return'||!bonusInput?0:Math.max(0,Number(purchaseInputRaw(bonusInput))||0));"
+   "const displayed=purchaseNetAmounts(result,units);"),
+  ("const taxed=Number(quantity)!==0&&result?.totalCents!==null&&result?.totalCents!==undefined?(result.raw?Number(xmlFixed(result.raw.total))/1000000:result.totalCents/100)/quantity:null;",
+   "const taxed=Number(units)!==0&&result?.totalCents!==null&&result?.totalCents!==undefined?(result.raw?Number(xmlFixed(result.raw.total))/1000000:result.totalCents/100)/units:null;"),
+  ("updatePurchaseSubtotal(row);const qty=Number(amount('Cantidad'));const cost=amount('Precio lista s/IVA');",
+   "updatePurchaseSubtotal(row);const qty=Number(amount('Cantidad'));const cost=amount('Precio lista s/IVA');"
+   "const bonusRaw=returning?'':String(amount('Bonif.')).trim(),bonus=bonusRaw===''?0:Number(bonusRaw);"
+   "if(!Number.isFinite(bonus)||bonus<0||bonus>1000000000)throw new Error('Línea '+item+': revisá la bonificación (Bonif.).');"
+   "if(bonus>0&&!(qty>0))throw new Error('Línea '+item+': la bonificación (Bonif.) solo se usa con cantidad mayor que cero.');const units=qty+bonus;"),
+  ("...result,netSubtotalCents:purchaseNetAmounts(result,qty).subtotalCents,unitNetCost:purchaseNetAmounts(result,qty).unitCost});",
+   "...result,netSubtotalCents:purchaseNetAmounts(result,units).subtotalCents,unitNetCost:purchaseNetAmounts(result,units).unitCost,...(bonus>0?{bonus}:{})});"),
+  ("const displayed=purchaseNetAmounts(result,line.quantity);if(line.netSubtotalCents",
+   "if(line.bonus!==undefined&&(typeof line.bonus!=='number'||!Number.isFinite(line.bonus)||line.bonus<0)){fail('Una línea del historial de compras no es válida.');}"
+   "const displayed=purchaseNetAmounts(result,purchaseLineUnits(line));if(line.netSubtotalCents"),
+  ("'Cantidad':line.quantity,","'Cantidad':line.quantity,'Bonif.':line.bonus||'',"),
+  ("'Costo C/IVA':line.quantity?Number(line.totalCents||0)/100/line.quantity:0",
+   "'Costo C/IVA':purchaseLineUnits(line)?Number(line.totalCents||0)/100/purchaseLineUnits(line):0"),
+  ("['Cantidad',String(line.quantity)],","['Cantidad',String(line.quantity)],['Bonif.',line.bonus?String(line.bonus):''],"),
+  ("line.quantity,type==='Compra'?purchaseNetAmounts(line,line.quantity).unitCost:line.cost",
+   "type==='Compra'?purchaseLineUnits(line):line.quantity,type==='Compra'?purchaseNetAmounts(line,purchaseLineUnits(line)).unitCost:line.cost"),
+  ("[num(item.quantity)],[money(Math.round(purchaseNetAmounts(item,item.quantity).unitCost*100))],[money(Math.round(item.totalCents/item.quantity))],",
+   "[num(item.quantity)],[money(Math.round(purchaseNetAmounts(item,purchaseLineUnits(item)).unitCost*100))],[money(Math.round(item.totalCents/purchaseLineUnits(item)))],"),
+  ("'   |   Cajas: '+num(item.boxes)+","'   |   Cajas: '+num(item.boxes)+(item.bonus?'   |   Bonif.: '+num(item.bonus):'')+"),
+  ("group.quantity+=line.quantity;group.net+=line.raw?Number(xmlFixed(line.raw.net)+xmlFixed(line.raw.oc))/1000000:purchaseNetAmounts(line,line.quantity).subtotalCents/100",
+   "group.quantity+=purchaseLineUnits(line);group.net+=line.raw?Number(xmlFixed(line.raw.net)+xmlFixed(line.raw.oc))/1000000:purchaseNetAmounts(line,purchaseLineUnits(line)).subtotalCents/100"),
+  ("isPurchaseReturn(purchase)?-line.quantity:line.quantity,{invoice:","isPurchaseReturn(purchase)?-line.quantity:purchaseLineUnits(line),{invoice:"),
+  ("item.quantity+=factor*line.quantity;","item.quantity+=factor*purchaseLineUnits(line);"),
+  ("function purchaseNetAmounts(result,quantity){",
+   "// Units a purchase line puts in stock: Cantidad plus Bonif. (free units; only purchases have it).\nfunction purchaseLineUnits(line){return Number(line?.quantity||0)+Number(line?.bonus||0);}\nfunction purchaseNetAmounts(result,quantity){"),
+ ]:
+  assert s.count(old)==1,(s.count(old),old[:80])
+  s=s.replace(old,new)
  out=root/'src/POS365.Local/wwwroot/pos-original.html';out.write_text(s,encoding='utf-8')
  write_purchase_excel_template(root/'src/POS365.Local/wwwroot/plantillas/Plantilla-compras-POS365.xlsx')
 print('POS original conectado a consulta SQL:',out)

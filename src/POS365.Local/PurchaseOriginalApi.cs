@@ -29,6 +29,15 @@ internal static partial class PurchaseOriginalApi
     static string Str(JsonNode? n)=>n is JsonValue v&&v.GetValueKind()==JsonValueKind.String?v.GetValue<string>():"";
     static bool Bool(JsonNode? n)=>n is JsonValue v&&v.GetValueKind()==JsonValueKind.True;
     static double? Number(JsonNode? n)=>n is JsonValue v&&v.GetValueKind()==JsonValueKind.Number?double.Parse(v.ToJsonString(),CultureInfo.InvariantCulture):null;
+    // Bonif.: units the supplier gives free with a purchase line. They enter stock with the paid quantity and lower
+    // the unit cost; the line amounts (what the invoice charges) do not change. Kept as "bonus" in the line.
+    static decimal Bonus(JsonObject line,int number)
+    {
+        if(line["bonus"] is null)return 0;
+        var b=Number(line["bonus"]);
+        if(b is not (>= 0 and <= 1_000_000_000))throw new ArgumentException("Línea "+number+": revisá la bonificación (Bonif.).");
+        return Math.Round((decimal)b.Value,5);
+    }
     static long Cents(JsonNode? n,string what)
     {
         if(n is JsonValue v&&v.GetValueKind()==JsonValueKind.Number&&long.TryParse(v.ToJsonString(),NumberStyles.AllowLeadingSign,CultureInfo.InvariantCulture,out var c)&&Math.Abs(c)<=100_000_000_000_000)return c;
@@ -343,7 +352,10 @@ internal static partial class PurchaseOriginalApi
                 throw new ArgumentException("Línea "+number+": los montos no coinciden. Revisá costo sin IVA, descuentos, OC y tarifa.");
             var lot=Str(line["lot"]).Trim();if(lot.Length>100)throw new ArgumentException("El lote debe tener como máximo 100 caracteres.");
             var q=Math.Round((decimal)qty.Value,5);
-            items.Add(new(number,product,q,1,q,s/100m,dc/100m,(s-dc+oc)/100m,tax/100m,t/100m,lot));
+            var bonus=Bonus(line,number);
+            if(bonus>0&&(direction<0||sign<0))throw new ArgumentException("Línea "+number+": la bonificación (Bonif.) solo se usa en compras con cantidad mayor que cero.");
+            // InvoiceQuantity keeps what the invoice charges; Quantity is what enters stock (paid + Bonif.).
+            items.Add(new(number,product,q,1,q+bonus,s/100m,dc/100m,(s-dc+oc)/100m,tax/100m,t/100m,lot));
             subtotal+=s;discount+=dc;charges+=oc;vat+=tax;total+=t;
         }
         if(direction*Cents(record["totalCents"],"total del documento")!=total||direction*Cents(record["subtotalCents"],"subtotal")!=subtotal||direction*Cents(record["discountCents"],"de descuento")!=discount
