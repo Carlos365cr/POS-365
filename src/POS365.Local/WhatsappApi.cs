@@ -205,17 +205,24 @@ internal static partial class WhatsappApi
         ["contactName"]=e.ContactName,["identification"]=e.Identification,["reference"]=e.Reference,["rubro"]=e.Rubro,["exitType"]=e.ExitType,
         ["comment"]=e.Comment,["amountCents"]=e.AmountCents,["cxpPaymentId"]=cxpPaymentId,["user"]=e.UpdatedBy,
         ["updatedAt"]=e.UpdatedAt.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",CultureInfo.InvariantCulture)};
-    internal static async Task EnqueueCashOut(ILogger logger,SqlConnection db,SqlTransaction tx,Guid id,CancellationToken ct)
+    // The salida as its copy (WhatsApp, Envío por correo and Reenviar al correo of Consultar).
+    internal static async Task<(CashOutApi.Entry Entry,JsonObject Document)?> CashOutCopy(SqlConnection db,SqlTransaction? tx,Guid id,CancellationToken ct)
     {
         CashOutApi.Entry? e=null;string payment="";
         await using(var read=Cmd(db,tx,"SELECT "+CashOutApi.Columns+" FROM dbo.POS365_CashOut WHERE Id=@id",("@id",id)))
         await using(var rd=await read.ExecuteReaderAsync(ct))if(await rd.ReadAsync(ct))e=CashOutApi.Read(rd);
-        if(e is null)return;
+        if(e is null)return null;
         await using(var linked=Cmd(db,tx,"SELECT PaymentId FROM dbo.POS365_CxpPayment WHERE CashOutId=@id",("@id",id)))
             if(await linked.ExecuteScalarAsync(ct) is string p)payment=p;
-        await TryEnqueue(logger,db,tx,"cash-out",e.Id.ToString(),null,CashOutDocument(e,payment),"",e.Identification,e.ContactName,e.UpdatedBy,ct);
+        return (e,CashOutDocument(e,payment));
     }
-    internal static async Task EnqueueCxpPayment(ILogger logger,SqlConnection db,SqlTransaction tx,string id,CancellationToken ct)
+    internal static async Task EnqueueCashOut(ILogger logger,SqlConnection db,SqlTransaction tx,Guid id,CancellationToken ct)
+    {
+        if(await CashOutCopy(db,tx,id,ct) is not var (e,d))return;
+        await TryEnqueue(logger,db,tx,"cash-out",e.Id.ToString(),null,d,"",e.Identification,e.ContactName,e.UpdatedBy,ct);
+    }
+    // The CXP payment as its copy, with the invoices it paid; Cash out is the linked Control de salidas entry.
+    internal static async Task<(JsonObject Document,string Supplier,string Name,Guid CashOut)?> CxpCopy(SqlConnection db,SqlTransaction? tx,string id,CancellationToken ct)
     {
         JsonObject? d=null;Guid cashOut=Guid.Empty;string supplier="",name="";
         await using(var read=Cmd(db,tx,"SELECT p.SupplierId,p.SupplierName,p.Document,p.PaymentDate,p.Comment,p.CashCents,p.Status,p.CashOutId,p.UpdatedAt,p.UpdatedBy,c.[Sequence] FROM dbo.POS365_CxpPayment p LEFT JOIN dbo.POS365_CashOut c ON c.Id=p.CashOutId WHERE p.PaymentId=@id",("@id",id)))
@@ -228,12 +235,17 @@ internal static partial class WhatsappApi
                     ["updatedAt"]=DateTime.SpecifyKind(rd.GetDateTime(8),DateTimeKind.Utc).ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'",CultureInfo.InvariantCulture),
                     ["user"]=rd.GetString(9),["cashOutNumber"]=rd.IsDBNull(10)?"":rd.GetString(10)};
             }
-        if(d is null)return;
+        if(d is null)return null;
         var references=new JsonArray();
         await using(var read=Cmd(db,tx,"SELECT ISNULL(p.Reference,CONVERT(varchar(36),a.PurchaseId)),a.AmountCents FROM dbo.POS365_CxpPaymentAllocation a LEFT JOIN dbo.POS365_Purchase p ON p.PurchaseId=a.PurchaseId WHERE a.PaymentId=@id ORDER BY 1",("@id",id)))
         await using(var rd=await read.ExecuteReaderAsync(ct))
             while(await rd.ReadAsync(ct))references.Add(new JsonObject{["number"]=rd.GetString(0),["amount"]=rd.GetInt64(1)/100m});
         d["invoiceReferences"]=references;
+        return (d,supplier,name,cashOut);
+    }
+    internal static async Task EnqueueCxpPayment(ILogger logger,SqlConnection db,SqlTransaction tx,string id,CancellationToken ct)
+    {
+        if(await CxpCopy(db,tx,id,ct) is not var (d,supplier,name,cashOut))return;
         await TryEnqueue(logger,db,tx,"cxp-payment",id,null,d,supplier,supplier,name,Str(d["user"]),ct);
         // The linked Control de salidas copy goes too when its own switch is on.
         await EnqueueCashOut(logger,db,tx,cashOut,ct);

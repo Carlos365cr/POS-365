@@ -2103,7 +2103,7 @@ s=s[:_head]+'<script>'+(root/'scripts/native-purchase-attachments.js').read_text
 replace('<input name="compraAdjunto" type="file">','<input name="compraAdjunto" type="file" multiple>')
 replace("function discardPurchaseDraft(persist=true){","function discardPurchaseDraft(persist=true){window.sqlPurchaseAttachmentsReset?.();")
 replace(" purchasesMain.querySelector('[data-purchase-status]').textContent='Modificando compra '+record.sequence"," window.sqlPurchaseAttachmentsLoad?.(record);\n purchasesMain.querySelector('[data-purchase-status]').textContent='Modificando compra '+record.sequence")
-replace("modes[0].onchange=returnToInclusion;modes[1].onclick=()=>openSelector('consult');","modes[0].onchange=returnToInclusion;modes[1].onclick=()=>openSelector('consult');window.sqlPurchaseAttachmentsView?.(view,record);if(!excluding){const resend=view.querySelector('[data-purchase-process]');resend.disabled=false;resend.textContent='Reenviar';resend.onclick=()=>purchasesMain.dispatchEvent(new CustomEvent('purchase-request-resend',{detail:{record,view}}));}")
+replace("modes[0].onchange=returnToInclusion;modes[1].onclick=()=>openSelector('consult');","modes[0].onchange=returnToInclusion;modes[1].onclick=()=>openSelector('consult');window.sqlPurchaseAttachmentsView?.(view,record);if(!excluding){const resend=view.querySelector('[data-purchase-process]');resend.disabled=false;resend.textContent='Reenviar al correo';resend.onclick=()=>purchasesMain.dispatchEvent(new CustomEvent('purchase-request-resend',{detail:{record,view}}));}")
 # Consulta · Reenviar (in place of Procesar): the same window as after Procesar (moved into the visible Consulta
 # copy while open, since the Compras screen is hidden), with the document's PDF, XML and
 # the mail panel; nothing is sent until Enviar / Reenviar is pressed there.
@@ -2506,6 +2506,43 @@ else:
                  ("option.textContent=contact.code+' · '+contact.name;supplierSelect","option.textContent=contact.name;supplierSelect"),
                  ("input.add(new Option(c?c.code+' · '+c.name:String(value)","input.add(new Option(c?c.name:String(value)")]:
   assert s.count(old)==1,(s.count(old),old)
+  s=s.replace(old,new)
+ # Reenviar al correo in Consultar of Control de salidas, CXP and CXC (Compras and Devoluciones already have it in
+ # place of Procesar): the mail panel in its own window, with the correos of Administración → Envío por correo for that
+ # kind of document already written (CXC: the client's Correo). Nothing is sent until Enviar is pressed there.
+ for old,new in [("function documentMailPanel(parent,descriptor,address='',automatic=false){",
+                  """async function documentMailResend(descriptor,title,address=''){
+ let d=document.getElementById('pos365-mail-resend');
+ if(!d){d=document.createElement('dialog');d.id='pos365-mail-resend';d.className='cabys-dialog';d.style.cssText='max-width:min(560px,94vw);width:560px';d.setAttribute('aria-labelledby','pos365-mail-resend-title');
+  d.innerHTML='<header style="display:flex;justify-content:space-between;align-items:center;gap:8px"><h3 id="pos365-mail-resend-title" style="margin:0">Reenviar al correo</h3><button type="button" data-mail-resend-close>Cerrar</button></header><p data-mail-resend-detail style="margin:10px 0 0;font-weight:600"></p><div data-mail-resend-body></div>';
+  d.querySelector('[data-mail-resend-close]').onclick=()=>d.close();(document.getElementById('articulos-cedi')||document.body).append(d);}
+ d.querySelector('[data-mail-resend-detail]').textContent=title;const body=d.querySelector('[data-mail-resend-body]');body.replaceChildren();
+ if(!String(address||'').trim()){try{const r=await fetch('/api/document-mail?suggest='+encodeURIComponent(descriptor.kind),{cache:'no-store'});if(r.ok)address=(await r.json()).address||'';}catch{}}
+ const panel=documentMailPanel(body,descriptor,address||'',false);panel.box.style.borderTop='0';
+ panel.box.querySelector('[data-mail-status]').textContent=address?'Revise los correos y pulse Enviar / consultar estado.':'Escriba el correo del destinatario y pulse Enviar / consultar estado.';
+ if(!d.open)d.showModal();panel.box.querySelector('[data-mail-to]').focus();
+}
+function documentMailPanel(parent,descriptor,address='',automatic=false){"""),
+                 ("installCashOutExports(panel);\n",
+                  """installCashOutExports(panel);
+{const clear=panel.querySelector('[data-cash-clear]'),resend=document.createElement('button');resend.type='button';resend.textContent='Reenviar al correo';resend.hidden=true;resend.dataset.cashResend='';clear.after(resend);
+ const current=()=>{const seq=panel.querySelector('[data-cash-sequence]').value.trim();return panel.querySelector('[name=cash-operation][value=consultar]').checked&&seq?cashOutEntries.find(r=>r.sequence===seq):null;};
+ const sync=()=>{resend.hidden=!current();};for(const type of ['change','input'])panel.addEventListener(type,sync);panel.addEventListener('click',()=>setTimeout(sync,0));
+ resend.onclick=()=>{const r=current();if(r)documentMailResend({kind:'cash-out',id:r.sequence},'Salida '+r.sequence+' · '+(r.contactName||''));};}
+"""),
+                 ("recordSelect.onchange=()=>loadRecord(recordSelect.value);",
+                  """recordSelect.onchange=()=>loadRecord(recordSelect.value);
+{const reset=root.querySelector('[data-reset]'),resend=document.createElement('button');resend.type='button';resend.className='cursor-interaction';resend.textContent='Reenviar al correo';resend.hidden=true;resend.dataset.cxpResend='';reset.after(resend);
+ const current=()=>mode==='consult'&&editingId?payments.find(p=>p.id===editingId):null;
+ const sync=()=>{resend.hidden=!current();};root.addEventListener('change',sync);root.addEventListener('click',()=>setTimeout(sync,0));
+ resend.onclick=()=>{const p=current();if(p)documentMailResend({kind:'cxp-payment',id:p.id},'Pago CXP '+p.id+' · '+providerName(p.supplier));};}
+"""),
+                 (" q('[data-rx-preview]').onclick=()=>{if(chosen)preview(chosen);};",
+                  """ q('[data-rx-preview]').onclick=()=>{if(chosen)preview(chosen);};
+ {const clear=q('[data-rx-clear]'),resend=document.createElement('button');resend.type='button';resend.textContent='Reenviar al correo';resend.hidden=true;resend.dataset.rxResend='';clear.after(resend);
+  const sync=()=>{resend.hidden=!(mode==='consulta'&&chosen);};form.addEventListener('change',sync);main.addEventListener('click',()=>setTimeout(sync,0));
+  resend.onclick=()=>{if(mode==='consulta'&&chosen)documentMailResend({kind:'cxc-receipt',id:chosen.id,version:chosen.version},'Recibo '+chosen.id+' · '+(chosen.clientName||''),chosen.email||'');};}""")]:
+  assert s.count(old)==1,(s.count(old),old[:80])
   s=s.replace(old,new)
  out=root/'src/POS365.Local/wwwroot/pos-original.html';out.write_text(s,encoding='utf-8')
  write_purchase_excel_template(root/'src/POS365.Local/wwwroot/plantillas/Plantilla-compras-POS365.xlsx')

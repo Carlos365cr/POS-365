@@ -60,6 +60,8 @@ internal static partial class MailDispatchApi
     }
     static JsonArray RecipientsJson(IEnumerable<Recipient> list)=>new(list.Select(r=>(JsonNode)new JsonObject{
         ["email"]=r.Email,["active"]=r.Active,["types"]=new JsonObject(Types.Select(t=>new KeyValuePair<string,JsonNode?>(t,r.Types.Contains(t))))}).ToArray());
+    // Reenviar al correo suggests the mailboxes of Envío por correo that receive this kind of document.
+    internal static async Task<List<string>> RecipientsFor(SqlConnection db,string kind,CancellationToken ct)=>TypeOf(kind) is {} type?ActiveFor(await Read(db,null,ct),type):[];
     static List<string> ActiveFor(Setting s,string type)=>s.Recipients.Where(r=>r.Active&&r.Types.Contains(type)).Select(r=>r.Email).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
 
     static async Task<Setting> Read(SqlConnection db,SqlTransaction? tx,CancellationToken ct)

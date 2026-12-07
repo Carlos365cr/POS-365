@@ -19,7 +19,8 @@ using MimeKit;
 // invoices and returns of Facturación interna (schema 41) are read from SQL.
 internal static partial class DocumentMailApi
 {
-    static readonly string[] Kinds=["purchase","internal-invoice","internal-return","cxc-receipt"];
+    // Control de salidas and Pago CXP (Reenviar al correo of their Consultar) are found by their number too.
+    static readonly string[] Kinds=["purchase","internal-invoice","internal-return","cxc-receipt","cash-out","cxp-payment"];
     [GeneratedRegex(@"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?\.[a-z]{2,}$",RegexOptions.IgnoreCase)] private static partial Regex Address();
     [GeneratedRegex(@"^[a-f0-9-]{36}$",RegexOptions.IgnoreCase)] private static partial Regex Uuid();
     const string Unconfirmed="No se pudo confirmar la entrega. Revise Enviados en la cuenta de correo antes de reenviar.";
@@ -95,8 +96,23 @@ internal static partial class DocumentMailApi
                 }
             }
         }
+        string? contact=null;
+        if(kind=="cash-out")
+        {
+            await using var find=Cmd(db,"SELECT TOP(1) Id FROM dbo.POS365_CashOut WHERE [Sequence]=@id OR CONVERT(nvarchar(36),Id)=@id",("@id",id));
+            if(await find.ExecuteScalarAsync(ct) is Guid cashOut&&await WhatsappApi.CashOutCopy(db,null,cashOut,ct) is var (entry,copy))
+            {
+                document=copy;contact=entry.ContactName;version=entry.Revision.ToString(CultureInfo.InvariantCulture);
+            }
+        }
+        else if(kind=="cxp-payment"&&await WhatsappApi.CxpCopy(db,null,id,ct) is var (payment,_,name,_))
+        {
+            document=payment;contact=name;version=payment["updatedAt"]?.ToString() is {Length:>0} u?u:"1";
+        }
         if(document is null)throw new MailFailure("El documento aún no está confirmado en el servidor. No se envió el correo.",false);
-        return (new JsonObject{["document"]=document,["companyHeader"]=await WhatsappApi.CompanyHeader(db,null,ct)},version);
+        var result=new JsonObject{["document"]=document,["companyHeader"]=await WhatsappApi.CompanyHeader(db,null,ct)};
+        if(contact is not null)result["contact"]=new JsonObject{["name"]=contact};
+        return (result,version);
     }
 
     // sendGmailDocument: SMTP over TLS with the app password. After the message is handed to Gmail a cut connection
@@ -137,8 +153,10 @@ internal static partial class DocumentMailApi
     {
         var protector=app.Services.GetRequiredService<IDataProtectionProvider>().CreateProtector("POS365.PurchaseMail.v1");
         var group=app.MapGroup("/api/document-mail").RequireAuthorization();
-        group.MapGet("",async(string? history,string? address,HttpContext ctx,CancellationToken ct)=>{
+        group.MapGet("",async(string? history,string? address,string? suggest,HttpContext ctx,CancellationToken ct)=>{
             await using var db=new SqlConnection(cs);await db.OpenAsync(ct);
+            // Reenviar al correo: the mailboxes of Administración → Envío por correo that receive this kind of document.
+            if(suggest is not null)return Results.Ok(new{address=string.Join(", ",await MailDispatchApi.RecipientsFor(db,suggest,ct))});
             // The supplier's Correo in Contactos, to fill the recipient of a purchase (record.supplier.email of the original).
             if(address is not null)
             {
@@ -188,7 +206,7 @@ internal static partial class DocumentMailApi
             }
             var kind=body["kind"]?.ToString()??"";var id=body["id"] is JsonValue iv&&iv.GetValueKind()==JsonValueKind.String?iv.GetValue<string>():"";
             if(action is not ("send" or "pdf")||!Kinds.Contains(kind)||id.Length==0||id.Length>200)return Results.BadRequest(new{error="Documento inválido."});
-            if(kind=="purchase"&&!ctx.User.IsInRole("Admin"))return Results.Json(new{error="Solo un administrador puede enviar compras."},statusCode:403);
+            if(kind is "purchase" or "cash-out" or "cxp-payment"&&!ctx.User.IsInRole("Admin"))return Results.Json(new{error="Solo un administrador puede enviar este documento."},statusCode:403);
             JsonObject payload;string version;
             try{(payload,version)=await Source(db,kind,id,ct);}
             catch(MailFailure ex){return Results.BadRequest(new{error=ex.Message});}
