@@ -170,20 +170,72 @@ internal static class DashboardApi
                     while(await rd.ReadAsync(ct)){var row=new object?[rd.FieldCount];for(var i=0;i<rd.FieldCount;i++)row[i]=rd.IsDBNull(i)?null:rd.GetValue(i) is DateTime dt?dt.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture):rd.GetValue(i);list.Add(row);}
                     return list;
                 }
-                const string sale="FROM dbo.POS365_PosSale s WHERE s.Status='completed' AND s.SaleDay BETWEEN @from AND @to";
+                // ERP360 is replicated into separate read-only reporting tables. Never repost those
+                // invoices as native POS365 sales: that would allocate numbers or affect stock.
+                // Other installations may not have installed the optional ERP360 synchronization.
+                bool hasErp360;
+                await using(var check=new SqlCommand("SELECT CASE WHEN OBJECT_ID(N'dbo.vw_ERP360_Ventas',N'V') IS NOT NULL AND OBJECT_ID(N'dbo.vw_ERP360_VentasDetalle',N'V') IS NOT NULL THEN 1 ELSE 0 END",db))
+                    hasErp360=Convert.ToInt32(await check.ExecuteScalarAsync(ct))==1;
+                const string erpFilter="v.Origen='POS' AND v.Estado='Registrada' AND v.MonedaId=1 AND v.Total>=0 AND ISNULL(v.tipodocumento,0)<>3 AND v.FechaDocumento>=@from AND v.FechaDocumento<DATEADD(day,1,@to)";
+                const string erpMethod="""
+                    CASE WHEN v.TipoPago=0 THEN N'Crédito'
+                         WHEN (CASE WHEN ISNULL(v.Efectivo,0)>0 THEN 1 ELSE 0 END+
+                               CASE WHEN ISNULL(v.Tarjeta,0)>0 THEN 1 ELSE 0 END+
+                               CASE WHEN ISNULL(v.Cheque,0)>0 THEN 1 ELSE 0 END)>1 THEN N'Mixto'
+                         WHEN ISNULL(v.Tarjeta,0)>0 THEN N'Tarjeta'
+                         WHEN ISNULL(v.Cheque,0)>0 THEN N'Cheque'
+                         WHEN ISNULL(v.Efectivo,0)>0 THEN N'Efectivo'
+                         ELSE N'Sin identificar' END
+                    """;
+                var saleCte="""
+                    WITH SaleRows AS (
+                      SELECT s.SaleDay,DATEPART(hour,DATEADD(hour,-6,s.CreatedAt)) SaleHour,s.Method,s.TotalCents
+                      FROM dbo.POS365_PosSale s
+                      WHERE s.Status='completed' AND s.SaleDay BETWEEN @from AND @to
+                    """;
+                if(hasErp360) saleCte+=$"""
+                      UNION ALL
+                      SELECT CONVERT(date,v.FechaDocumento),DATEPART(hour,v.FechaDocumento),{erpMethod},
+                             CONVERT(bigint,ROUND(v.Total*100,0))
+                      FROM dbo.vw_ERP360_Ventas v WHERE {erpFilter}
+                    """;
+                saleCte+=") ";
+                const string sale="FROM SaleRows s";
                 const string buy="FROM dbo.POS365_Purchase p WHERE p.Status<>'annulled' AND CAST(DATEADD(hour,-6,p.CreatedAt) AS date) BETWEEN @from AND @to";
                 const string buyCents="CAST(ROUND(p.Total*CASE WHEN p.Currency='CRC' THEN 1 ELSE ISNULL(p.ExchangeRate,1) END*100,0) AS bigint)";
-                var totals=await Rows("SELECT ISNULL(SUM(s.TotalCents),0),COUNT(*) "+sale,start,end);
-                var prev=await Rows("SELECT ISNULL(SUM(s.TotalCents),0),COUNT(*) "+sale,prevStart,prevEnd);
+                var totals=await Rows(saleCte+"SELECT ISNULL(SUM(s.TotalCents),0),COUNT(*) "+sale,start,end);
+                var prev=await Rows(saleCte+"SELECT ISNULL(SUM(s.TotalCents),0),COUNT(*) "+sale,prevStart,prevEnd);
+                // ERP360 credit notes/negative documents require separate reconciliation to avoid
+                // subtracting a reversal twice when its original invoice was already annulled.
                 var returns=await Rows("SELECT ISNULL(SUM(r.RefundCents),0),COUNT(*) FROM dbo.POS365_PosReturn r WHERE r.Status='recorded' AND r.ReturnDay BETWEEN @from AND @to",start,end);
-                var byDay=await Rows("SELECT s.SaleDay,SUM(s.TotalCents),COUNT(*) "+sale+" GROUP BY s.SaleDay ORDER BY s.SaleDay",start,end);
-                var byHour=await Rows("SELECT DATEPART(hour,DATEADD(hour,-6,s.CreatedAt)),SUM(s.TotalCents),COUNT(*) "+sale+" GROUP BY DATEPART(hour,DATEADD(hour,-6,s.CreatedAt)) ORDER BY 1",start,end);
-                var byMethod=await Rows("SELECT s.Method,SUM(s.TotalCents),COUNT(*) "+sale+" GROUP BY s.Method ORDER BY 2 DESC",start,end);
-                var top=await Rows("""
-                    SELECT TOP 10 MAX(l.Code),MAX(p.Name),SUM(l.Quantity),SUM(l.TotalCents)
-                    FROM dbo.POS365_PosSaleLine l JOIN dbo.POS365_PosSale s ON s.SaleId=l.SaleId LEFT JOIN dbo.POS365_Product p ON p.ProductId=l.ProductId
-                    WHERE s.Status='completed' AND s.SaleDay BETWEEN @from AND @to
-                    GROUP BY ISNULL(CAST(l.ProductId AS nvarchar(36)),l.Code) ORDER BY SUM(l.TotalCents) DESC
+                var byDay=await Rows(saleCte+"SELECT s.SaleDay,SUM(s.TotalCents),COUNT(*) "+sale+" GROUP BY s.SaleDay ORDER BY s.SaleDay",start,end);
+                var byHour=await Rows(saleCte+"SELECT s.SaleHour,SUM(s.TotalCents),COUNT(*) "+sale+" GROUP BY s.SaleHour ORDER BY 1",start,end);
+                var byMethod=await Rows(saleCte+"SELECT s.Method,SUM(s.TotalCents),COUNT(*) "+sale+" GROUP BY s.Method ORDER BY 2 DESC",start,end);
+                var linesCte="""
+                    WITH LineRows AS (
+                      SELECT CONVERT(nvarchar(100),l.Code) COLLATE DATABASE_DEFAULT Code,
+                             CONVERT(nvarchar(250),p.Name) COLLATE DATABASE_DEFAULT Name,l.ProductId,
+                             CONVERT(nvarchar(140),l.ProductId) COLLATE DATABASE_DEFAULT ProductKey,
+                             l.Quantity,l.TotalCents
+                      FROM dbo.POS365_PosSaleLine l JOIN dbo.POS365_PosSale s ON s.SaleId=l.SaleId
+                      LEFT JOIN dbo.POS365_Product p ON p.ProductId=l.ProductId
+                      WHERE s.Status='completed' AND s.SaleDay BETWEEN @from AND @to
+                    """;
+                if(hasErp360) linesCte+=$"""
+                      UNION ALL
+                      SELECT COALESCE(p.Code COLLATE DATABASE_DEFAULT,NULLIF(CONVERT(nvarchar(100),d.Codigo1) COLLATE DATABASE_DEFAULT,N''),CONVERT(nvarchar(100),d.Articulo_ID)),
+                             COALESCE(p.Name COLLATE DATABASE_DEFAULT,CONVERT(nvarchar(250),d.Descripcion) COLLATE DATABASE_DEFAULT),d.ProductId365,
+                             COALESCE(CONVERT(nvarchar(140),d.ProductId365),CONCAT(N'ERP360:',d.Articulo_ID)) COLLATE DATABASE_DEFAULT,
+                             CONVERT(decimal(19,6),d.Cantidad),CONVERT(bigint,ROUND(d.TotalLineaPOS*100,0))
+                      FROM dbo.vw_ERP360_VentasDetalle d
+                      JOIN dbo.vw_ERP360_Ventas v ON v.Origen=d.Origen AND v.IdOrigen=d.IdOrigen
+                      LEFT JOIN dbo.POS365_Product p ON p.ProductId=d.ProductId365
+                      WHERE {erpFilter} AND d.Cantidad>0 AND d.TotalLineaPOS IS NOT NULL
+                    """;
+                var top=await Rows(linesCte+"""
+                    )
+                    SELECT TOP 10 MAX(Code),MAX(Name),SUM(Quantity),SUM(TotalCents)
+                    FROM LineRows GROUP BY ProductKey ORDER BY SUM(TotalCents) DESC
                     """,start,end);
                 var buyTotals=await Rows("SELECT ISNULL(SUM("+buyCents+"),0),COUNT(*) "+buy,start,end);
                 var buyPrev=await Rows("SELECT ISNULL(SUM("+buyCents+"),0),COUNT(*) "+buy,prevStart,prevEnd);
