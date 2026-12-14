@@ -154,7 +154,7 @@ const updated=withPromotionTerms(product,editingTerms.type,{units:fields.cantida
 const promotion=storedPromotion(updated).promotion;
 const hasPrice=typeof product.price==='number' && product.price>0;
 if(promotion.type==='scanner'){
-fields.final.value=hasPrice?formatPosProductMoney(Number((product.price*(1-promotion.discount/100)).toFixed(2)),product.currency):'Sin precio';
+fields.final.value=hasPrice?formatPosProductMoney(posPromotionPrice(product.price,promotion.discount,product.currency),product.currency):'Sin precio';
 }else{
 fields.combo.value=formatPosProductMoney(promotion.units*promotion.unitPrice,product.currency);
 fields.ahorro.value=hasPrice?(Math.max(0,(1-promotion.unitPrice/product.price)*100)).toFixed(2)+'%':'—';
@@ -293,7 +293,7 @@ fields.final.value='';fields.combo.value='';
 dialog.querySelector('[data-note]').textContent=product && storedPromotion(product)?'Este artículo ya tiene una dinámica. Guardar reemplazará sus condiciones; solo una puede estar habilitada.':'';
 if(product){
 const discount=Number(fields.descuento.value),units=Number(fields.unidades.value),price=Number(fields.precio.value);
-if(scanner && product.price!==null && fields.descuento.value!=='' && Number.isFinite(discount) && discount>=0 && discount<=100){fields.final.value=formatPosProductMoney(product.price*(1-discount/100),product.currency);}
+if(scanner && product.price!==null && fields.descuento.value!=='' && Number.isFinite(discount) && discount>=0 && discount<=100){fields.final.value=formatPosProductMoney(posPromotionPrice(product.price,discount,product.currency),product.currency);}
 if(!scanner && Number.isInteger(units) && units>0 && fields.precio.value!=='' && Number.isFinite(price) && price>=0){fields.combo.value=formatPosProductMoney(units*price,product.currency);}
 }
 const state=promotionState(true,fields.inicio.value,fields.fin.value);dialog.querySelector('[data-state]').textContent=state==='active'?'Vigente · Activada':'Desactivada · '+(promotionMessages[state] || 'Revisá las fechas.');
